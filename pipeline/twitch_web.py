@@ -25,6 +25,8 @@ from typing import Literal
 
 from .overlay import DEFAULT_MODE, OverlayMode, clean_title
 from . import analysis_plan
+from . import editorial_preferences as pref
+from .speech_integrity import source_hash
 from .story_analysis import MAX_STORY_SECONDS, library_from_trace
 from . import twitch_editor as editor
 from . import twitch_media as media
@@ -89,6 +91,7 @@ class ClipEdit(BaseModel):
 
 class Action(BaseModel):
     analysis_quality: analysis_plan.Quality | None = None
+    editorial_genre: pref.Genre | None = None
     overlay_mode: OverlayMode | None = None
     title_settings: TitleSettings | None = None
     dubbing: bool | None = None
@@ -107,6 +110,40 @@ class Curation(BaseModel):
     title: str = Field(default="", max_length=110)
 
 
+class FeedbackEdit(BaseModel):
+    vote: pref.Vote | None = None
+    reasons: list[pref.Reason] | None = Field(default=None, max_length=9)
+    saved: bool | None = None
+    corrected_title: str | None = Field(default=None, max_length=120)
+
+
+class GenreEdit(BaseModel):
+    genre: pref.Genre
+
+
+def record_feedback_changes(profile, job, state, clips):
+    source, changes_to_save = None, []
+    before = {row["id"]: row for row in state["clips"]}
+    for clip in clips:
+        old = before.get(clip["id"])
+        if old is None:
+            if clip.get("manual_origin"):
+                source = source or source_hash(job.source)
+                changes_to_save.append((pref.capture(source, state, clip),
+                                        dict(edited_bounds=(clip["start"], clip["end"]))))
+            continue
+        changes = {}
+        if (clip["start"], clip["end"]) != (old["start"], old["end"]):
+            changes["edited_bounds"] = (clip["start"], clip["end"])
+        title = clip.get("overlay_title") or {}
+        if title.get("origin") == "manual" and title != old.get("overlay_title"):
+            changes["corrected_title"] = title["text"]
+        if changes:
+            source = source or source_hash(job.source)
+            changes_to_save.append((pref.capture(source, state, old), changes))
+    profile.merge_all(changes_to_save)
+
+
 def curated_clip(state, start, end, title, proposal=None):
     maximum = state["source_info"]["duration"]
     if start is None or end is None or not 0 <= start < end <= maximum + .001 or not 1 <= end-start <= MAX_STORY_SECONDS:
@@ -114,7 +151,7 @@ def curated_clip(state, start, end, title, proposal=None):
     start, end = round(start, 3), round(min(end, maximum), 3)
     clip = dict(proposal or {})
     clip.update(id=secrets.token_hex(10), start=start, end=end, title=title.strip()[:110] or "Ручной фрагмент",
-                curated=True,
+                curated=True, manual_origin=proposal is None,
                 peak=clip.get("peak", (start+end)/2), kind=clip.get("kind", "story"),
                 score=clip.get("score"), reason=clip.get("reason", "Границы выбраны редактором."),
                 evidence=clip.get("evidence", ""), selected=True, camera_mode="auto", camera_box=None,
@@ -210,6 +247,7 @@ def fish_price():
 def create_app(jobs: Jobs | None = None) -> FastAPI:
     from .twitch_live import LiveSessions, channel_name
     manager = jobs or Jobs(isolate_analysis=True)
+    profile = pref.Preferences(pref.profile_path(manager.root))
     live = LiveSessions(manager)
     token = secrets.token_urlsafe(24)
 
@@ -233,6 +271,108 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             raise HTTPException(403, "Обновите страницу, чтобы продолжить.")
 
     write = [Depends(authorized)]
+
+    @app.get("/api/editorial/preferences", dependencies=write)
+    def editorial_summary():
+        return JSONResponse(profile.summary(), headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/editorial/preferences", dependencies=write)
+    def configure_editorial(settings: pref.Settings):
+        profile.configure(settings)
+        return profile.summary()
+
+    @app.get("/api/editorial/export", dependencies=write)
+    def export_editorial():
+        return JSONResponse(profile.export_data().model_dump(mode="json"),
+                            headers={"Cache-Control": "no-store", "Content-Disposition": "attachment; filename=editorial-feedback.json"})
+
+    @app.post("/api/editorial/import", dependencies=write)
+    async def import_editorial(request: Request):
+        from pydantic import ValidationError
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body)+len(chunk) > 16*1024*1024:
+                raise HTTPException(413, "Файл обратной связи превышает 16 МБ.")
+            body.extend(chunk)
+        try:
+            archive = pref.Archive.model_validate_json(body)
+        except ValidationError as exc:
+            raise media.EditError("Файл обратной связи имеет неверный формат.") from exc
+        return {"imported": await run_in_threadpool(profile.import_data, archive)}
+
+    @app.put("/api/jobs/{job_id}/editorial-genre", dependencies=write)
+    def set_editorial_genre(job_id: str, options: GenreEdit):
+        with manager.lock:
+            job = manager.get(job_id)
+            state = job.read()
+            if state["status"] in BUSY.values() or state["status"] == "watching":
+                raise media.EditError("Жанр можно изменить после остановки текущего этапа.")
+            if state.get("source_info"):
+                profile.set_genre(source_hash(job.source), options.genre)
+            return {"genre": job.update(editorial_genre=options.genre)["editorial_genre"]}
+
+    def feedback_item(job, state, key):
+        item = next((row for row in stored_library(job, state) if pref.episode_key(row) == key), None)
+        if item is None:
+            item = next((row for row in state["clips"] if pref.episode_key(row) == key), None)
+        if item is None:
+            raise HTTPException(404, "Эпизод недоступен.")
+        return item
+
+    @app.put("/api/jobs/{job_id}/feedback/{episode_id}", dependencies=write)
+    def write_feedback(job_id: str, episode_id: str, options: FeedbackEdit):
+        from pydantic import ValidationError
+        with manager.lock:
+            job = manager.get(job_id)
+            state = job.read()
+            item = feedback_item(job, state, episode_id)
+            changes = options.model_dump(exclude_unset=True)
+            if "vote" in changes:
+                changes["reasons"] = changes.get("reasons") or []
+            if changes.get("saved", True) is None:
+                changes.pop("saved", None)
+            if changes.get("corrected_title"):
+                changes["corrected_title"] = clean_title(changes["corrected_title"])
+            try:
+                saved = profile.merge(pref.capture(source_hash(job.source), state, item), changes)
+            except ValidationError as exc:
+                raise media.EditError("Причины оценки и параметры эпизода должны быть корректны.") from exc
+            if saved.corrected_title and "corrected_title" in changes and state["status"] not in BUSY.values():
+                clips = state["clips"]
+                for clip in clips:
+                    if pref.episode_key(clip) == episode_id:
+                        clip.update(overlay_title=dict(text=saved.corrected_title, origin="manual",
+                                                       bounds=[clip["start"], clip["end"]], reason="Выбрано редактором"),
+                                    curated=True, preview_key=None)
+                        job.update(clips=clips, status="scripted" if state["status"] in {"preview", "done"} else state["status"])
+                        break
+            return saved
+
+    @app.post("/api/jobs/{job_id}/editorial-title/{episode_id}", dependencies=write)
+    def regenerate_editorial_title(job_id: str, episode_id: str):
+        from tempfile import TemporaryDirectory
+        job = manager.get(job_id)
+        with manager.lock:
+            data = job.read()
+            if data["status"] in BUSY.values():
+                raise media.EditError("Дождитесь завершения текущего этапа.")
+            item = feedback_item(job, data, episode_id)
+            previous = data.get("editorial_titles", {}).get(episode_id)
+        if not editor.analysis_config()[2]:
+            raise media.EditError("Для нового заголовка настройте провайдера анализа.")
+        model = editor.create_editor()
+        try:
+            with TemporaryDirectory(prefix="editorial-title-", dir=job.folder) as directory:
+                reply = job._overlay_title({**item, "id": episode_id, "regenerate_title": True,
+                                            "overlay_title": previous or {}},
+                                           model, [], Path(directory), set())
+        finally:
+            model.close()
+        with manager.lock:
+            titles = dict(job.read().get("editorial_titles", {}))
+            titles[episode_id] = reply
+            job.update(editorial_titles=titles)
+        return reply
 
     @app.get("/")
     def index():
@@ -296,6 +436,21 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             }
         state["pause_requested"] = state["status"] == "analyzing" and manager.get(job_id).pause_marker.exists()
         state["fish_price"] = fish_price()
+        if state.get("source_info") and state.get("source") and job.source.is_file() and (state.get("candidate_library") or state.get("clips")):
+            source = state.get("editorial_source") or source_hash(job.source)
+            settings = profile.settings()
+            genre = pref.genre_for(state)
+            model = pref.PreferenceModel(profile.rows(), excluded_source=source, enabled=settings.enabled)
+            state["feedback"] = {row.episode_id: row.model_dump() for row in profile.rows(source)}
+            personalized = [pref.episode_key(row) for row in model.rank(
+                state["clips"], genre, state.get("editorial_ai_order", ()) if settings.ai_examples else ())]
+            library = state.get("candidate_library", [])
+            candidates = [pref.episode_key(row) for row in model.rank(library, genre)]
+            state["personalization"] = dict(active=model.active, enabled=settings.enabled,
+                                            order=personalized, genre=genre, candidate_order=candidates,
+                                            changed=(personalized != [pref.episode_key(row) for row in state["clips"]]
+                                                     or candidates != [pref.episode_key(row) for row in library]),
+                                            evidence_sources=len({r.source_id for r, _ in model.rated}))
         return JSONResponse(state, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/jobs/{job_id}/highlights")
@@ -416,7 +571,13 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                                  if row["candidate_id"] == request.ids[0]), None)
                 if proposal is None or any(row.get("candidate_id") == request.ids[0] for row in clips):
                     raise media.EditError("Кандидат недоступен или уже находится в клипах.")
-                clips.append(curated_clip(state, proposal["start"], proposal["end"], proposal["title"], proposal))
+                restored = curated_clip(state, proposal["start"], proposal["end"], proposal["title"], proposal)
+                chosen = next((r.corrected_title for r in profile.rows(source_hash(job.source))
+                               if r.episode_id == request.ids[0]), None)
+                if chosen:
+                    restored["overlay_title"] = dict(text=chosen, origin="manual",
+                                                     bounds=[restored["start"], restored["end"]], reason="Выбрано редактором")
+                clips.append(restored)
             elif request.action == "add":
                 clips.append(curated_clip(state, request.start, request.end, request.title))
             elif request.action in {"merge", "split"}:
@@ -446,6 +607,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if request.action == "restore":
                 suppressed.discard(request.ids[0])
             status = state["status"] if interrupted or clips == state["clips"] else "review"
+            if clips != state["clips"]:
+                record_feedback_changes(profile, job, state, clips)
             return job.update(clips=clips, status=status, curated_replacements=sorted(suppressed),
                               error=state.get("error") if interrupted else None)
 
@@ -464,8 +627,11 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     raise media.EditError("Вернуться с этого этапа сейчас нельзя.")
                 return job.update(status=state["previous"], error=None)
             changes = {}
-            if action == "analyze" and options.analysis_quality:
-                changes["analysis_quality"] = options.analysis_quality
+            if action == "analyze":
+                if options.analysis_quality:
+                    changes["analysis_quality"] = options.analysis_quality
+                if options.editorial_genre:
+                    changes["editorial_genre"] = options.editorial_genre
             if action in {"analyze", "script", "preview"}:
                 if options.overlay_mode:
                     changes["overlay_mode"] = options.overlay_mode
@@ -502,7 +668,10 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                         raise media.EditError("Выберите голоса для стримера и собеседников.")
                     if not os.environ.get("FISH_API_KEY"):
                         raise media.EditError("Задайте FISH_API_KEY и перезапустите приложение.")
-            return manager.start(job, action, changes=changes, river_confirmation=options.river_confirmation)
+            result = manager.start(job, action, changes=changes, river_confirmation=options.river_confirmation)
+            if "clips" in changes and changes["clips"] != state["clips"]:
+                record_feedback_changes(profile, job, state, changes["clips"])
+            return result
 
     @app.get("/api/voices")
     def voices(q: str = Query(default="", max_length=80), page: int = Query(default=1, ge=1, le=100)):

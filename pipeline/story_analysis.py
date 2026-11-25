@@ -44,7 +44,7 @@ class StoryEdit(BaseModel):
     needs_context: str = Field(pattern="^(none|before|after|both)$")
 
 
-def context_window(seed, duration, markers, *, expand="none"):
+def context_window(seed, duration, markers, *, expand="none", extra=(0, 0)):
     before = 65 if expand in {"before", "both"} else 23
     after = 95 if expand in {"after", "both"} else 38
     lo, hi = max(0., seed["start"]-before), min(duration, seed["end"]+after)
@@ -55,6 +55,7 @@ def context_window(seed, duration, markers, *, expand="none"):
             lo = max(0., previous[-1]-5)
         if following:
             hi = min(duration, following[0]+8)
+    lo, hi = max(0., lo-extra[0]), min(duration, hi+extra[1])
     if hi-lo > 235:
         midpoint = (seed["start"]+seed["end"])/2
         target = midpoint - (145 if expand == "before" else 90 if expand == "after" else 117.5)

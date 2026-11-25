@@ -38,7 +38,7 @@ function stringifyError(detail) {
 
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
-  if (options.method && options.method !== "GET") headers.set("x-twitch-token", state.token);
+  if (state.token) headers.set("x-twitch-token", state.token);
   if (options.json !== undefined) {
     headers.set("Content-Type", "application/json");
     options.body = JSON.stringify(options.json);
@@ -125,11 +125,16 @@ function apply(job, keepDraft = false) {
     $("audio").hidden = true;
   }
   const voices = same && keepDraft ? getVoices() : job.voices || {};
+  if (!same) {
+    state.baseOrder = false;
+    state.savedOnly = false;
+  }
   if (!same || !keepDraft) state.draft = structuredClone(job.clips || []);
   if (!same || !keepDraft) {
     $("overlay-mode").value = job.overlay_mode || "subtitles_only";
     $("dubbing").checked = job.dubbing !== false;
     $("analysis-quality").value = job.analysis_quality || "standard";
+    $("analysis-genre").value = job.editorial_genre || (job.vod ? "gameplay" : "other");
     loadTitleSettings(job.title_settings);
     $("title-style").hidden = $("overlay-mode").value === "subtitles_only";
   }
@@ -167,6 +172,8 @@ function apply(job, keepDraft = false) {
     $("source-details").textContent = formatTime(info.duration) + " · " + info.width + "×" + info.height
       + (info.audio ? "" : " · без исходного звука");
     $("analysis-quality").disabled = job.status !== "source_ready";
+    $("analysis-genre").hidden = job.status !== "source_ready";
+    document.querySelector('label[for="analysis-genre"]').hidden = job.status !== "source_ready";
     renderEstimates();
     renderDubbing();
     for (const role of ["streamer", "guest"]) {
@@ -322,13 +329,14 @@ function action(name, confirmed = false, riverConfirmation = null) {
       action: name,
       river_confirmation: riverConfirmation,
       analysis_quality: $("analysis-quality").value,
+      editorial_genre: $("analysis-genre").value,
       overlay_mode: $("overlay-mode").value,
       dubbing: $("dubbing").checked,
       title_settings: titleSettings(),
       voices: $("dubbing").checked && ["analyze", "script", "preview"].includes(name) ? getVoices() : null,
       clips: ["script", "preview"].includes(name) ? editedClips() : null,
     } });
-    apply(job);
+    apply(editPhases.has(job.status) ? await json(route()) : job);
   });
 }
 
@@ -508,11 +516,14 @@ function sourcePlayback(start, stopAt = () => Infinity) {
   return { player, load, seek, time: () => loadingWindow ? target : offset + player.currentTime };
 }
 
-async function curate(action, args = {}) {
+async function curate(action, args = {}, focus = null) {
   await perform(async (generation) => {
     await json(route("/curation"), { method: "POST", json: { action, clips: editedClips(), ...args } });
     const job = await json(route());
-    if (generation === state.generation) apply(job);
+    if (generation === state.generation) {
+      apply(job);
+      if (focus) focusEpisode(focus);
+    }
   });
 }
 
@@ -539,7 +550,7 @@ function sourceEditor() {
     input("Перейти к позиции, сек.", 0, value => source.seek(value), {min: 0, max: duration}),
     from, to, button("Начало из плеера", () => readTime(from)), button("Конец из плеера", () => readTime(to)),
     element("label", {}, ["Название", title]),
-    button("Добавить клип", () => curate("add", {start, end, title: title.value})),
+    button("Добавить свой момент", () => curate("add", {start, end, title: title.value})),
   ]), button("Сохранить правки клипов", () => curate("save")));
 
   const clips = [...state.draft].sort((a, b) => a.start - b.start);
@@ -560,23 +571,135 @@ function sourceEditor() {
   return panel;
 }
 
+const positiveReasons = [["humor", "Юмор"], ["surprise", "Неожиданность"], ["story", "История"],
+  ["emotion", "Эмоциональная реакция"], ["spectacle", "Зрелищность"], ["useful", "Полезная информация"]];
+const negativeReasons = [["bored", "Скучный эпизод"], ["weak_hook", "Слабое начало"],
+  ["no_payoff", "Нет развязки"], ["cut_early", "Обрезано слишком рано"], ["too_long", "Слишком длинный"],
+  ["context", "Недостаточно контекста"], ["uninteresting", "Неинтересный момент"], ["duplicate", "Дубликат"], ["other", "Другая причина"]];
+const genreOptions = [["other", "Другое"], ["gameplay", "Игровой момент"], ["guide", "Гайд или разбор"], ["talk", "Разговор"]];
+const episodeKey = (row) => row.candidate_id || row.id;
+
+function orderedEpisodes(rows, order) {
+  if (state.baseOrder || !state.job.personalization?.active) return rows;
+  const positions = new Map((order || []).map((id, index) => [id, index]));
+  return [...rows].sort((a, b) => (positions.get(episodeKey(a)) ?? Infinity) - (positions.get(episodeKey(b)) ?? Infinity));
+}
+
+async function refreshEditorial() {
+  if (!state.id) return;
+  const next = await json(route());
+  if (next.id !== state.id) return;
+  Object.assign(state.job, {feedback: next.feedback, personalization: next.personalization});
+  renderClips();
+}
+
+function editEpisode(row) {
+  const key = episodeKey(row);
+  const current = state.draft.find(clip => episodeKey(clip) === key);
+  if (!current) {
+    return curate("restore", {ids: [key]}, key);
+  }
+  focusEpisode(key);
+}
+
+function focusEpisode(key) {
+  const clip = [...document.querySelectorAll("[data-edit-episode]")].find(el => el.dataset.editEpisode === key);
+  if (clip) {
+    clip.open = true;
+    clip.querySelector('input[type="number"]')?.focus();
+  }
+}
+
+function feedbackControls(row, fromLibrary = false) {
+  const key = episodeKey(row);
+  const current = state.job.feedback?.[key] || {};
+  const wrap = element("div", {className: "feedback-controls"});
+  const controls = element("div", {className: "controls-row"});
+  const update = (values) => perform(async () => {
+    await json(route("/feedback/" + encodeURIComponent(key)), {method: "PUT", json: values});
+    await refreshEditorial();
+    if (!$("preferences").hidden) await loadPreferences();
+  });
+  const toggle = (label, pressed, action) => {
+    const control = button(label, action, pressed ? "primary" : "secondary");
+    control.setAttribute("aria-pressed", String(Boolean(pressed)));
+    return control;
+  };
+  controls.append(toggle("Нравится — хороший момент", current.vote === "like",
+    () => update({vote: current.vote === "like" ? null : "like", reasons: []})),
+  toggle("Не нравится — плохой момент", current.vote === "dislike",
+    () => update({vote: current.vote === "dislike" ? null : "dislike", reasons: []})),
+  toggle(current.saved ? "Сохранено для просмотра" : "Сохранить для просмотра", current.saved,
+    () => update({saved: !current.saved})));
+  if (fromLibrary) controls.append(button("Изменить границы", () => editEpisode(row)));
+  wrap.append(controls);
+  if (current.vote) {
+    const reasons = element("div", {className: "controls-row"});
+    for (const [id, label] of current.vote === "like" ? positiveReasons : negativeReasons) {
+      const chosen = current.reasons?.includes(id);
+      reasons.append(toggle(label, chosen, () => {
+        const selected = new Set(current.reasons || []);
+        if (chosen) selected.delete(id);
+        else selected.add(id);
+        update({vote: current.vote, reasons: [...selected]});
+      }));
+    }
+    wrap.append(element("p", {className: "muted", textContent: current.vote === "like" ? "Что понравилось" : "Причина оценки (необязательно)"}), reasons);
+  }
+  if (fromLibrary) {
+    const options = state.job.editorial_titles?.[key]?.variants || [];
+    const title = element("input", {type: "text", maxLength: 90, value: current.corrected_title || "",
+      placeholder: "Ваш заголовок"});
+    wrap.append(element("div", {className: "controls-row"}, [
+      button("Перегенерировать заголовок", () => perform(async () => {
+        const answer = await json(route("/editorial-title/" + encodeURIComponent(key)), {method: "POST"});
+        state.job.editorial_titles = {...state.job.editorial_titles, [key]: answer};
+        renderClips();
+      })),
+      element("label", {}, ["Заголовок", title]),
+      button("Сохранить заголовок", () => perform(async () => {
+        const feedback = await json(route("/feedback/" + encodeURIComponent(key)), {
+          method: "PUT", json: {corrected_title: title.value.trim() || null},
+        });
+        const clip = state.draft.find(item => episodeKey(item) === key);
+        if (clip && feedback.corrected_title) {
+          clip.titleDraft = feedback.corrected_title;
+          dirty();
+        }
+        await refreshEditorial();
+      })),
+    ]));
+    if (options.length) wrap.append(select("Новые варианты", [["", "Выберите заголовок"], ...options.map(title => [title, title])],
+      "", value => { if (value) title.value = value; }));
+  }
+  return wrap;
+}
+
 function candidateLibrary() {
-  const rows = state.job.candidate_library || [];
+  const rows = orderedEpisodes(state.job.candidate_library || [], state.job.personalization?.candidate_order);
   const draftIds = new Set(state.draft.map(clip => clip.candidate_id));
-  const panel = element("details", {className: "panel"}, [
+  const saved = rows.filter(row => state.job.feedback?.[episodeKey(row)]?.saved);
+  const expanded = new Set([...document.querySelectorAll("[data-feedback-episode][open]")].map(el => el.dataset.feedbackEpisode));
+  const panel = element("details", {className: "panel", id: "candidate-library",
+    open: Boolean($("candidate-library")?.open)}, [
     element("summary", {textContent: "Все кандидаты · " + rows.length}),
   ]);
   if (!rows.length) panel.append(element("p", {textContent: "Список появится после анализа в новой версии Studio."}));
+  if (rows.length) panel.append(button(state.savedOnly ? "Показать всех" : "Только сохранённые · " + saved.length, () => {
+    state.savedOnly = !state.savedOnly;
+    renderClips();
+  }));
   const statuses = {recommended: "Рекомендован", rejected: "Отклонён AI", reserve: "В резерве"};
-  for (const row of rows) {
+  for (const row of state.savedOnly ? saved : rows) {
     const story = row.story || {};
-    const item = element("details", {className: "panel"}, [
+    const item = element("details", {className: "panel", open: expanded.has(episodeKey(row))}, [
       element("summary", {textContent: formatTime(row.start) + "–" + formatTime(row.end) + " · " + row.title
         + " · " + statuses[row.status] + (Number.isFinite(row.score) ? " · " + row.score + "/100" : "")}),
       element("p", {textContent: row.review_reason}),
       element("p", {className: "muted", textContent: "Исходное предложение · "
         + formatTime(row.source_start) + "–" + formatTime(row.source_end)}),
     ]);
+    item.dataset.feedbackEpisode = episodeKey(row);
     const source = sourcePlayback(row.start, () => row.end);
     source.player.addEventListener("timeupdate", () => {
       if (!source.player.paused && source.time() >= row.end) source.player.pause();
@@ -593,6 +716,8 @@ function candidateLibrary() {
     }
     if (!draftIds.has(row.candidate_id)) item.append(button("Добавить в клипы",
       () => curate("restore", {ids: [row.candidate_id]})));
+    item.append(feedbackControls(row, true));
+    if (item.open && panel.open) source.load();
     panel.append(item);
   }
   return panel;
@@ -685,7 +810,23 @@ function renderClips() {
     && state.job.operation === "analyze" && state.job.candidate_library?.length;
   root.hidden = !editPhases.has(state.job.status) && !interrupted;
   if (root.hidden) return;
-  const sections = [sourceEditor(), candidateLibrary(),
+  const comparison = button(state.baseOrder ? "Персональный порядок" : "Сравнить с базовым порядком", () => {
+    state.baseOrder = !state.baseOrder;
+    renderClips();
+  });
+  const personalization = state.job.personalization;
+  const controls = element("div", {className: "panel"}, [
+    select("Тип содержимого", genreOptions, personalization?.genre || state.job.editorial_genre || "other", genre =>
+      perform(async () => {
+        await json(route("/editorial-genre"), {method: "PUT", json: {genre}});
+        await refreshEditorial();
+      })),
+  ]);
+  if (personalization?.active) controls.append(comparison, element("p", {className: "muted",
+    textContent: state.baseOrder ? "Базовый порядок для этой подборки."
+      : personalization.changed ? "Порядок учитывает оценки на других видео (" + personalization.evidence_sources + ")."
+      : "Для этой подборки получилось то же расположение, что и в базовом порядке."}));
+  const sections = [controls, sourceEditor(), candidateLibrary(),
     element("h3", {textContent: "Подборка для экспорта"})];
   if (!state.draft.length) {
     const {covered_windows, candidates, finalists} = state.job;
@@ -696,8 +837,9 @@ function renderClips() {
       "Готовых клипов нет. " + counts + " Ни один эпизод не прошёл проверку начала и развязки." }));
     return;
   }
-  root.replaceChildren(...sections, ...state.draft.map((clip, index) => {
+  root.replaceChildren(...sections, ...orderedEpisodes(state.draft, personalization?.order).map((clip, index) => {
     const panel = element("details", { className: "panel clip", open: index === 0 });
+    panel.dataset.editEpisode = episodeKey(clip);
     const original = state.job.clips.find((item) => item.id === clip.id);
     const summary = element("summary", {}, [
       element("strong", { textContent: clip.title }),
@@ -733,7 +875,7 @@ function renderClips() {
         input("Конец VOD, сек.", clip.end, (value) => { clip.end = value; clip.scripted = false; clip.ad_at = null; },
           { min: 0, max: state.job.source_info.duration }),
       ]),
-      reference.tools,
+      reference.tools, feedbackControls(clip),
     ]);
     if ($("overlay-mode").value !== "subtitles_only") {
       const title = element("input", { type: "text", maxlength: 90, value: clip.titleDraft ?? clip.overlay_title?.text ?? "",
@@ -754,7 +896,7 @@ function renderClips() {
           }));
         controls.append(element("small", {className: "muted", textContent: clip.overlay_title.reason}));
       }
-      const regenerate = button("Новые варианты", () => {
+      const regenerate = button("Перегенерировать заголовок", () => {
         clip.regenerate_title = true;
         dirty();
         if (!$("dubbing").checked || state.draft.every(c => !c.selected || c.scripted)) action("preview");
@@ -899,6 +1041,61 @@ for (const role of ["streamer", "guest"]) {
     dirty();
   });
 }
+
+async function loadPreferences() {
+  const profile = await json("/editorial/preferences");
+  $("preferences-enabled").checked = profile.settings.enabled;
+  $("preferences-ai").checked = profile.settings.ai_examples;
+  const labels = new Map([...positiveReasons, ...negativeReasons]);
+  const counts = values => Object.entries(values).sort((a, b) => b[1]-a[1])
+    .map(([key, n]) => (labels.get(key) || key) + " (" + n + ")").join(", ") || "пока нет";
+  $("preferences-summary").replaceChildren(
+    element("span", {textContent: "Оценённых видео " + profile.rated_videos + " · нравится " + profile.likes
+      + " · не нравится " + profile.dislikes + " · сохранено " + profile.saved}),
+    element("p", {textContent: "Часто одобряется: " + counts(profile.liked_types)}),
+    element("p", {textContent: "Причины отклонений: " + counts(profile.issues)}),
+    element("p", {textContent: "Правки границ: " + profile.boundary_examples
+      + " · начало раньше " + profile.start_earlier + ", позже " + profile.start_later
+      + " · конец позже " + profile.end_later + ", раньше " + profile.end_earlier}),
+    element("p", {textContent: !profile.settings.enabled ? "Персонализация отключена." : profile.ready
+      ? "Порядок учитывает похожие оценённые эпизоды с других исходников."
+      : "Базовый порядок до накопления 6 оценок на 3 видео, включая хотя бы две оценки каждого знака."}),
+  );
+}
+
+$("preferences-toggle").addEventListener("click", () => {
+  $("preferences").hidden = !$("preferences").hidden;
+  if (!$("preferences").hidden) perform(loadPreferences);
+});
+for (const id of ["preferences-enabled", "preferences-ai"]) {
+  $(id).addEventListener("change", () => perform(async () => {
+    await json("/editorial/preferences", {method: "PUT", json: {
+      enabled: $("preferences-enabled").checked, ai_examples: $("preferences-ai").checked,
+    }});
+    await loadPreferences();
+    await refreshEditorial();
+  }));
+}
+$("preferences-export").addEventListener("click", () => perform(async () => {
+  const archive = await json("/editorial/export");
+  const contents = JSON.stringify(archive, null, 2);
+  const fallback = $("preferences-export-text");
+  fallback.hidden = false;
+  fallback.value = contents;
+  const url = URL.createObjectURL(new Blob([contents], {type: "application/json"}));
+  element("a", {href: url, download: "editorial-feedback.json"}).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}));
+$("preferences-import").addEventListener("change", event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (file) perform(async () => {
+    const result = await json("/editorial/import", {method: "POST", body: file, headers: {"Content-Type": "application/json"}});
+    await loadPreferences();
+    $("preferences-summary").append(element("p", {textContent: "Импортировано записей: " + result.imported}));
+    await refreshEditorial();
+  });
+});
 
 catalogStatus().then(() => {
   const previous = new URLSearchParams(location.search).get("job") || localStorage.getItem("twitch-job");

@@ -143,3 +143,9 @@ progress { display: block; width: 100%; accent-color: var(--purple); height: 11p
 #title-style { margin: 0 0 14px; }
 #title-style .controls-row { margin-top: 10px; }
 #title-style input[type="color"] { min-height: 36px; padding: 4px; }
+
+#preferences { margin-bottom: 20px; }
+#preferences-toggle { margin-top: 8px; }
+#preferences-export-text { width: 100%; margin-top: 12px; }
+.feedback-controls { margin: 12px 0; }
+.feedback-controls > .controls-row { margin-top: 8px; }

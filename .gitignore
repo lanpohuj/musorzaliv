@@ -14,3 +14,5 @@ assets/fonts/ObelixPro.ttf
 .DS_Store
 assets/tiktok_accounts.json
 assets/downloaded_archive.txt
+
+.local-data/

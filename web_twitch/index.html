@@ -17,12 +17,26 @@
   <div class="shell">
     <aside class="sidebar">
       <button type="button" id="new" class="button primary full">+ Новая задача</button>
+      <button type="button" id="preferences-toggle" class="button secondary full">Мои предпочтения</button>
       <h2>Задачи</h2>
       <nav id="jobs" aria-label="Задачи"></nav>
     </aside>
 
     <main>
       <div class="notice error" id="error" role="alert" hidden></div>
+      <section id="preferences" class="panel settings" aria-labelledby="preferences-heading" hidden>
+        <h2 id="preferences-heading">Мои предпочтения</h2>
+        <label class="checkbox"><input type="checkbox" id="preferences-enabled"> Применять персонализацию</label>
+        <label class="checkbox"><input type="checkbox" id="preferences-ai"> Передавать AI обезличенные категории оценок</label>
+        <p class="muted">При включении AI может выполнить один дополнительный текстовый шаг за проход. За вызов и повтор при невалидном ответе может взиматься плата. Тексты оценённых эпизодов, таймкоды и идентификаторы в примеры не входят.</p>
+        <p id="preferences-summary" aria-live="polite"></p>
+        <div class="controls-row">
+          <button class="button secondary" id="preferences-export" type="button">Экспортировать JSON</button>
+          <label class="button secondary file-button" for="preferences-import">Импортировать JSON</label>
+          <input class="visually-hidden" id="preferences-import" type="file" accept=".json,application/json">
+        </div>
+        <textarea id="preferences-export-text" aria-label="Экспорт обратной связи" rows="5" readonly hidden></textarea>
+      </section>
       <section id="start">
         <div class="intro">
           <div class="eyebrow">Twitch Studio</div>
@@ -75,6 +89,11 @@
               <option value="deep">Тщательно</option>
             </select>
             <p id="estimate" aria-live="polite"></p>
+            <label for="analysis-genre">Тип содержимого</label>
+            <select id="analysis-genre">
+              <option value="other">Другое</option><option value="gameplay">Игровой момент</option>
+              <option value="guide">Гайд или разбор</option><option value="talk">Разговор</option>
+            </select>
           </div>
           <div class="panel settings">
             <h2>Оформление и звук</h2>

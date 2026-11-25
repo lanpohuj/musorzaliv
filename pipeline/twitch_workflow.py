@@ -18,7 +18,7 @@ import traceback
 from uuid import uuid4
 
 from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, title_result
-from . import analysis_plan, story_analysis
+from . import analysis_plan, story_analysis, editorial_preferences as pref
 from .highlight_trace import SelectionTrace, remote_observer
 from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain
 from .speech_integrity import attach_source_spans, source_hash, tokens
@@ -117,7 +117,7 @@ class Job:
                 fields = key[-1]
                 if operation == "refine":
                     details = dict(candidate_id=fields[1]["candidate_id"], window_start=fields[2], window_end=fields[3])
-                elif operation == "compare-v1":
+                elif operation in {"compare-v1", "personal-rerank-v1"}:
                     details = dict(batch_size=len(fields[1]))
                 elif operation in {"highlight-edit-v1", "story-edit-v1"}:
                     details = dict(candidate_id=fields[3]["candidate_id"], window_start=fields[1], window_end=fields[2])
@@ -226,6 +226,13 @@ class Job:
         else:
             speech_key = speech.provenance(source_language, True) if source_info["audio"] else None
         signature = [source_hash(source), speech_key]
+        profile = pref.Preferences(pref.profile_path(self.folder.parent))
+        settings = profile.settings() if not realtime else pref.Settings(enabled=False)
+        preferences = pref.PreferenceModel(profile.rows() if settings.enabled else [], excluded_source=signature[0])
+        genre = pref.genre_for(state)
+        padding = {kind: preferences.context_padding(genre, kind) for kind in ("play", "story", "reaction")}
+        padding = {key: value for key, value in padding.items() if any(value)}
+        private_ai_order = []
 
         def read_speech(lo, hi, folder):
             if source_transcript is None:
@@ -248,6 +255,8 @@ class Job:
         self.update(highlight_trace=trace.path.name)
         model = editor.create_editor()
         stories = not realtime and all(callable(getattr(model, method, None)) for method in ("edit_story", "verify_story"))
+        self.update(editorial_source=signature[0],
+                    editorial_algorithm=f"studio-{editor.EDITOR_VERSION}-{'story-v4' if stories else 'opening'}")
         contextual_review = contextual_review or stories
         timeline = {}
         story_verdicts = {}
@@ -415,10 +424,11 @@ class Job:
                     log(seed, "story", "inspected", result.reason, verdict=result.model_dump(), window_start=lo, window_end=hi)
                     return result
 
-                lo, hi = story_analysis.context_window(seed, length, markers)
+                context_padding = padding.get(seed["kind"], (0, 0))
+                lo, hi = story_analysis.context_window(seed, length, markers, extra=context_padding)
                 result = plan(lo, hi)
                 if result.needs_context != "none":
-                    expanded = story_analysis.context_window(seed, length, markers, expand=result.needs_context)
+                    expanded = story_analysis.context_window(seed, length, markers, expand=result.needs_context, extra=context_padding)
                     if expanded != (lo, hi):
                         lo, hi = expanded
                         result = plan(lo, hi)
@@ -681,7 +691,8 @@ class Job:
             ordered = sorted(pool, key=lambda seed: (-priority(seed), seed["peak"]))
             checkpoint_id = editor.stable_id(["analysis-checkpoint-v1", signature, editor.EDITOR_VERSION,
                                               editor.analysis_config()[:2], quality, contextual_review, realtime,
-                                              state.get("live_signals", []), *(["story-v4"] if stories else [])])
+                                              state.get("live_signals", []), *(["story-v4"] if stories else []),
+                                              *([padding] if stories and padding else [])])
             checkpoint_path = self.folder / f"analysis-{checkpoint_id}.json"
             checkpoint = editor.read_json(checkpoint_path) or {"completed": {}, "reserved": []}
             completed = checkpoint["completed"]
@@ -769,6 +780,22 @@ class Job:
                             refined.append(item)
             refine_dropped = sum(row["rejection"] == "refine" for row in completed.values())
             opening_dropped = sum(row["rejection"] == "opening" for row in completed.values())
+            if settings.ai_examples and preferences.active and callable(getattr(model, "editorial_rerank", None)):
+                ranked_verified = preferences.rank(editor.deduplicate(refined), genre)[:24]
+                examples = preferences.examples(ranked_verified, genre)
+                if examples and len(ranked_verified) > 1:
+                    items = [dict(i=i, title=row["title"], evidence=row.get("evidence"), kind=row["kind"])
+                             for i, row in enumerate(ranked_verified)]
+                    ids = [row["candidate_id"] for row in ranked_verified]
+                    try:
+                        vote, spent = analysis_cache(["personal-rerank-v1", ids, items, examples], editor.Nominations,
+                                                     lambda: model.editorial_rerank(items, examples))
+                    except media.EditError:
+                        trace.record("personalization", "local_only", reason="optional ranking unavailable")
+                    else:
+                        collect(spent)
+                        private_ai_order = [ids[i] for i in dict.fromkeys(vote.indices) if 0 <= i < len(ids)]
+                        trace.record("personalization", "ranked", examples=len(examples), reviewed=len(ids))
             analysis_reserve = [seed for seed in pool if seed["candidate_id"] not in completed]
             editor.write_json(self.folder / "analysis-reserve.json", {
                 "candidates": analysis_reserve, "dense_windows": dense_deferred_windows,
@@ -842,6 +869,7 @@ class Job:
         if realtime:
             print(f"[*] Live batch debug stats: {debug_stats}")
         self.update(status="review", clips=clips, candidate_library=library, contextual_review=contextual_review,
+                    editorial_genre=genre, editorial_ai_order=private_ai_order, editorial_padding=padding,
                     analysis_provider=editor.analysis_config()[0], candidates=candidate_count, finalists=reviewed, audience_candidates=len(audience),
                     covered_windows=len(windows), analysis_usage=usage, debug_stats=debug_stats, progress=None,
                     analysis_stats=analysis_stats(),
@@ -1327,6 +1355,7 @@ class Jobs:
                              vod=state["vod"], voices=state.get("voices"), status="source_ready",
                              title_settings=state.get("title_settings"), analysis_quality=state.get("analysis_quality", analysis_plan.DEFAULT_QUALITY),
                              source_language_auto=bool(state.get("youtube_url") or state.get("source_language_auto")),
+                             editorial_genre=state.get("editorial_genre"),
                              **{k: state[k] for k in ("live_origin", "live_signals") if k in state})
                 return self.start(child, "analyze")
             except Exception:
