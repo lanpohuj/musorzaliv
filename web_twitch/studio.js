@@ -46,7 +46,10 @@ async function api(path, options = {}) {
   const response = await fetch("/api" + path, { ...options, headers });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(stringifyError(data.detail));
+    const fallback = response.status >= 500 ? "Сервер Studio не смог выполнить запрос. Обновите состояние задачи и повторите."
+      : response.status === 403 ? "Доступ к запросу истёк. Обновите страницу Studio." : "Запрос не выполнен.";
+    const detail = response.status === 403 ? fallback : (data.detail ? stringifyError(data.detail) : fallback);
+    throw new Error(detail + " (HTTP " + response.status + ")");
   }
   return response;
 }
@@ -90,7 +93,10 @@ function renderJobs() {
 }
 
 async function openJob(id) {
-  if (state.busy) return;
+  if (state.busy) {
+    errorMessage("Предыдущий запрос ещё выполняется.");
+    return;
+  }
   const generation = ++state.generation;
   state.id = id;
   state.job = null;
@@ -271,10 +277,26 @@ function renderDubbing() {
       + (rate == null ? " · уточните тариф модели" : ` · ≈ $${(bytes*rate/1e6).toFixed(4)} без повторов`);
 }
 
-function action(name) {
-  if (["analyze", "more"].includes(name)) {
-    const note = analysisNote();
-    if (note && !window.confirm(note)) return;
+function confirmAnalysis(label, run) {
+  const note = analysisNote();
+  if (!note) return run();
+  const panel = element("div", {id: "analysis-confirmation", className: "panel", role: "group"});
+  panel.setAttribute("aria-label", "Подтверждение оценки анализа");
+  const confirm = button(label, () => {
+    panel.remove();
+    run();
+  }, "primary");
+  panel.append(element("p", {textContent: note}), confirm, button("Отмена", () => panel.remove()));
+  $("analysis-confirmation")?.remove();
+  $("actions").append(panel);
+  confirm.focus();
+}
+
+function action(name, confirmed = false) {
+  if (!confirmed && ["analyze", "more"].includes(name)) {
+    confirmAnalysis(name === "more" ? "Запустить проверку резерва" : "Запустить анализ",
+      () => action(name, true));
+    return;
   }
   perform(async () => {
     if (name === "export" && state.job.previewDirty) throw new Error("Соберите актуальный предпросмотр.");
@@ -315,8 +337,8 @@ function renderActions() {
   for (const [i, id] of (job.batches || []).entries())
     panel.append(button("Подборка " + (i+1), () => openJob(id)));
   if (job.status === "analyzing") {
-    if (job.pause_requested) panel.append(element("span", { textContent: "Пауза после текущих проверок" }));
-    else add("Пауза", "pause", "secondary");
+    if (job.pause_requested) panel.append(element("span", { textContent: "Останавливаю анализ · готовые результаты сохранены" }));
+    else add("Остановить анализ", "pause", "secondary");
   }
   if (job.status === "paused") add("Продолжить анализ", "retry", "primary");
   if (job.status === "review" && (job.analysis_remaining?.candidates || job.analysis_remaining?.windows))
@@ -336,18 +358,16 @@ function renderActions() {
   }
   if (job.status === "preview" && !job.previewDirty) add("Экспортировать клипы", "export", "primary");
   if (["review", "scripted", "preview", "done"].includes(job.status))
-    panel.append(button("Повторить поиск в новой задаче", () => {
-      const note = analysisNote();
-      if (!note || window.confirm(note)) perform(async () =>
-        apply(await json(route("/rescan"), {method: "POST"})));
-    }, "secondary"));
+    panel.append(button("Повторить поиск в новой задаче", () =>
+      confirmAnalysis("Запустить повторный поиск", () => perform(async () =>
+        apply(await json(route("/rescan"), {method: "POST"})))), "secondary"));
   if (job.status === "created") {
     if (job.source) add("Проверить исходник", "load", "primary");
     else panel.append(button("Выбрать исходное видео", () => $("local").click(), "primary"));
   }
   if (job.status === "failed") {
     if (job.operation !== "export") add("Вернуться к настройкам", "back", "secondary");
-    add("Повторить этап", "retry", "primary");
+    add(job.operation === "analyze" ? "Продолжить анализ" : "Повторить этап", "retry", "primary");
   }
   if (job.status === "done") {
     panel.append(button("Открыть папку", () => perform(() => json(route("/open"), { method: "POST" })), "primary"));
@@ -728,7 +748,7 @@ setInterval(async () => {
   polling = true;
   try {
     const job = await json("/jobs/" + id);
-    if (generation === state.generation && id === state.id) {
+    if (!state.busy && generation === state.generation && id === state.id) {
       errorMessage();
       apply(job);
     }

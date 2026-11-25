@@ -52,6 +52,8 @@ class AnalysisPaused(Exception):
 
 
 class Job:
+    analysis_concurrency = 2
+
     def __init__(self, folder: Path, output_root: Path):
         self.folder = folder
         self.id = folder.name
@@ -582,7 +584,7 @@ class Job:
             else:
                 review_one = review_short
             # Only start a bounded batch. Pause waits for in-flight responses and commits their caches.
-            concurrency = 2 if getattr(model, "provider", None) == "River" else 1
+            concurrency = self.analysis_concurrency if getattr(model, "provider", None) == "River" else 1
             with ThreadPoolExecutor(max_workers=concurrency) as workers:
                 for pos in range(0, len(nominated), concurrency):
                     progress("Редакторская проверка", pos, len(nominated))
@@ -1013,12 +1015,38 @@ class Job:
 
 
 class Jobs:
-    def __init__(self, root: Path = JOB_ROOT, outputs: Path = OUTPUT_ROOT):
+    def __init__(self, root: Path = JOB_ROOT, outputs: Path = OUTPUT_ROOT, *, isolate_analysis=False):
         self.root = root
         self.outputs = outputs
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="twitch")
         self.lock = RLock()
         self.uploading: set[str] = set()
+        self.analysis_worker = (ThreadPoolExecutor(max_workers=2, thread_name_prefix="studio-analysis")
+                                if isolate_analysis else None)
+        self.analysis_jobs = {}
+
+    def _supervise_analysis(self, job):
+        from .twitch_analysis_process import supervise
+
+        try:
+            supervise(job)
+        except Exception as error:
+            LOG.error("Analysis supervisor: %s", type(error).__name__)
+            if job.read()["status"] == "analyzing":
+                job.update(status="failed", error="Не удалось выполнить анализ в отдельном процессе. Кеш сохранён.",
+                           progress=None)
+        finally:
+            with self.lock:
+                if self.analysis_jobs.get(job.id) is job:
+                    self.analysis_jobs.pop(job.id, None)
+
+    def close(self):
+        if self.analysis_worker is not None:
+            with self.lock:
+                for job in self.analysis_jobs.values():
+                    job.pause_marker.touch()
+            self.analysis_worker.shutdown(wait=True)
+        self.worker.shutdown(wait=False)
 
     def all(self, *, include_pending: bool = False) -> list[dict]:
         if not self.root.exists():
@@ -1039,7 +1067,11 @@ class Jobs:
             if state["status"] == "watching":
                 self.get(state["id"]).update(status="live_done", error="Наблюдение прервано при закрытии студии.", progress=None)
             elif state["status"] in BUSY.values():
-                self.get(state["id"]).update(status="failed", live_pending=False, error="Приложение закрылось во время обработки. "
+                job = self.get(state["id"])
+                if state["status"] == "analyzing" and job.pause_marker.exists():
+                    job.update(status="paused", live_pending=False, progress=None)
+                    continue
+                job.update(status="failed", live_pending=False, error="Приложение закрылось во время обработки. "
                                             "Успешные этапы сохранены, нажмите «Повторить этап».", progress=None)
 
     def get(self, job_id: str) -> Job:
@@ -1108,6 +1140,8 @@ class Jobs:
         with self.lock:
             state = job.read()
             status = state["status"]
+            if status == "analyzing" and action in {"analyze", "retry", "more"}:
+                return dict(state, pause_requested=job.pause_marker.exists())
             if job.id in self.uploading:
                 raise media.EditError("Дождитесь завершения загрузки файла.")
             if action == "more":
@@ -1127,11 +1161,17 @@ class Jobs:
                     return job.update(status="scripted", error=note, progress=None)
                 raise media.EditError(note)
             if action == "analyze":
+                if not state.get("source_info") or not state.get("source") or not job.source.is_file():
+                    raise media.EditError("Исходное видео недоступно. Загрузите файл в новую задачу.")
                 job.pause_marker.unlink(missing_ok=True)
             new_state = job.update(**(changes or {}), status=BUSY[action], operation=action,
                                    previous=status if status != "failed" else state.get("previous"), error=None,
                                    progress={"message": "Этап в очереди…", "done": 0, "total": 1})
-            self.worker.submit(self._run, job, action)
+            if action == "analyze" and self.analysis_worker is not None:
+                self.analysis_jobs[job.id] = job
+                self.analysis_worker.submit(self._supervise_analysis, job)
+            else:
+                self.worker.submit(self._run, job, action)
             return new_state
 
     @staticmethod

@@ -164,7 +164,7 @@ def fish_price():
 
 def create_app(jobs: Jobs | None = None) -> FastAPI:
     from .twitch_live import LiveSessions, channel_name
-    manager = jobs or Jobs()
+    manager = jobs or Jobs(isolate_analysis=True)
     live = LiveSessions(manager)
     token = secrets.token_urlsafe(24)
 
@@ -173,7 +173,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         manager.recover()
         yield
         live.close()
-        manager.worker.shutdown(wait=False)
+        manager.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
@@ -327,6 +327,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         with manager.lock:
             state = job.read()
             action = options.action
+            if state["status"] == "analyzing" and action in {"analyze", "retry", "more"}:
+                return dict(state, pause_requested=job.pause_marker.exists())
             if action == "pause":
                 return manager.pause_analysis(job)
             if action == "back":
@@ -345,9 +347,13 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     changes["dubbing"] = options.dubbing
             if action == "script" and options.dubbing is None:
                 changes["dubbing"] = True
-            if action in {"analyze", "script", "preview"} and options.voices and any(options.voices.model_dump().values()):
-                changes["voices"] = options.voices.checked()
-            if action in {"analyze", "more"}:
+            if options.voices and any(options.voices.model_dump().values()):
+                if action in {"analyze", "script"}:
+                    if all(editor.VOICE_ID.fullmatch(value) for value in options.voices.model_dump().values()):
+                        changes["voices"] = options.voices.model_dump()
+
+            if action in {"analyze", "more"} or (
+                    action == "retry" and state.get("operation") == "analyze"):
                 provider, _, ready = editor.analysis_config()
                 if not ready:
                     key = "RIVER_API_KEY" if provider == "River" else "GEMINI_API_KEY"
@@ -362,6 +368,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 needs_voice = action == "preview" and dubbing and any(
                     clip["selected"] and clip["turns"] and not clip.get("dub_original") for clip in changes["clips"])
                 if needs_voice:
+                    if options.voices and any(options.voices.model_dump().values()):
+                        changes["voices"] = options.voices.checked()
                     if not (changes.get("voices") or state.get("voices")):
                         raise media.EditError("Выберите голоса для стримера и собеседников.")
                     if not os.environ.get("FISH_API_KEY"):
