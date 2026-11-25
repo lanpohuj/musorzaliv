@@ -13,6 +13,33 @@ from pipeline.twitch_workflow import Jobs
 
 
 class ManualAnnotationTests(unittest.TestCase):
+    def test_invalid_title_does_not_poison_cache_or_drop_requested_regeneration(self):
+        from pipeline import twitch_editor as editor
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = Jobs(root/"jobs", root/"out").create("", "titles")
+            clip = dict(id="episode", start=1., end=10., title="Эпизод",
+                        manual_content={"topic": "Сохранение игры"}, regenerate_title=True,
+                        overlay_title={"text": "Как работает сохранение", "bounds": [1., 10.]})
+            bad = editor.OverlayTitles(variants=["Ты не поверишь", "Смотри до конца", "Это просто жесть"], reason="")
+            good = editor.OverlayTitles(variants=["Зачем нужен отдельный сейв", "В какой момент сохранить игру",
+                                                  "Когда решает старое сохранение"], reason="Хук")
+            usage = {"input": 1, "output": 1}
+            with self.assertRaisesRegex(media.EditError, "провайдера"):
+                job._overlay_title(clip, None, [], job.folder, set())
+            self.assertTrue(clip["regenerate_title"])
+            with patch.object(editor, "create_editor") as create:
+                provider = create.return_value
+                provider.query.side_effect = [(bad, usage), (good, usage)]
+                with self.assertRaises(media.EditError):
+                    job._overlay_title(clip, provider, [], job.folder, set())
+                self.assertTrue(clip["regenerate_title"])
+                title = job._overlay_title(clip, provider, [], job.folder, set())
+                self.assertEqual(title["variants"], good.variants)
+                self.assertEqual(provider.query.call_count, 2)
+                self.assertNotIn("regenerate_title", clip)
+
     def test_full_import_keeps_order_identity_and_boundaries_without_ai(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -66,6 +93,7 @@ class ManualAnnotationTests(unittest.TestCase):
 
         zero = {"input": 0, "output": 0}
         calls = []
+        export_errors = set()
 
         class Provider:
             model = "fixture"
@@ -79,6 +107,11 @@ class ManualAnnotationTests(unittest.TestCase):
                 calls.append("translate")
                 return m.Localization(lines=[m.LocalizedLine(index=row["index"], russian="Хорошая история.",
                                       role="streamer", emotion="neutral") for row in indexed]), zero
+
+            def review_translation(self, pairs):
+                calls.append("review")
+                return editor.TranslationReview(omissions=["0.10 с: уточните смысл первой реплики"]
+                                                 if calls.count("review") == 1 else []), zero
 
             def query(self, prompt, schema):
                 calls.append("title")
@@ -108,6 +141,8 @@ class ManualAnnotationTests(unittest.TestCase):
 
         def render(source, clip, has_audio, work, target, **kwargs):
             calls.append("preview" if kwargs.get("preview") else "export")
+            if not kwargs.get("preview") and clip["id"] in export_errors:
+                raise media.EditError("FFmpeg fixture failure")
             self.assertEqual(kwargs["cues"], [])
             self.assertTrue(kwargs["preserve_frame"])
             self.assertTrue(kwargs["voice"].is_file())
@@ -141,16 +176,44 @@ class ManualAnnotationTests(unittest.TestCase):
                   patch.object(media, "render", side_effect=render), patch.object(media, "verify_export"),
                   patch.object(media, "measure_dub_sync", return_value=[])):
                 job.script()
+                checked = job.read()
+                self.assertEqual(calls.count("review"), 12)
+                self.assertIn("уточните смысл", checked["clips"][0]["speech_warnings"][0])
+                self.assertFalse(checked["clips"][0]["speech_reviewed"])
+                checked["clips"][0]["speech_reviewed"] = True
+                job.update(clips=checked["clips"])
                 job.preview()
+                fourth = job.read()["clips"][3]["id"]
+                export_errors.add(fourth)
+                with self.assertRaises(media.EditError):
+                    job.export()
+                self.assertEqual(len(list(job.output.glob("*.mp4"))), 11)
+                self.assertIn("FFmpeg fixture failure", job.read()["clips"][3]["manual_error"])
+                export_errors.clear()
                 job.export()
                 totals = {key: calls.count(key) for key in set(calls)}
-                self.assertEqual(totals, dict(content=12, translate=12, title=12, tts=12, preview=12, export=12))
+                self.assertEqual(totals, dict(content=12, translate=12, review=12, title=12, tts=12, preview=12, export=13))
                 # A crash between publishing the media and writing the manifest must not rerender it.
                 (job.output/"manifest.json").unlink()
                 job.script()
                 job.preview()
                 job.export()
                 self.assertEqual({key: calls.count(key) for key in set(calls)}, totals)
+                published = {path.name: path.stat().st_ino for path in job.output.glob("*.mp4")}
+                state = job.read()
+                first = state["clips"][0]
+                first["overlay_title"] = {**first["overlay_title"], "origin": "manual",
+                                          "text": "Мой заголовок для первого эпизода"}
+                job.update(clips=state["clips"])
+                job.preview()
+                job.export()
+                updated = {path.name: path.stat().st_ino for path in job.output.glob("*.mp4")}
+                self.assertEqual(published.keys(), updated.keys())
+                self.assertEqual([name for name in updated if published[name] != updated[name]],
+                                 [f"01-{first['id'][:8]}.mp4"])
+                self.assertEqual(calls.count("preview"), totals["preview"] + 1)
+                self.assertEqual(calls.count("export"), totals["export"] + 1)
+                self.assertEqual(calls.count("title"), totals["title"])
             manifest = json.loads((job.output/"manifest.json").read_text())
             outputs = list(manifest["clips"].values())
             self.assertEqual([c["event_id"] for c in outputs], [e["id"] for e in original["events"]])
@@ -158,5 +221,6 @@ class ManualAnnotationTests(unittest.TestCase):
             self.assertGreater(outputs[6]["duration"], 120)
             self.assertTrue(all(len(c["title"]["variants"]) == 3 for c in outputs))
             self.assertEqual(len({c["title"]["text"] for c in outputs}), 12)
+            self.assertEqual(outputs[0]["title"]["text"], "Мой заголовок для первого эпизода")
             profile = editorial_preferences.Preferences(editorial_preferences.profile_path(jobs.root))
             self.assertEqual((profile.summary()["likes"], profile.summary()["dislikes"]), (12, 0))

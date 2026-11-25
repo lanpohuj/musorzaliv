@@ -984,7 +984,9 @@ class Job:
         folder = self.folder / clip["id"]
         start, end = clip["start"], clip["end"]
         identity, fingerprint, provenance, transcript_path, transcript, detected = self._clip_speech(clip, speech, has_audio)
-        if clip.get("scripted") and clip.get("script_key") == identity and clip.get("source_sha256") == fingerprint:
+        needs_manual_review = manual_trace is not None and not clip.get("translation_reviewed") and detected != "ru"
+        if (clip.get("scripted") and clip.get("script_key") == identity and clip.get("source_sha256") == fingerprint
+                and not needs_manual_review):
             return False
         proxy = folder / "script.partial.mp4"
         if detected == "ru":
@@ -1013,6 +1015,13 @@ class Job:
         turns = editor.checked_turns(result, end - start)
         attach_source_spans(turns, transcript, start)
         warnings = []
+        if manual_trace is not None and turns:
+            pairs = [dict(start=round(start+turn["start"], 3), english=turn["english"], russian=turn["russian"])
+                     for turn in turns]
+            review, _ = self._cloud_cache(["manual-translation-review-v1", identity, editor.stable_id(pairs)],
+                                          editor.TranslationReview, lambda: model().review_translation(pairs),
+                                          trace=manual_trace)
+            warnings.extend("Проверьте перевод: " + problem for problem in review.omissions)
         if has_audio and not turns:
             warnings.append("ASR не нашёл слов. Проверьте, есть ли разборчивая речь в исходнике.")
         for row in transcript:
@@ -1025,6 +1034,8 @@ class Job:
         clip.update(turns=turns, scripted=True, script_key=identity, script_usage=usage, asr=provenance, dub_original=False,
                     transcript_file=transcript_path.name, source_sha256=fingerprint,
                     speech_warnings=warnings, speech_reviewed=False)
+        if manual_trace is not None:
+            clip["translation_reviewed"] = True
         clip["ad_at"] = media.choose_ad_point(clip)
         return True
 
@@ -1109,7 +1120,7 @@ class Job:
     def _overlay_title(self, clip, model, transcript, work, used, *, trace=None):
         bounds = [clip["start"], clip["end"]]
         previous = clip.get("overlay_title") or {}
-        regenerate = clip.pop("regenerate_title", False)
+        regenerate = clip.get("regenerate_title", False)
         if not regenerate and previous.get("bounds") == bounds and (
                 previous.get("origin") == "manual" or previous.get("text", "").casefold() not in used):
             return previous
@@ -1122,18 +1133,26 @@ class Job:
         prompt = TITLE_PROMPT + "\n" + json.dumps(context, ensure_ascii=False)
         fallback = clip["title"] if not previous or previous.get("bounds") == bounds else clip.get("reason", "")
         answer = title_result(None, fallback, used=used, start=clip["start"])
-        if clip.get("manual_content") and callable(getattr(model, "query", None)):
+        if clip.get("manual_content"):
+            if not callable(getattr(model, "query", None)):
+                raise media.EditError("Настройте провайдера, чтобы подготовить AI-заголовки, или введите заголовок вручную.")
             generation = (previous.get("generation", 0)+1) if regenerate else 0
             context = dict(story=clip["manual_content"], exclude=sorted(used | excluded),
                            human_notes=clip.get("annotation", {}).get("notes", ""))
             prompt = TITLE_PROMPT + "\n" + json.dumps(context, ensure_ascii=False)
-            answer, _ = self._cloud_cache(["manual-title-v1", clip["id"], bounds, generation, editor.stable_id(context)],
-                                          editor.OverlayTitles, lambda: model.query(prompt, editor.OverlayTitles),
-                                          trace=trace)
+            def generate():
+                response, usage = model.query(prompt, editor.OverlayTitles)
+                checked = title_result(response.model_dump(), fallback, used=used | excluded, start=clip["start"])
+                if checked["origin"] != "ai" or any(v.casefold() in used | excluded for v in checked["variants"]):
+                    raise media.EditError("AI не предложил три уникальных заголовка. Повторите генерацию или задайте заголовок вручную.")
+                return response, usage
+
+            answer, _ = self._cloud_cache(["manual-title-v2", clip["id"], bounds, generation, editor.stable_id(context)],
+                                          editor.OverlayTitles, generate, trace=trace)
             result = title_result(answer.model_dump(), fallback, used=used | excluded, start=clip["start"])
-            if result["origin"] != "ai" or len(result["variants"]) != 3:
-                raise media.EditError("AI не предложил три уникальных заголовка. Повторите генерацию или задайте заголовок вручную.")
+            clip.pop("regenerate_title", None)
             return dict(result, bounds=bounds, generation=generation)
+        clip.pop("regenerate_title", None)
         if callable(getattr(model, "query", None)):
             with TemporaryDirectory(dir=work, prefix="title-") as directory:
                 proxy = Path(directory) / "clip.mp4"
@@ -1354,22 +1373,19 @@ class Job:
                                                 duration=prepared["duration"], title=clip.get("overlay_title"),
                                                 overlay_mode=data.get("overlay_mode"), dubbing=data.get("dubbing"),
                                                 sync_report=Path(filename).with_suffix(".sync.json").name)
+            manifest["clips"] = dict(sorted(manifest["clips"].items(), key=lambda item: positions.get(item[0], len(positions)+1)))
             editor.write_json(self.output / "manifest.json", manifest)
             clip.setdefault("manual_stage", {})["export"] = True
+            clip.pop("manual_error", None)
             self.update(clips=data["clips"], files=[row["file"] for row in manifest["clips"].values()],
                         output=str(self.output))
 
-        for n, clip in enumerate(clips, 1):
-            self.progress(f"Экспорт 1080×1920 · {n} из {len(clips)}", n - 1, len(clips))
+        def render_one(clip, filename):
             work = self.folder / clip["id"]
             prepared = editor.read_json(work / "prepared.json")
             if (not prepared or prepared.get("source_sha256") != source_hash(self.source)
                     or prepared["key"] != self.preview_identity(data, clip)):
                 raise media.EditError("Предпросмотр устарел. Соберите его повторно перед экспортом.")
-            suffix = re.sub(r"[^\w-]+", "-", clip["title"].lower(), flags=re.UNICODE).strip("-")[:48]
-            filename = (f"{positions[clip['id']]:02d}-{clip['id'][:8]}.mp4" if manual
-                        else f"{n:02d}-{suffix or clip['id'][:8]}.mp4")
-            files.append(filename)
             ad, ad_info = self._ad(data, clip)
             target = staging / filename
             existing = self.output / filename
@@ -1386,7 +1402,7 @@ class Job:
                         target.replace(existing)
                         report.replace(existing.with_suffix(".sync.json"))
                     save_export(clip, filename, prepared)
-                continue
+                return
             if output == existing and not manual:
                 raise media.EditError("Существующий экспорт отличается от предпросмотра. Создайте новую задачу.")
             if manual:
@@ -1409,6 +1425,28 @@ class Job:
                 target.replace(existing)
                 report.replace(existing.with_suffix(".sync.json"))
                 save_export(clip, filename, prepared)
+
+        failures = []
+        for n, clip in enumerate(clips, 1):
+            self.progress(f"Экспорт 1080×1920 · {n} из {len(clips)}", n - 1, len(clips))
+            if manual:
+                previous = manifest["clips"].get(clip["id"])
+                filename = previous["file"] if previous else f"{positions[clip['id']]:02d}-{clip['id'][:8]}.mp4"
+            else:
+                suffix = re.sub(r"[^\w-]+", "-", clip["title"].lower(), flags=re.UNICODE).strip("-")[:48]
+                filename = f"{n:02d}-{suffix or clip['id'][:8]}.mp4"
+            try:
+                render_one(clip, filename)
+            except media.EditError as error:
+                if not manual:
+                    raise
+                failures.append(clip["title"])
+                clip["manual_error"] = str(error)
+                self.update(clips=data["clips"], manual_failures=failures)
+            else:
+                files.append(filename)
+        if failures:
+            raise media.EditError("Некоторые клипы не прошли экспорт. Готовые MP4 сохранены.")
         if self.output.is_dir():
             if any(not (self.output / f).is_file() for f in files):
                 raise media.EditError("Итоговая папка была изменена. Верните сохранённые файлы или создайте новую задачу.")
@@ -1416,7 +1454,8 @@ class Job:
                 staging.rmdir()
         else:
             staging.rename(self.output)
-        self.update(status="done", files=files, output=str(self.output), progress=None)
+        self.update(status="done", files=files, output=str(self.output), progress=None,
+                    **({"manual_failures": []} if manual else {}))
 
 
 class Jobs:

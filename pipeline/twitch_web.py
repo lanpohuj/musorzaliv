@@ -728,7 +728,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if action == "pause":
                 return manager.pause_analysis(job)
             if action == "back":
-                if state["status"] != "failed" or state.get("operation") == "export" or job_id in manager.uploading:
+                if (state["status"] != "failed" or (state.get("operation") == "export" and not state.get("manual_mode"))
+                        or job_id in manager.uploading):
                     raise media.EditError("Вернуться с этого этапа сейчас нельзя.")
                 return job.update(status=state["previous"], error=None)
             changes = {}
@@ -840,7 +841,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     @app.post("/api/jobs/{job_id}/open", dependencies=write)
     def open_folder(job_id: str):
         job = manager.get(job_id)
-        if job.read()["status"] != "done" or not job.output.is_dir():
+        state = job.read()
+        partial = state["status"] == "failed" and state.get("manual_mode") and state.get("files")
+        if (state["status"] != "done" and not partial) or not job.output.is_dir():
             raise media.EditError("Папка экспорта ещё недоступна.")
         if sys.platform == "darwin":
             subprocess.Popen(["open", str(job.output)])

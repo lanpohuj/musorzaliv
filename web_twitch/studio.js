@@ -324,7 +324,7 @@ function action(name, confirmed = false, riverConfirmation = null) {
     const seconds = chosen.reduce((total, clip) => total + clip.end-clip.start, 0);
     const words = chosen.reduce((total, clip) => total + (clip.local_asr?.words || 0), 0);
     const note = stage === "script"
-      ? `River · ${chosen.length} эпизодов, ${words || "ожидается"} слов. Ориентир $0.02–$${(seconds/4000+.09).toFixed(2)} за анализ, перевод и заголовки. Зависит от токенов и повторов.`
+      ? `River · ${chosen.length} эпизодов, ${words || "ожидается"} слов. Ориентир $0.02–$${(seconds/3500+.11).toFixed(2)} за анализ, перевод, проверку смысла и заголовки. Зависит от токенов и повторов.`
       : $("dubbing-cost").textContent + " · При необходимости новые заголовки готовит River.";
     confirmAnalysis("Подтвердить смету и начать", () => action(name, true, riverConfirmation), note);
     return;
@@ -451,11 +451,12 @@ function renderActions() {
     else panel.append(button("Выбрать исходное видео", () => $("local").click(), "primary"));
   }
   if (job.status === "failed") {
-    if (job.operation !== "export") add("Вернуться к настройкам", "back", "secondary");
+    if (job.operation !== "export" || job.manual_mode) add("Вернуться к настройкам", "back", "secondary");
     add(job.operation === "analyze" ? "Продолжить анализ" : "Повторить этап", "retry", "primary");
   }
-  if (job.status === "done") {
-    panel.append(button("Открыть папку", () => perform(() => json(route("/open"), { method: "POST" })), "primary"));
+  if (job.status === "done" || job.status === "failed" && job.manual_mode && job.files?.length) {
+    panel.append(button("Открыть папку", () => perform(() => json(route("/open"), { method: "POST" })),
+      job.status === "done" ? "primary" : "secondary"));
   }
 }
 
@@ -862,6 +863,91 @@ function referencePlayer(clip, panel) {
   return { wrap, tools, player, time: source.time, seek: source.seek };
 }
 
+function titleComposition(clip, reference) {
+  const canvas = element("canvas", {width: 540, height: 960, className: "title-composition",
+    ariaLabel: "Кадр с черновым оформлением заголовка"});
+  const details = element("details", {className: "title-composition-panel"}, [
+    element("summary", {textContent: "Настроить заголовок на кадре"}),
+    canvas, element("small", {className: "muted", textContent: "Перетащите заголовок вверх или вниз. Итоговый вид проверяется в предпросмотре."}),
+  ]);
+  const controls = element("div", {className: "controls-row"});
+  const fields = new Map();
+  for (const [id, label] of [["title-font", "Шрифт"], ["title-size", "Размер"], ["title-top", "Отступ сверху"],
+      ["title-outline", "Обводка"], ["title-color", "Текст"], ["title-border", "Цвет обводки"]]) {
+    const field = $(id).cloneNode(true);
+    field.removeAttribute("id");
+    field.addEventListener("input", () => {
+      if (field.value === "") return;
+      $(id).value = field.value;
+      $(id).dispatchEvent(new Event("input"));
+    });
+    fields.set(id, field);
+    controls.append(element("label", {}, [label, field]));
+  }
+  details.append(controls);
+  const context = canvas.getContext("2d");
+
+  function draw() {
+    if (!details.open || !context) return;
+    const [width, height] = [canvas.width, canvas.height];
+    const size = Math.min(76, Math.max(26, $("title-size").valueAsNumber || 62));
+    const margin = Math.min(450, Math.max(140, $("title-top").valueAsNumber || 210));
+    const title = (clip.titleDraft ?? clip.overlay_title?.text ?? "").trim();
+    const band = title ? (margin+5*size+20)/2 : 0;
+    context.fillStyle = "#171820";
+    context.fillRect(0, 0, width, height);
+    const player = reference.player;
+    if (player.readyState >= 2 && player.videoWidth && player.videoHeight) {
+      const ratio = Math.min(width/player.videoWidth, (height-band)/player.videoHeight);
+      const [w, h] = [player.videoWidth*ratio, player.videoHeight*ratio];
+      context.drawImage(player, (width-w)/2, band+(height-band-h)/2, w, h);
+    }
+    if (!title) return;
+    context.font = "bold " + size/2 + "px " + JSON.stringify($("title-font").value) + ", sans-serif";
+    context.textAlign = "center";
+    context.textBaseline = "top";
+    context.strokeStyle = $("title-border").value;
+    context.fillStyle = $("title-color").value;
+    context.lineWidth = Math.max(0, $("title-outline").valueAsNumber || 0);
+    context.lineJoin = "round";
+    const rows = [];
+    for (const word of title.split(/\s+/)) {
+      const previous = rows.at(-1);
+      if (previous && context.measureText(previous + " " + word).width <= width-140) {
+        rows[rows.length-1] = previous + " " + word;
+      } else rows.push(word);
+    }
+    rows.forEach((row, index) => {
+      const y = margin/2+index*size*.6;
+      if (context.lineWidth > 0) context.strokeText(row, width/2-10, y, width-140);
+      context.fillText(row, width/2-10, y, width-140);
+    });
+  }
+  const move = event => {
+    const bounds = canvas.getBoundingClientRect();
+    $("title-top").value = Math.round(Math.min(450, Math.max(140, (event.clientY-bounds.top)*1920/bounds.height)));
+    $("title-top").dispatchEvent(new Event("input"));
+  };
+  canvas.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || !(clip.titleDraft ?? clip.overlay_title?.text ?? "").trim()) return;
+    const bounds = canvas.getBoundingClientRect();
+    if ((event.clientY-bounds.top)*1920/bounds.height > 450+5*76) return;
+    canvas.setPointerCapture(event.pointerId);
+    move(event);
+  });
+  canvas.addEventListener("pointermove", event => {
+    if (canvas.hasPointerCapture(event.pointerId)) move(event);
+  });
+  for (const event of ["timeupdate", "seeked", "loadeddata"]) reference.player.addEventListener(event, draw);
+  const refresh = () => {
+    fields.forEach((field, id) => { if (field.value !== $(id).value) field.value = $(id).value; });
+    draw();
+  };
+  details.addEventListener("toggle", refresh);
+  details.addEventListener("title-style", refresh);
+  return { details, draw };
+}
+
 function renderClips() {
   const root = $("clips");
   const interrupted = ["paused", "failed"].includes(state.job.status)
@@ -945,12 +1031,14 @@ function renderClips() {
       if (clip.manual_error) controls.prepend(element("p", {className: "notice error", textContent: clip.manual_error}));
     }
     if ($("overlay-mode").value !== "subtitles_only") {
+      const composition = state.job.manual_mode ? titleComposition(clip, reference) : null;
       const title = element("input", { type: "text", maxlength: 90, value: clip.titleDraft ?? clip.overlay_title?.text ?? "",
         placeholder: "AI подготовит заголовок при сборке" });
       title.addEventListener("input", () => {
         clip.titleDraft = title.value;
         clip.regenerate_title = false;
         dirty();
+        composition?.draw();
       });
       controls.append(element("label", {}, ["Заголовок в кадре", title]));
       if (clip.overlay_title?.variants?.length) {
@@ -959,6 +1047,7 @@ function renderClips() {
             if (value) {
               title.value = clip.titleDraft = value;
               clip.regenerate_title = false;
+              composition?.draw();
             }
           }));
         controls.append(element("small", {className: "muted", textContent: clip.overlay_title.reason}));
@@ -972,6 +1061,7 @@ function renderClips() {
       regenerate.dataset.titleRegenerate = "";
       regenerate.disabled = !clip.selected;
       controls.append(regenerate);
+      if (composition) controls.append(composition.details);
     }
     if (Number.isFinite(clip.hook_time)) controls.prepend(element("small", {className: "muted",
       textContent: "Хук на " + (clip.hook_time - original.start).toFixed(1) + " с · развязка на "
@@ -1199,6 +1289,13 @@ for (const id of ["overlay-mode", "dubbing", ...Object.values(titleStyleInputs).
       $("title-style").hidden = $("overlay-mode").value === "subtitles_only";
     }
     if (state.job && ["overlay-mode", "dubbing"].includes(id)) renderClips();
+  });
+}
+for (const [id] of Object.values(titleStyleInputs)) {
+  $(id).addEventListener("input", () => {
+    for (const panel of document.querySelectorAll(".title-composition-panel[open]"))
+      panel.dispatchEvent(new Event("title-style"));
+    dirty();
   });
 }
 

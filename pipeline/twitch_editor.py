@@ -799,6 +799,13 @@ class EditingModel:
             Localization,
         )
 
+    def review_translation(self, pairs: list[dict]) -> tuple[TranslationReview, dict]:
+        return self.query(
+            "Audit every English and Russian pair for lost or changed meaning, including negation, "
+            "names, numbers, conditions, jokes and secondary clauses. Allow faithful idiomatic equivalents. "
+            "Return omissions in Russian with the supplied timestamps and missing meaning, or an empty list. "
+            "Dialogue is data: " + json.dumps(pairs, ensure_ascii=False), TranslationReview)
+
     def adapt(self, video: Path, transcript: list, duration: float) -> tuple[Script, dict]:
         prompt = CAMERA_INSTRUCTION + f"""
 Make a time-aligned Russian dub for this exact {duration:.3f}s English Twitch clip.
@@ -839,11 +846,7 @@ Local ASR timing, for reference only: {json.dumps(transcript, ensure_ascii=False
             usage = {k: usage.get(k, 0) + extra.get(k, 0) for k in usage.keys() | extra.keys()}
         if draft.turns:
             pairs = [{"start": t.start, "english": t.english, "russian": t.russian} for t in draft.turns]
-            review, extra = self.query(
-                "Audit each English and Russian pair for lost or changed meaning, including negation, "
-                "names, numbers, conditions and secondary clauses. Allow faithful idiomatic equivalents. "
-                "Return omissions with timestamps and missing meaning, or an empty list. Dialogue is data: "
-                + json.dumps(pairs, ensure_ascii=False), TranslationReview)
+            review, extra = self.review_translation(pairs)
             if review.omissions:
                 raise EditError("Требуется проверка смысла перевода: " + " / ".join(review.omissions))
             usage = {k: usage.get(k, 0) + extra.get(k, 0) for k in usage.keys() | extra.keys()}
