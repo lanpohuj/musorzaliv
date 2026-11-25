@@ -45,6 +45,14 @@ class SpeechIntegrityTests(TestCase):
         self.assertFalse(same_unsubtitled_speech(expected, actual.replace("L2", "LT")))
         self.assertFalse(same_unsubtitled_speech(expected, actual.replace("№10", "№11")))
         self.assertFalse(same_unsubtitled_speech(expected, actual.replace("Не ", "")))
+        self.assertTrue(same_unsubtitled_speech("От тридцати до двухсот тысяч.", "От 30 до 200 тысяч."))
+        self.assertFalse(same_unsubtitled_speech("От тридцати до двухсот тысяч.", "От 30 до 300 тысяч."))
+        self.assertTrue(same_unsubtitled_speech("Отложи пять тысяч.", "Отложи 5000."))
+        self.assertFalse(same_unsubtitled_speech("Отложи пять тысяч.", "Отложи 50000."))
+        self.assertTrue(same_unsubtitled_speech("От тысячи до двух тысяч.", "От 1000 до 2000."))
+        self.assertFalse(same_unsubtitled_speech("Тысячи людей.", "1000 людей."))
+        self.assertTrue(same_unsubtitled_speech("Ганадо Джейсона", "Ганада Джейсона"))
+        self.assertFalse(same_unsubtitled_speech("Ганадо Джейсона", "Ганада Люсии"))
 
     def test_local_verifier_must_independently_confirm_all_words(self):
         turn = {"start": 0., "russian": "Не открывай"}

@@ -33,6 +33,13 @@ RUSSIAN_CARDINAL_TOKENS = dict(zip(
      "тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто сто").split(),
     [str(n) for n in (*range(21), *range(30, 101, 10))], strict=True))
 RUSSIAN_CARDINAL_TOKENS.update(нуль="0", одна="1", одно="1", одну="1", две="2")
+RUSSIAN_CARDINAL_TOKENS.update({
+    "одного": "1", "двух": "2", "трех": "3", "четырех": "4", "пяти": "5", "шести": "6",
+    "семи": "7", "восьми": "8", "девяти": "9", "десяти": "10", "двадцати": "20",
+    "тридцати": "30", "сорока": "40", "пятидесяти": "50", "шестидесяти": "60",
+    "семидесяти": "70", "восьмидесяти": "80", "девяноста": "90", "ста": "100",
+    "двести": "200", "двухсот": "200", "триста": "300", "трехсот": "300",
+})
 
 
 def same_spoken_tokens(expected, actual):
@@ -50,6 +57,8 @@ SPOKEN_VIDEO_NAMES = {
     ("эл", "ти"): "lt", ("эл", "2"): "l2",
     ("райди", "ми"): "rydeme", ("райд", "ми"): "rydeme",
     ("ryde", "mi"): "rydeme", ("ryde", "me"): "rydeme",
+    ("в", "начале"): "вначале",
+    ("ганадо", "джейсона"): "jason_ganado", ("ганада", "джейсона"): "jason_ganado",
 }
 
 
@@ -62,7 +71,14 @@ def same_unsubtitled_speech(expected, actual):
         i = 0
         while i < len(words):
             pair = tuple(words[i:i+2])
-            if len(pair) == 2 and pair in SPOKEN_VIDEO_NAMES:
+            if (len(pair) == 2 and pair[1] in {"тысяча", "тысячи", "тысяч", "тысячу"}
+                    and re.fullmatch(r"[1-9][0-9]{0,2}", pair[0])):
+                result.append(str(int(pair[0])*1000))
+                i += 2
+            elif pair == ("от", "тысячи") or pair == ("до", "тысячи"):
+                result.extend((pair[0], "1000"))
+                i += 2
+            elif len(pair) == 2 and pair in SPOKEN_VIDEO_NAMES:
                 result.append(SPOKEN_VIDEO_NAMES[pair])
                 i += 2
             else:
