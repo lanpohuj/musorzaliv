@@ -74,6 +74,9 @@ class SpeechIntegrityTests(TestCase):
                 editor.dub_turn(line(0, "no").model_dump(), "voice", root, fish, model, speech)
             model.shorten.assert_not_called()
             fish.synthesize.assert_called_once()
+            with self.assertRaises(media.EditError):
+                editor.dub_turn(line(0, "no").model_dump(), "voice", root, fish, model, speech)
+            fish.synthesize.assert_called_once()
 
     def test_repeated_words_have_distinct_source_positions(self):
         from pipeline.speech_integrity import attach_source_spans

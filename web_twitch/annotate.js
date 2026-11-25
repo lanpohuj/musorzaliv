@@ -124,6 +124,25 @@ async function start() {
     render();
     $("notice").textContent = "Метка сохранена.";
   };
+  $("build").onclick = async () => {
+    if (!gold.reviewed || !gold.events.length) {
+      $("notice").textContent = "Отметьте завершение разметки и сохраните хотя бы одну метку.";
+      return;
+    }
+    $("build").disabled = true;
+    try {
+      const {token} = await (await fetch("/api/status")).json();
+      const response = await fetch(path + "/manual-annotations", {method: "POST",
+        headers: {"Content-Type": "application/json", "x-twitch-token": token},
+        body: JSON.stringify({annotation: gold})});
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Проверьте поля разметки.");
+      location.href = "/?job=" + encodeURIComponent(result.id);
+    } catch (error) {
+      $("notice").textContent = error.message;
+      $("build").disabled = false;
+    }
+  };
   $("export").onclick = () => {
     const text = JSON.stringify(gold, null, 2);
     $("json").value = text;

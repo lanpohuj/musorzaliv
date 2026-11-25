@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark">
 <title>Ручная разметка исходника</title>
 <link rel="stylesheet" href="/ui/studio.css">
-<script src="/ui/annotate.js" defer></script>
+<script src="/ui/annotate.js?v=2" defer></script>
 </head>
 <body>
 <main>
@@ -44,6 +44,7 @@
 <label>Имя редактора (необязательно) <input id="annotator" maxlength="120"></label>
 <label class="checkbox"><input id="verified" type="checkbox"> Я просмотрел весь исходник и закончил разметку</label>
 <div class="controls-row">
+<button type="button" class="button primary" id="build">Создать клипы по моим меткам</button>
 <button type="button" class="button secondary" id="export">Выгрузить JSON</button>
 <label>Открыть прежнюю разметку <input id="import" type="file" accept=".json,application/json"></label>
 </div>

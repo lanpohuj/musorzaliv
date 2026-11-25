@@ -5,11 +5,11 @@ const state = { token: "", id: null, job: null, draft: [], jobs: [], busy: false
 const phases = {
   watching: "Наблюдение за эфиром", live_done: "Наблюдение завершено",
   created: "Подготовка", loading: "Загрузка исходника", source_ready: "Настройка задачи",
-  analyzing: "Поиск моментов", review: "Отбор клипов", translating: "Адаптация",
+  analyzing: "Поиск моментов", review: "Отбор клипов", transcribing: "Распознавание речи", translating: "Адаптация",
   scripted: "Проверка дубляжа", preparing: "Сборка предпросмотра",
   preview: "Предпросмотр", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван", paused: "Анализ на паузе",
 };
-const active = new Set(["watching", "loading", "analyzing", "translating", "preparing", "exporting"]);
+const active = new Set(["watching", "loading", "analyzing", "transcribing", "translating", "preparing", "exporting"]);
 const editPhases = new Set(["review", "scripted", "preview", "done"]);
 
 function element(tag, properties = {}, children = []) {
@@ -193,7 +193,7 @@ function apply(job, keepDraft = false) {
 }
 
 const titleStyleInputs = {
-  font_size: ["title-size", 62], top_margin: ["title-top", 210], outline_width: ["title-outline", 7],
+  font_family: ["title-font", "Dela Gothic One"], font_size: ["title-size", 62], top_margin: ["title-top", 210], outline_width: ["title-outline", 7],
   duration: ["title-duration", 4], font_color: ["title-color", "&H00FFFFFF"],
   outline_color: ["title-border", "&H00000000"], animation: ["title-animation", true],
 };
@@ -203,7 +203,7 @@ function assColor(rgb) {
 function titleSettings() {
   return Object.fromEntries(Object.entries(titleStyleInputs).map(([key, [id]]) => {
     const el = $(id);
-    return [key, el.type === "checkbox" ? el.checked : el.type === "color" ? assColor(el.value) : el.valueAsNumber];
+    return [key, el.type === "checkbox" ? el.checked : el.type === "color" ? assColor(el.value) : el.tagName === "SELECT" ? el.value : el.valueAsNumber];
   }));
 }
 function loadTitleSettings(settings) {
@@ -311,11 +311,22 @@ function confirmAnalysis(label, run, note = analysisNote()) {
 
 function action(name, confirmed = false, riverConfirmation = null) {
   const pending = state.job?.river_uncertain;
-  if (!confirmed && pending && ["analyze", "retry"].includes(name)) {
+  if (!confirmed && pending && ["analyze", "retry", "script", "preview"].includes(name)) {
     confirmAnalysis("Повторить запрос River", () => action(name, true, pending.token),
       "River мог списать средства за потерянный ответ. Повтор этой проверки может быть оплачен отдельно. "
       + "Сохранённые результаты будут взяты из кеша, затем Studio продолжит оставшиеся этапы. "
       + analysisNote());
+    return;
+  }
+  const stage = name === "retry" ? state.job?.operation : name;
+  if (!confirmed && state.job?.manual_mode && ["script", "preview"].includes(stage)) {
+    const chosen = state.draft.filter(clip => clip.selected);
+    const seconds = chosen.reduce((total, clip) => total + clip.end-clip.start, 0);
+    const words = chosen.reduce((total, clip) => total + (clip.local_asr?.words || 0), 0);
+    const note = stage === "script"
+      ? `River · ${chosen.length} эпизодов, ${words || "ожидается"} слов. Ориентир $0.02–$${(seconds/4000+.09).toFixed(2)} за анализ, перевод и заголовки. Зависит от токенов и повторов.`
+      : $("dubbing-cost").textContent + " · При необходимости новые заголовки готовит River.";
+    confirmAnalysis("Подтвердить смету и начать", () => action(name, true, riverConfirmation), note);
     return;
   }
   if (!confirmed && ["analyze", "more"].includes(name)) {
@@ -328,6 +339,7 @@ function action(name, confirmed = false, riverConfirmation = null) {
     const job = await json(route("/action"), { method: "POST", json: {
       action: name,
       river_confirmation: riverConfirmation,
+      confirm_manual_cost: confirmed,
       analysis_quality: $("analysis-quality").value,
       editorial_genre: $("analysis-genre").value,
       overlay_mode: $("overlay-mode").value,
@@ -338,6 +350,44 @@ function action(name, confirmed = false, riverConfirmation = null) {
     } });
     apply(editPhases.has(job.status) ? await json(route()) : job);
   });
+}
+
+async function importManualAnnotations(annotation, source = null) {
+  const response = await fetch("/api" + route("/manual-annotations"), {method: "POST",
+    headers: {"Content-Type": "application/json", "x-twitch-token": state.token},
+    body: JSON.stringify({annotation, confirmed_source_id: source})});
+  const result = await response.json();
+  if (response.status === 409 && result.source_id) {
+    const panel = $("actions");
+    const offer = element("div", {className: "panel", id: "manual-source-confirmation"}, [
+      element("p", {textContent: result.detail + " · " + result.duration + " с (в JSON " + result.annotation_duration + " с)."}),
+      element("small", {textContent: "В видео: " + result.source_id + " · В JSON: " + result.annotation_source_id}),
+      button("Подтверждаю, что это тот же исходник", () =>
+        perform(() => importManualAnnotations(annotation, result.source_id))),
+      button("Отмена", () => offer.remove()),
+    ]);
+    $("manual-source-confirmation")?.remove();
+    panel.append(offer);
+    return;
+  }
+  if (!response.ok) throw new Error(stringifyError(result.detail));
+  apply(await json("/jobs/" + encodeURIComponent(result.id)));
+}
+
+function manualActions(panel) {
+  const picker = element("input", {type: "file", accept: ".json,application/json", hidden: true});
+  picker.addEventListener("change", () => {
+    const file = picker.files[0];
+    if (!file) return;
+    perform(async () => {
+      if (file.size > 2_000_000) throw new Error("Файл разметки слишком большой.");
+      let data;
+      try { data = JSON.parse(await file.text()); } catch { throw new Error("Файл разметки не является JSON."); }
+      await importManualAnnotations(data);
+    });
+  });
+  panel.append(picker, button("Создать клипы по моей разметке", () => picker.click()),
+    button("Выбрать интервалы вручную", () => perform(() => importManualAnnotations(null))));
 }
 
 function renderActions() {
@@ -354,7 +404,7 @@ function renderActions() {
     panel.append(link);
   }
   if (job.source_info && !active.has(job.status)) {
-    panel.append(element("a", {href: "/ui/annotate.html?job=" + encodeURIComponent(job.id),
+    panel.append(element("a", {href: "/ui/annotate.html?job=" + encodeURIComponent(job.id) + "&build=1",
       textContent: "Ручная разметка видео"}));
   }
   if (job.highlight_trace) {
@@ -374,7 +424,11 @@ function renderActions() {
   if (job.status === "paused") add("Продолжить анализ", "retry", "primary");
   if (job.status === "review" && (job.analysis_remaining?.candidates || job.analysis_remaining?.windows))
     add("Проверить резерв", "more", "secondary");
-  if (job.status === "source_ready") add("Найти моменты", "analyze", "primary");
+  if (job.status === "source_ready" && !job.manual_mode) add("Найти моменты", "analyze", "primary");
+  if (!job.manual_mode && job.source_info && ["source_ready", "review", "scripted", "preview", "done"].includes(job.status))
+    manualActions(panel);
+  if (job.manual_mode && job.status === "review" && job.clips.some(clip => clip.selected && !clip.local_asr))
+    add("Распознать речь локально", "manual-asr", "secondary");
   if (job.status === "review" && job.clips.length) {
     if ($("dubbing").checked) add("Подготовить перевод", "script", "primary");
     else add("Собрать предпросмотр", "preview", "primary");
@@ -388,7 +442,7 @@ function renderActions() {
     }
   }
   if (job.status === "preview" && !job.previewDirty) add("Экспортировать клипы", "export", "primary");
-  if (["review", "scripted", "preview", "done"].includes(job.status))
+  if (!job.manual_mode && ["review", "scripted", "preview", "done"].includes(job.status))
     panel.append(button("Повторить поиск в новой задаче", () =>
       confirmAnalysis("Запустить повторный поиск", () => perform(async () =>
         apply(await json(route("/rescan"), {method: "POST"})))), "secondary"));
@@ -811,7 +865,7 @@ function referencePlayer(clip, panel) {
 function renderClips() {
   const root = $("clips");
   const interrupted = ["paused", "failed"].includes(state.job.status)
-    && state.job.operation === "analyze" && state.job.candidate_library?.length;
+    && ((state.job.operation === "analyze" && state.job.candidate_library?.length) || state.job.manual_mode);
   root.hidden = !editPhases.has(state.job.status) && !interrupted;
   if (root.hidden) return;
   const comparison = button(state.baseOrder ? "Персональный порядок" : "Сравнить с базовым порядком", () => {
@@ -830,7 +884,7 @@ function renderClips() {
     textContent: state.baseOrder ? "Базовый порядок для этой подборки."
       : personalization.changed ? "Порядок учитывает оценки на других видео (" + personalization.evidence_sources + ")."
       : "Для этой подборки получилось то же расположение, что и в базовом порядке."}));
-  const sections = [controls, sourceEditor(), candidateLibrary(),
+  const sections = [controls, sourceEditor(), ...(state.job.manual_mode ? [] : [candidateLibrary()]),
     element("h3", {textContent: "Подборка для экспорта"})];
   if (!state.draft.length) {
     const {covered_windows, candidates, finalists} = state.job;
@@ -851,7 +905,8 @@ function renderClips() {
     ]);
     const reference = referencePlayer(clip, panel);
     const preview = element("video", { controls: true, preload: "none", className: "portrait", playsInline: true });
-    const hasPreview = !state.job.previewDirty && state.job.status === "preview" && clip.selected && !!original.preview_key;
+    const hasPreview = !state.job.previewDirty && (state.job.status === "preview" || state.job.manual_mode && ["failed", "done", "scripted"].includes(state.job.status))
+      && clip.selected && !!original.preview_key;
     const media = element("div");
     if (hasPreview) {
       preview.src = "/api" + route("/media/" + clip.id + "/preview") + "?v=" + original.preview_key;
@@ -881,6 +936,14 @@ function renderClips() {
       ]),
       reference.tools, feedbackControls(clip),
     ]);
+    if (state.job.manual_mode) {
+      const stage = original.manual_stage || {};
+      const labels = [["asr", "ASR"], ["translation", "Перевод"], ["tts", "TTS"], ["sync", "Синхронизация"],
+                      ["preview", "Предпросмотр"], ["export", "Экспорт"]];
+      controls.prepend(element("p", {className: "muted", textContent: labels
+        .map(([key, name]) => name + (stage[key] ? " ✓" : " —")).join(" · ")}));
+      if (clip.manual_error) controls.prepend(element("p", {className: "notice error", textContent: clip.manual_error}));
+    }
     if ($("overlay-mode").value !== "subtitles_only") {
       const title = element("input", { type: "text", maxlength: 90, value: clip.titleDraft ?? clip.overlay_title?.text ?? "",
         placeholder: "AI подготовит заголовок при сборке" });

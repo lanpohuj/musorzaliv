@@ -18,7 +18,7 @@ import traceback
 from uuid import uuid4
 
 from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, title_result
-from . import analysis_plan, story_analysis, editorial_preferences as pref
+from . import analysis_plan, story_analysis, editorial_preferences as pref, manual_annotations
 from .highlight_trace import SelectionTrace, remote_observer
 from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain
 from .speech_integrity import attach_source_spans, source_hash, tokens
@@ -34,6 +34,7 @@ CLIP_ID = re.compile(r"[a-f0-9]{20}")
 BUSY = {
     "load": "loading",
     "analyze": "analyzing",
+    "manual-asr": "transcribing",
     "script": "translating",
     "preview": "preparing",
     "export": "exporting",
@@ -41,6 +42,7 @@ BUSY = {
 NEXT = {
     "load": {"created"},
     "analyze": {"source_ready"},
+    "manual-asr": {"review"},
     "script": {"review", "scripted", "preview"},
     "preview": {"review", "scripted", "preview"},
     "export": {"preview"},
@@ -895,8 +897,7 @@ class Job:
         finally:
             temp.unlink(missing_ok=True)
 
-    def _script_clip(self, clip: dict, model: editor.EditingModel,
-                     speech: editor.LocalSpeech, has_audio: bool) -> bool:
+    def _clip_speech(self, clip, speech, has_audio):
         folder = self.folder / clip["id"]
         folder.mkdir(exist_ok=True)
         start, end = clip["start"], clip["end"]
@@ -904,9 +905,6 @@ class Job:
         fingerprint = source_hash(self.source)
         identity = editor.stable_id([editor.EDITOR_VERSION, fingerprint, provenance, start, end,
                                      editor.analysis_config()[:2]])
-        if clip.get("scripted") and clip.get("script_key") == identity and clip.get("source_sha256") == fingerprint:
-            return False
-        proxy = folder / "script.partial.mp4"
         transcript_path = folder / f"speech-{identity}.json"
         language_path = folder / f"language-{identity}.json"
         transcript = editor.read_json(transcript_path)
@@ -920,6 +918,75 @@ class Job:
             detected = "ru" if getattr(speech, "detected_language", None) == "ru" and russian_only else "other"
             editor.write_json(transcript_path, transcript)
             editor.write_json(language_path, detected)
+        return identity, fingerprint, provenance, transcript_path, transcript, detected
+
+    def manual_asr(self):
+        data = self.read()
+        if not data.get("manual_mode"):
+            raise media.EditError("Локальная подготовка предназначена для ручной подборки.")
+        speech = editor.LocalSpeech()
+        clips = data["clips"]
+        selected = [clip for clip in clips if clip["selected"]]
+        for i, clip in enumerate(selected, 1):
+            self.progress(f"Распознавание речи · {clip['title']}", i-1, len(selected))
+            identity, fingerprint, provenance, transcript_path, transcript, detected = self._clip_speech(
+                clip, speech, data["source_info"]["audio"])
+            clip.update(manual_stage={**clip.get("manual_stage", {}), "asr": True},
+                        local_asr=dict(words=sum(len(tokens(row["text"])) for row in transcript),
+                                       utf8_bytes=sum(len(row["text"].encode()) for row in transcript),
+                                       segments=len(transcript), language=detected, key=identity))
+            self.update(clips=clips)
+        self.update(status="review", progress=None)
+
+    def _manual_content(self, clip, speech, has_audio, get_model, trace):
+        identity, _, _, _, transcript, _ = self._clip_speech(clip, speech, has_audio)
+        work = self.folder / clip["id"]
+        hints = [{k: row[k] for k in ("start", "end", "text")} for row in transcript]
+        annotation = clip.get("annotation") or {}
+        context = {k: annotation.get(k, "") for k in ("hook", "payoff", "notes")}
+        key = ["manual-content-v1", identity, context, editor.stable_id(hints)]
+
+        def describe():
+            with TemporaryDirectory(dir=work, prefix="content-") as temp:
+                proxy = Path(temp) / "episode.mp4"
+                media.cloud_window(self.source, clip["start"], clip["end"], proxy)
+                return get_model().describe_manual_episode(proxy, hints, context)
+
+        story, _ = self._cloud_cache(key, manual_annotations.EpisodeContent, describe, trace=trace)
+        clip.update(manual_content=story.model_dump(), manual_content_key=editor.stable_id(key))
+        return hints
+
+    def _manual_translation(self, identity, transcript, clip, get_model, trace):
+        turns = []
+        story = clip["manual_content"]
+        for source_rows in manual_annotations.translation_groups(transcript):
+            indexed = [dict(index=i, **{k: row[k] for k in ("start", "end", "text")}) for i, row in enumerate(source_rows)]
+
+            def translate():
+                reply, usage = get_model().localize_manual_batch(indexed, story)
+                if sorted(row.index for row in reply.lines) != list(range(len(indexed))):
+                    raise media.EditError("В переводе пропущены или повторены исходные реплики.")
+                if any(not re.search(r"[А-Яа-яЁё]", row.russian) or re.search(r"[一-鿿]", row.russian)
+                       for row in reply.lines):
+                    raise media.EditError("Проверьте язык перевода реплики.")
+                return reply, usage
+
+            result, _ = self._cloud_cache(["manual-translation-v1", identity, indexed, editor.stable_id(story)],
+                                          manual_annotations.Localization, translate, trace=trace)
+            for line in sorted(result.lines, key=lambda row: row.index):
+                source = indexed[line.index]
+                turns.append(editor.Turn(start=source["start"], end=source["end"], english=source["text"],
+                                         russian=line.russian, role=line.role, emotion=line.emotion))
+        return editor.Script(turns=turns, cameras=[])
+
+    def _script_clip(self, clip: dict, model: editor.EditingModel,
+                     speech: editor.LocalSpeech, has_audio: bool, *, manual_trace=None) -> bool:
+        folder = self.folder / clip["id"]
+        start, end = clip["start"], clip["end"]
+        identity, fingerprint, provenance, transcript_path, transcript, detected = self._clip_speech(clip, speech, has_audio)
+        if clip.get("scripted") and clip.get("script_key") == identity and clip.get("source_sha256") == fingerprint:
+            return False
+        proxy = folder / "script.partial.mp4"
         if detected == "ru":
             clip.update(turns=[], scripted=True, script_key=identity, asr=provenance, dub_original=True,
                         transcript_file=transcript_path.name, source_sha256=fingerprint,
@@ -935,10 +1002,14 @@ class Job:
             attach_source_spans(editor.checked_turns(aligned, end - start), transcript, start)
             return aligned, usage
 
-        try:
-            result, usage = self._cloud_cache(["script", identity, editor.stable_id(transcript)], editor.Script, adapt)
-        finally:
-            proxy.unlink(missing_ok=True)
+        if manual_trace is not None:
+            result = self._manual_translation(identity, transcript, clip, model, manual_trace)
+            usage = {"input": 0, "output": 0}
+        else:
+            try:
+                result, usage = self._cloud_cache(["script", identity, editor.stable_id(transcript)], editor.Script, adapt)
+            finally:
+                proxy.unlink(missing_ok=True)
         turns = editor.checked_turns(result, end - start)
         attach_source_spans(turns, transcript, start)
         warnings = []
@@ -972,15 +1043,44 @@ class Job:
                 model = editor.create_editor()
             return model
 
+        trace = (SelectionTrace(self.folder, source_hash(self.source), data["source_info"]["duration"], "manual-script")
+                 if data.get("manual_mode") else None)
+        if trace:
+            self.update(manual_trace=trace.path.name)
+        failures = []
+        used = set()
         try:
             for n, clip in enumerate(selected, 1):
                 self.progress(f"Адаптация реплик · клип {n} из {len(selected)}", n - 1, len(selected))
-                self._script_clip(clip, get_model, speech, data["source_info"]["audio"])
+                try:
+                    if trace:
+                        hints = self._manual_content(clip, speech, data["source_info"]["audio"], get_model, trace)
+                        clip.setdefault("manual_stage", {})["asr"] = True
+                    self._script_clip(clip, get_model, speech, data["source_info"]["audio"], manual_trace=trace)
+                    if trace:
+                        clip["manual_stage"]["translation"] = True
+                        if layers(data.get("overlay_mode", "subtitles_only"))[1]:
+                            clip["overlay_title"] = self._overlay_title(clip, get_model(), hints,
+                                                                       self.folder / clip["id"], used, trace=trace)
+                            used.add(clip["overlay_title"]["text"].casefold())
+                        clip.pop("manual_error", None)
+                except RiverAnalysisStop:
+                    self.update(clips=clips)
+                    raise
+                except media.EditError as error:
+                    if not trace:
+                        raise
+                    failures.append(clip["title"])
+                    clip["manual_error"] = str(error)
                 self.update(clips=clips)
         finally:
             if model:
                 model.close()
-        self.update(status="scripted", progress=None)
+        self.update(status="scripted", progress=None,
+                    **({"manual_failures": failures, "manual_usage": trace.request_totals()} if trace else {}))
+        if failures:
+            raise media.EditError("Некоторые клипы требуют проверки. Выполненные результаты сохранены.")
+
 
     def _ad(self, data: dict, clip: dict) -> tuple[Path | None, media.Media | None]:
         if not data.get("ad") or clip.get("ad_enabled", True) is False:
@@ -1006,7 +1106,7 @@ class Job:
             proxy.unlink(missing_ok=True)
         clip.update(cameras=editor.camera_spans(result.cameras, start, end-start), camera_review=key)
 
-    def _overlay_title(self, clip, model, transcript, work, used):
+    def _overlay_title(self, clip, model, transcript, work, used, *, trace=None):
         bounds = [clip["start"], clip["end"]]
         previous = clip.get("overlay_title") or {}
         regenerate = clip.pop("regenerate_title", False)
@@ -1022,6 +1122,18 @@ class Job:
         prompt = TITLE_PROMPT + "\n" + json.dumps(context, ensure_ascii=False)
         fallback = clip["title"] if not previous or previous.get("bounds") == bounds else clip.get("reason", "")
         answer = title_result(None, fallback, used=used, start=clip["start"])
+        if clip.get("manual_content") and callable(getattr(model, "query", None)):
+            generation = (previous.get("generation", 0)+1) if regenerate else 0
+            context = dict(story=clip["manual_content"], exclude=sorted(used | excluded),
+                           human_notes=clip.get("annotation", {}).get("notes", ""))
+            prompt = TITLE_PROMPT + "\n" + json.dumps(context, ensure_ascii=False)
+            answer, _ = self._cloud_cache(["manual-title-v1", clip["id"], bounds, generation, editor.stable_id(context)],
+                                          editor.OverlayTitles, lambda: model.query(prompt, editor.OverlayTitles),
+                                          trace=trace)
+            result = title_result(answer.model_dump(), fallback, used=used | excluded, start=clip["start"])
+            if result["origin"] != "ai" or len(result["variants"]) != 3:
+                raise media.EditError("AI не предложил три уникальных заголовка. Повторите генерацию или задайте заголовок вручную.")
+            return dict(result, bounds=bounds, generation=generation)
         if callable(getattr(model, "query", None)):
             with TemporaryDirectory(dir=work, prefix="title-") as directory:
                 proxy = Path(directory) / "clip.mp4"
@@ -1051,7 +1163,22 @@ class Job:
         captions_enabled, title_enabled = layers(mode)
         dubbing = data.get("dubbing", True)
         used_titles = set()
-        for clip in selected:
+        speech = editor.LocalSpeech()
+        model = fish = None
+        trace = (SelectionTrace(self.folder, source_hash(self.source), data["source_info"]["duration"], "manual-preview")
+                 if data.get("manual_mode") else None)
+        if trace:
+            self.update(manual_trace=trace.path.name)
+        failures = []
+
+        def get_model():
+            nonlocal model
+            if model is None:
+                model = editor.create_editor()
+            return model
+
+        def render_one(clip):
+            nonlocal model, fish
             self._ad(data, clip)
             previous_end = 0.
             for turn in clip["turns"] if dubbing else []:
@@ -1060,110 +1187,134 @@ class Job:
                 if previous_end > turn["start"]:
                     raise media.EditError("Реплики перекрываются. Подтвердите отдельные интервалы в редакторе.")
                 previous_end = turn["end"]
-        speech = editor.LocalSpeech()
-        model = fish = None
+            work = self.folder / clip["id"]
+            work.mkdir(exist_ok=True)
+            if mode != "title_only" and clip.get("camera_mode") == "auto":
+                if model is None:
+                    model = editor.create_editor()
+                self._review_camera(clip, model, work)
+            synthesize = dubbing and not clip.get("dub_original")
+            if synthesize and clip.get("speech_warnings") and not clip.get("speech_reviewed"):
+                raise media.EditError("Сверьте отмеченные места с оригиналом и подтвердите проверку в редакторе.")
+            if dubbing and (clip.get("source_sha256") != source_hash(self.source) or not clip.get("script_key") or (data["source_info"]["audio"] and
+                    clip.get("asr") != speech.provenance((clip.get("asr") or {}).get("language", "en"), False))):
+                raise media.EditError("Параметры ASR изменились. Подготовьте перевод заново.")
+            transcript = []
+            fingerprint = source_hash(self.source)
+            provenance = clip.get("asr")
+            clip["preview_source_sha256"] = fingerprint
+            if not dubbing:
+                provenance = speech.provenance(source_language, False) if data["source_info"]["audio"] else None
+                clip["original_asr"] = provenance
+                if data["source_info"]["audio"] and (captions_enabled or title_enabled):
+                    key = editor.stable_id([fingerprint, provenance, clip["start"], clip["end"]])
+                    path = work / f"original-{key}.json"
+                    transcript = editor.read_json(path)
+                    if transcript is None:
+                        transcript = speech.from_video(self.source, work, True, vad_filter=False,
+                                                       start=clip["start"], end=clip["end"],
+                                                       **({"language": None} if source_language is None else {}))
+                        editor.write_json(path, transcript)
+            elif (title_enabled or clip.get("dub_original")) and clip.get("transcript_file"):
+                transcript = editor.read_json(work / clip["transcript_file"]) or []
+            if title_enabled:
+                if trace and not clip.get("manual_content"):
+                    self._manual_content(clip, speech, data["source_info"]["audio"], get_model, trace)
+                saved = clip.get("overlay_title") or {}
+                needs_title = (saved.get("bounds") != [clip["start"], clip["end"]] or clip.get("regenerate_title")
+                               or (saved.get("origin") != "manual" and saved.get("text", "").casefold() in used_titles))
+                if needs_title and model is None and editor.analysis_config()[2]:
+                    model = editor.create_editor()
+                clip["overlay_title"] = self._overlay_title(clip, model, transcript, work, used_titles, trace=trace)
+                used_titles.add(clip["overlay_title"]["text"].casefold())
+                self.update(clips=clips)
+            title = clip["overlay_title"]["text"] if title_enabled else ""
+            identity = self.preview_identity(data, clip)
+            target = work / "preview.mp4"
+            prepared = editor.read_json(work / "prepared.json")
+            if target.is_file() and clip.get("preview_key") == identity and prepared and prepared["key"] == identity:
+                voice = work / "voice.wav"
+                if not prepared["voice"] or (voice.is_file() and prepared.get("voice_sha256") == source_hash(voice)):
+                    if trace:
+                        clip.pop("manual_error", None)
+                        self.update(clips=clips)
+                    return
+            ad, ad_info = self._ad(data, clip)
+            parts, cues, resolved = [], [], []
+            split = media.frames(clip["ad_at"]) / media.FPS if ad else None
+            if captions_enabled and not synthesize:
+                cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
+            for i, turn in enumerate(clip["turns"] if synthesize else []):
+                role = turn["role"]
+                if clip.get("ad_at") is not None and ad:
+                    point = media.frames(clip["ad_at"]) / media.FPS
+                    if turn["start"] < point < turn["end"]:
+                        raise media.EditError(f"Реклама в клипе «{clip['title']}» прерывает реплику. "
+                                              "Выберите паузу между репликами.")
+                next_start = clip["turns"][i+1]["start"] if i+1 < len(clip["turns"]) else clip["end"]-clip["start"]
+                available_end = min(next_start, split) if split is not None and turn["end"] <= split else next_start
+                if fish is None:
+                    fish = editor.FishVoices()
+                try:
+                    path, spoken, captions = editor.dub_turn(turn, data["voices"][role], work, fish, get_model(), speech,
+                                                             available_end=available_end,
+                                                             **({"raw_root": self.folder / "fish-raw"} if trace else {}),
+                                                             **({} if captions_enabled else {"build_captions": False}))
+                except RiverAnalysisStop:
+                    raise
+                except media.EditError as error:
+                    raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
+                parts.append({"start": spoken["start"], "end": spoken["end"], "path": path})
+                cues.extend(captions)
+                shift = media.frames(ad_info.duration) / media.FPS if ad and spoken["start"] >= split else 0
+                spoken["output_slot_start"] = spoken["start"] + shift
+                spoken["output_audio_end"] = spoken["output_slot_start"] + spoken["tts_seconds"]
+                spoken["output_captions"] = [dict(c, start=c["start"]+shift, end=c["end"]+shift) for c in captions]
+                resolved.append(spoken)
+            voice = work / "voice.wav" if parts else None
+            if voice:
+                media.voice_track(parts, clip["end"] - clip["start"], voice)
+            duration = media.render(self.source, clip, data["source_info"]["audio"], work, target,
+                                    voice=voice, cues=cues, ad=ad, ad_info=ad_info, preview=True,
+                                    title=title, title_settings=data.get("title_settings"),
+                                    preserve_frame=mode == "title_only")
+            measurements = media.measure_dub_sync(target, voice, resolved) if voice else []
+            editor.write_json(work / "prepared.json", {"key": identity, "voice": bool(voice),
+                                                       "cues": cues, "duration": duration, "timeline": resolved,
+                                                       "title": title, "overlay_mode": mode,
+                                                       "source_start": clip["start"], "asr": provenance, "source_sha256": fingerprint,
+                                                       "voice_sha256": source_hash(voice) if voice else None,
+                                                       "preview_measurements": measurements})
+            clip.update(preview_key=identity, spoken=resolved, rendered_duration=duration)
+            if trace:
+                clip["manual_stage"] = {**clip.get("manual_stage", {}), "asr": True,
+                                        "tts": bool(voice), "sync": bool(voice), "preview": True}
+                clip.pop("manual_error", None)
+            self.update(clips=clips)
+
         try:
-            if dubbing and any(clip["turns"] and not clip.get("dub_original") for clip in selected):
-                model = editor.create_editor()
-                fish = editor.FishVoices()
             for n, clip in enumerate(selected, 1):
                 self.progress(f"Дубляж и предпросмотр · клип {n} из {len(selected)}", n - 1, len(selected))
-                work = self.folder / clip["id"]
-                work.mkdir(exist_ok=True)
-                if mode != "title_only" and clip.get("camera_mode") == "auto":
-                    if model is None:
-                        model = editor.create_editor()
-                    self._review_camera(clip, model, work)
-                synthesize = dubbing and not clip.get("dub_original")
-                if synthesize and clip.get("speech_warnings") and not clip.get("speech_reviewed"):
-                    raise media.EditError("Сверьте отмеченные места с оригиналом и подтвердите проверку в редакторе.")
-                if dubbing and (clip.get("source_sha256") != source_hash(self.source) or not clip.get("script_key") or (data["source_info"]["audio"] and
-                        clip.get("asr") != speech.provenance((clip.get("asr") or {}).get("language", "en"), False))):
-                    raise media.EditError("Параметры ASR изменились. Подготовьте перевод заново.")
-                transcript = []
-                fingerprint = source_hash(self.source)
-                provenance = clip.get("asr")
-                clip["preview_source_sha256"] = fingerprint
-                if not dubbing:
-                    provenance = speech.provenance(source_language, False) if data["source_info"]["audio"] else None
-                    clip["original_asr"] = provenance
-                    if data["source_info"]["audio"] and (captions_enabled or title_enabled):
-                        key = editor.stable_id([fingerprint, provenance, clip["start"], clip["end"]])
-                        path = work / f"original-{key}.json"
-                        transcript = editor.read_json(path)
-                        if transcript is None:
-                            transcript = speech.from_video(self.source, work, True, vad_filter=False,
-                                                           start=clip["start"], end=clip["end"],
-                                                           **({"language": None} if source_language is None else {}))
-                            editor.write_json(path, transcript)
-                elif (title_enabled or clip.get("dub_original")) and clip.get("transcript_file"):
-                    transcript = editor.read_json(work / clip["transcript_file"]) or []
-                if title_enabled:
-                    saved = clip.get("overlay_title") or {}
-                    needs_title = (saved.get("bounds") != [clip["start"], clip["end"]] or clip.get("regenerate_title")
-                                   or (saved.get("origin") != "manual" and saved.get("text", "").casefold() in used_titles))
-                    if needs_title and model is None and editor.analysis_config()[2]:
-                        model = editor.create_editor()
-                    clip["overlay_title"] = self._overlay_title(clip, model, transcript, work, used_titles)
-                    used_titles.add(clip["overlay_title"]["text"].casefold())
+                try:
+                    render_one(clip)
+                except RiverAnalysisStop:
                     self.update(clips=clips)
-                title = clip["overlay_title"]["text"] if title_enabled else ""
-                identity = self.preview_identity(data, clip)
-                target = work / "preview.mp4"
-                prepared = editor.read_json(work / "prepared.json")
-                if target.is_file() and clip.get("preview_key") == identity and prepared and prepared["key"] == identity:
-                    voice = work / "voice.wav"
-                    if not prepared["voice"] or (voice.is_file() and prepared.get("voice_sha256") == source_hash(voice)):
-                        continue
-                ad, ad_info = self._ad(data, clip)
-                parts, cues, resolved = [], [], []
-                split = media.frames(clip["ad_at"]) / media.FPS if ad else None
-                if captions_enabled and not synthesize:
-                    cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
-                for i, turn in enumerate(clip["turns"] if synthesize else []):
-                    role = turn["role"]
-                    if clip.get("ad_at") is not None and ad:
-                        point = media.frames(clip["ad_at"]) / media.FPS
-                        if turn["start"] < point < turn["end"]:
-                            raise media.EditError(f"Реклама в клипе «{clip['title']}» прерывает реплику. "
-                                                  "Выберите паузу между репликами.")
-                    next_start = clip["turns"][i+1]["start"] if i+1 < len(clip["turns"]) else clip["end"]-clip["start"]
-                    available_end = min(next_start, split) if split is not None and turn["end"] <= split else next_start
-                    try:
-                        path, spoken, captions = editor.dub_turn(turn, data["voices"][role], work, fish, model, speech,
-                                                                 available_end=available_end,
-                                                                 **({} if captions_enabled else {"build_captions": False}))
-                    except media.EditError as error:
-                        raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
-                    parts.append({"start": spoken["start"], "end": spoken["end"], "path": path})
-                    cues.extend(captions)
-                    shift = media.frames(ad_info.duration) / media.FPS if ad and spoken["start"] >= split else 0
-                    spoken["output_slot_start"] = spoken["start"] + shift
-                    spoken["output_audio_end"] = spoken["output_slot_start"] + spoken["tts_seconds"]
-                    spoken["output_captions"] = [dict(c, start=c["start"]+shift, end=c["end"]+shift) for c in captions]
-                    resolved.append(spoken)
-                voice = work / "voice.wav" if parts else None
-                if voice:
-                    media.voice_track(parts, clip["end"] - clip["start"], voice)
-                duration = media.render(self.source, clip, data["source_info"]["audio"], work, target,
-                                        voice=voice, cues=cues, ad=ad, ad_info=ad_info, preview=True,
-                                        title=title, title_settings=data.get("title_settings"),
-                                        preserve_frame=mode == "title_only")
-                measurements = media.measure_dub_sync(target, voice, resolved) if voice else []
-                editor.write_json(work / "prepared.json", {"key": identity, "voice": bool(voice),
-                                                           "cues": cues, "duration": duration, "timeline": resolved,
-                                                           "title": title, "overlay_mode": mode,
-                                                           "source_start": clip["start"], "asr": provenance, "source_sha256": fingerprint,
-                                                           "voice_sha256": source_hash(voice) if voice else None,
-                                                           "preview_measurements": measurements})
-                clip.update(preview_key=identity, spoken=resolved, rendered_duration=duration)
-                self.update(clips=clips)
+                    raise
+                except media.EditError as error:
+                    if not trace:
+                        raise
+                    failures.append(clip["title"])
+                    clip["manual_error"] = str(error)
+                    self.update(clips=clips)
         finally:
             if fish:
                 fish.close()
             if model:
                 model.close()
-        self.update(status="preview", progress=None)
+        self.update(status="preview", progress=None,
+                    **({"manual_failures": failures, "manual_usage": trace.request_totals()} if trace else {}))
+        if failures:
+            raise media.EditError("Некоторые предпросмотры требуют проверки. Готовые клипы сохранены.")
 
     @staticmethod
     def preview_identity(data: dict, clip: dict) -> str:
@@ -1188,7 +1339,26 @@ class Job:
         font_variant = "-obelix" if media.LOCAL_CAPTION_FONT.is_file() else ""
         staging = self.output.with_name(f".{self.output.name}.layout-{media.LAYOUT_VERSION}{font_variant}.partial")
         staging.mkdir(parents=True, exist_ok=True)
+        manual = data.get("manual_mode", False)
+        if manual:
+            self.output.mkdir(parents=True, exist_ok=True)
         files = []
+        manifest = editor.read_json(self.output / "manifest.json") if manual else None
+        if manual and manifest is None:
+            manifest = {"source_sha256": source_hash(self.source), "clips": {}}
+        positions = {clip["id"]: i for i, clip in enumerate(data["clips"], 1)}
+
+        def save_export(clip, filename, prepared):
+            manifest["clips"][clip["id"]] = dict(file=filename, event_id=clip.get("annotation_event_id"),
+                                                source_start=clip["start"], source_end=clip["end"],
+                                                duration=prepared["duration"], title=clip.get("overlay_title"),
+                                                overlay_mode=data.get("overlay_mode"), dubbing=data.get("dubbing"),
+                                                sync_report=Path(filename).with_suffix(".sync.json").name)
+            editor.write_json(self.output / "manifest.json", manifest)
+            clip.setdefault("manual_stage", {})["export"] = True
+            self.update(clips=data["clips"], files=[row["file"] for row in manifest["clips"].values()],
+                        output=str(self.output))
+
         for n, clip in enumerate(clips, 1):
             self.progress(f"Экспорт 1080×1920 · {n} из {len(clips)}", n - 1, len(clips))
             work = self.folder / clip["id"]
@@ -1197,7 +1367,8 @@ class Job:
                     or prepared["key"] != self.preview_identity(data, clip)):
                 raise media.EditError("Предпросмотр устарел. Соберите его повторно перед экспортом.")
             suffix = re.sub(r"[^\w-]+", "-", clip["title"].lower(), flags=re.UNICODE).strip("-")[:48]
-            filename = f"{n:02d}-{suffix or clip['id'][:8]}.mp4"
+            filename = (f"{positions[clip['id']]:02d}-{clip['id'][:8]}.mp4" if manual
+                        else f"{n:02d}-{suffix or clip['id'][:8]}.mp4")
             files.append(filename)
             ad, ad_info = self._ad(data, clip)
             target = staging / filename
@@ -1210,25 +1381,39 @@ class Job:
             evidence = editor.read_json(report)
             if output.is_file() and evidence and evidence.get("key") == prepared["key"] and evidence.get("mp4_sha256") == source_hash(output):
                 media.verify_export(output, (1080, 1920), prepared["duration"])
+                if manual:
+                    if output == target:
+                        target.replace(existing)
+                        report.replace(existing.with_suffix(".sync.json"))
+                    save_export(clip, filename, prepared)
                 continue
-            if output == existing:
+            if output == existing and not manual:
                 raise media.EditError("Существующий экспорт отличается от предпросмотра. Создайте новую задачу.")
+            if manual:
+                output = target
+                report = target.with_suffix(".sync.json")
             media.render(self.source, clip, data["source_info"]["audio"], work, target,
                          voice=voice, cues=prepared["cues"], ad=ad, ad_info=ad_info,
                          title=prepared.get("title", ""), title_settings=data.get("title_settings"),
                          preserve_frame=prepared.get("overlay_mode") == "title_only")
             measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []
             editor.write_json(report, {"key": prepared["key"], "mp4_sha256": source_hash(output),
-                                       "source_start": clip["start"], "timeline": prepared["timeline"],
+                                       "source_start": clip["start"], "source_end": clip["end"],
+                                       "event_id": clip.get("annotation_event_id"), "timeline": prepared["timeline"],
                                        "asr": prepared["asr"], "source_sha256": prepared["source_sha256"],
                                        "speech_reviewed": clip.get("speech_reviewed", False),
                                        "live_origin": data.get("live_origin"), "measurements": measurements,
                                        "overlay_mode": prepared.get("overlay_mode"),
                                        "overlay_title": clip.get("overlay_title")})
+            if manual:
+                target.replace(existing)
+                report.replace(existing.with_suffix(".sync.json"))
+                save_export(clip, filename, prepared)
         if self.output.is_dir():
             if any(not (self.output / f).is_file() for f in files):
                 raise media.EditError("Итоговая папка была изменена. Верните сохранённые файлы или создайте новую задачу.")
-            staging.rmdir()
+            if not manual or not any(staging.iterdir()):
+                staging.rmdir()
         else:
             staging.rename(self.output)
         self.update(status="done", files=files, output=str(self.output), progress=None)
@@ -1339,7 +1524,7 @@ class Jobs:
     def rescan(self, original: Job) -> dict:
         with self.lock:
             state = original.read()
-            if state["status"] not in {"review", "scripted", "preview", "done"} or original.id in self.uploading:
+            if state.get("manual_mode") or state["status"] not in {"review", "scripted", "preview", "done"} or original.id in self.uploading:
                 raise media.EditError("Дождитесь завершения текущего этапа.")
             child = self.create("", state["label"] + " · новый отбор",
                                 overlay_mode=state.get("overlay_mode", "subtitles_only"), dubbing=state.get("dubbing"))
@@ -1398,6 +1583,8 @@ class Jobs:
                     return job.update(status="scripted", error=note, progress=None)
                 raise media.EditError(note)
             if action == "analyze":
+                if state.get("manual_mode"):
+                    raise media.EditError("Эта задача использует утверждённые ручные границы.")
                 if not state.get("source_info") or not state.get("source") or not job.source.is_file():
                     raise media.EditError("Исходное видео недоступно. Загрузите файл в новую задачу.")
                 pending = state.get("river_uncertain")
@@ -1405,6 +1592,11 @@ class Jobs:
                     raise RiverUncertain(pending)
                 changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
                 job.pause_marker.unlink(missing_ok=True)
+            if state.get("manual_mode") and action in {"script", "preview"}:
+                pending = state.get("river_uncertain")
+                if pending and pending["token"] != river_confirmation:
+                    raise RiverUncertain(pending)
+                changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
             new_state = job.update(**(changes or {}), status=BUSY[action], operation=action,
                                    previous=status if status != "failed" else state.get("previous"), error=None,
                                    progress={"message": "Этап в очереди…", "done": 0, "total": 1})
@@ -1418,7 +1610,7 @@ class Jobs:
     @staticmethod
     def _run(job: Job, action: str) -> None:
         try:
-            operations = {"load": job.prepare_source, "analyze": job.analyze, "script": job.script,
+            operations = {"load": job.prepare_source, "analyze": job.analyze, "manual-asr": job.manual_asr, "script": job.script,
                           "preview": job.preview, "export": job.export}
             operations[action]()
         except AnalysisPaused:

@@ -265,7 +265,7 @@ def genre_for(state):
 
 
 def episode_key(item):
-    return item.get("candidate_id") or item["id"]
+    return item.get("annotation_event_id") or item.get("candidate_id") or item["id"]
 
 
 def capture(source, state, item):

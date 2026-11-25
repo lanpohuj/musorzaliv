@@ -158,6 +158,25 @@ def has_visual_change(source: Path, start: float, end: float) -> bool:
     return len(frames) > 1 and np.abs(np.diff(frames, axis=0)).mean(axis=1).max() >= .5
 
 
+def compare_video_samples(reference: Path, source: Path, duration: float) -> bool | None:
+    """Compare three corresponding frames when a copy with the original hash exists."""
+    def sample(path, at):
+        return subprocess.run([executable("ffmpeg"), "-nostdin", "-v", "error", "-ss", str(at),
+                               "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+                               "-vf", "scale=48:27,format=gray", "-f", "rawvideo", "-"],
+                              capture_output=True, timeout=15, check=True).stdout
+
+    try:
+        pairs = [(sample(reference, duration*fraction), sample(source, duration*fraction))
+                 for fraction in (.08, .50, .89)]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if any(len(first) != 48*27 or len(second) != 48*27 for first, second in pairs):
+        return None
+    return all(sum(abs(a-b) for a, b in zip(first, second)) / len(first) < 12
+               for first, second in pairs)
+
+
 def still(source: Path, at: float, target: Path) -> None:
     ffmpeg("-ss", str(at), "-i", str(source), "-frames:v", "1",
            "-vf", "scale='min(1280,iw)':-2,setsar=1", "-update", "1", str(target))

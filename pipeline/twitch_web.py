@@ -24,7 +24,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
 
 from .overlay import DEFAULT_MODE, OverlayMode, clean_title
-from . import analysis_plan
+from . import analysis_plan, manual_annotations
 from . import editorial_preferences as pref
 from .speech_integrity import source_hash
 from .story_analysis import MAX_STORY_SECONDS, library_from_trace
@@ -40,6 +40,7 @@ FILENAME = {
 
 
 class TitleSettings(BaseModel):
+    font_family: Literal["Dela Gothic One", "DejaVu Sans", "Arial", "Helvetica"] = "Dela Gothic One"
     font_size: int = Field(default=62, ge=26, le=76)
     top_margin: int = Field(default=210, ge=140, le=450)
     outline_width: FiniteFloat = Field(default=7, ge=0, le=12)
@@ -95,8 +96,9 @@ class Action(BaseModel):
     overlay_mode: OverlayMode | None = None
     title_settings: TitleSettings | None = None
     dubbing: bool | None = None
-    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause"]
+    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr"]
     voices: Voices | None = None
+    confirm_manual_cost: bool = False
     river_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     clips: list[ClipEdit] | None = None
 
@@ -167,7 +169,7 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
     result = []
     for original in originals:
         edit = by_id[original["id"]]
-        lo, hi = round(edit.start, 3), round(edit.end, 3)
+        lo, hi = (edit.start, edit.end) if original.get("annotation_event_id") else (round(edit.start, 3), round(edit.end, 3))
         source_end = state.get("source_info", {}).get("duration")
         minimum = 0 if source_end is not None else original["reference_start"]
         maximum = source_end if source_end is not None else original["reference_end"]
@@ -205,6 +207,8 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
             clip["turns"] = updated
         if changed:
             clip.pop("overlay_title", None)
+            for field in ("manual_content", "manual_content_key", "local_asr", "manual_stage", "manual_error"):
+                clip.pop(field, None)
         if edit.overlay_title is not None:
             text = clean_title(edit.overlay_title)
             previous = original.get("overlay_title") or {}
@@ -524,6 +528,98 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 manager.uploading.discard(job_id)
         return manager.start(job, "load") if kind == "source" else current
 
+    @app.post("/api/jobs/{job_id}/manual-annotations", dependencies=write)
+    def import_manual_annotations(job_id: str, request: manual_annotations.Import):
+        with manager.lock:
+            source_job = manager.get(job_id)
+            state = source_job.read()
+            if (state["status"] not in {"source_ready", "review", "scripted", "preview", "done"}
+                    or job_id in manager.uploading or not state.get("source_info") or not source_job.source.is_file()):
+                raise media.EditError("Сначала подготовьте исходное видео и дождитесь текущего этапа.")
+            digest = source_hash(source_job.source)
+            duration = state["source_info"]["duration"]
+            annotation = request.annotation
+            raw = annotation.model_dump() if annotation else None
+            key = editor.stable_id([digest, raw])
+            if state.get("manual_import_key") == key:
+                return state
+            existing = state.get("manual_imports", {}).get(key)
+            if existing and (manager.root / existing / "job.json").is_file():
+                return manager.get(existing).read()
+            if annotation:
+                if abs(annotation.duration-duration) > .5 or any(e.end > duration for e in annotation.events):
+                    raise media.EditError("Длительность или границы разметки не совпадают с видео.")
+                if annotation.source_id != digest:
+                    match = None
+                    for other in manager.all():
+                        if other["id"] == job_id:
+                            continue
+                        original_job = manager.get(other["id"])
+                        info = original_job.read().get("source_info")
+                        if not info or abs(info["duration"]-duration) > .5:
+                            continue
+                        reference = original_job.source
+                        try:
+                            if source_hash(reference) == annotation.source_id:
+                                match = media.compare_video_samples(reference, source_job.source, duration)
+                                break
+                        except OSError:
+                            continue
+                    if match is False:
+                        raise media.EditError("Кадры выбранного видео отличаются от исходника разметки. Выберите оригинал.")
+                    if request.confirmed_source_id != digest:
+                        message = ("Хеш отличается. Контрольные кадры совпали. Подтвердите привязку." if match else
+                                   "Хеш отличается. Совпадение кадров не подтверждено. Сверьте видео перед привязкой.")
+                        return JSONResponse({"detail": message, "source_id": digest,
+                                             "annotation_source_id": annotation.source_id, "reference_match": match,
+                                             "duration": duration, "annotation_duration": annotation.duration}, status_code=409)
+            clips = []
+            positive = []
+            for index, event in enumerate(annotation.events if annotation else [], 1):
+                clip = dict(id=editor.stable_id([digest, event.id]), annotation_event_id=event.id,
+                            manual_origin=True, curated=True, kind="story",
+                            start=event.start, end=event.end, peak=round((event.start+event.end)/2, 3),
+                            reference_start=0, reference_end=duration, selected=True, score=None,
+                            title=event.hook[:110] or f"Эпизод {index:02d}", reason=event.hook,
+                            evidence=event.payoff, scripted=False, turns=[], cameras=[], camera_mode="off",
+                            camera_box=None, ad_at=None, manual_stage={}, annotation=event.model_dump())
+                clips.append(clip)
+                if event.strength in {"good", "great"} and event.independent_story:
+                    entry = pref.capture(digest, {**state, "editorial_algorithm": "manual-annotation-v1"},
+                                         {**clip, "candidate_id": event.id})
+                    positive.append((entry, dict(vote="like", reasons=["story"], edited_bounds=(event.start, event.end))))
+            # Reuse the selected source without changing a previous analysis or export.
+            job = source_job
+            if state["status"] != "source_ready":
+                job = manager.create("", state["label"] + " · Мои метки", overlay_mode="title_only", dubbing=True)
+                for path in (source_job.source, source_job.folder / "source.jpg"):
+                    if path.is_file():
+                        try:
+                            (job.folder / path.name).hardlink_to(path)
+                        except OSError:
+                            shutil.copy2(path, job.folder / path.name)
+            if raw:
+                editor.write_json(job.folder / "manual-annotations.json", raw)
+            profile.merge_all(positive)
+            updated = job.update(status="review", source=source_job.source.name, source_info=state["source_info"],
+                                 source_url=state.get("youtube_url") or state.get("source_url"),
+                                 editorial_source=digest, editorial_genre=state.get("editorial_genre") or "other",
+                                 editorial_algorithm="manual-annotation-v1", manual_import_key=key, manual_mode=True,
+                                 annotation_file="manual-annotations.json" if raw else None,
+                                 overlay_mode="title_only", dubbing=True, clips=clips, voices=state.get("voices"),
+                                 title_settings=state.get("title_settings"), error=None, progress=None)
+            if job.id != source_job.id:
+                source_job.update(manual_imports={**state.get("manual_imports", {}), key: job.id})
+            return updated
+
+    @app.get("/api/jobs/{job_id}/manual-annotations", dependencies=write)
+    def saved_manual_annotations(job_id: str):
+        job = manager.get(job_id)
+        path = job.folder / "manual-annotations.json"
+        if not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path, media_type="application/json", filename="human-highlights.json")
+
     @app.get("/api/jobs/{job_id}/annotation-source")
     def annotation_source(job_id: str):
         job = manager.get(job_id)
@@ -565,8 +661,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         job = manager.get(job_id)
         with manager.lock:
             state = job.read()
-            interrupted = (state["status"] in {"failed", "paused"} and state.get("operation") == "analyze"
-                           and state.get("candidate_library"))
+            interrupted = (state["status"] in {"failed", "paused"} and
+                           ((state.get("operation") == "analyze" and state.get("candidate_library"))
+                            or state.get("manual_mode")))
             if (not interrupted and state["status"] not in {"review", "scripted", "preview", "done"}) or job_id in manager.uploading:
                 raise media.EditError("Редактирование доступно после завершения или остановки анализа.")
             clips = edited_clips(state, request.clips, "save")
@@ -661,6 +758,12 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     key = "RIVER_API_KEY" if provider == "River" else "GEMINI_API_KEY"
                     raise media.EditError(f"Задайте {key} и перезапустите приложение.")
             dubbing = changes.get("dubbing", state.get("dubbing", True))
+            target_action = state.get("operation") if action == "retry" else action
+            if state.get("manual_mode") and target_action in {"script", "preview"}:
+                if not options.confirm_manual_cost:
+                    raise media.EditError("Подтвердите смету для выбранного этапа.")
+                if target_action == "script" and not editor.analysis_config()[2]:
+                    raise media.EditError("Для перевода и описания эпизодов настройте River или Gemini.")
             if action == "script" and not dubbing:
                 raise media.EditError("Включите русский дубляж, чтобы подготовить перевод.")
             if action in {"script", "preview"}:
@@ -727,7 +830,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         clip = next((entry for entry in state["clips"] if entry["id"] == clip_id), None)
         if not path.is_file() or clip is None:
             raise HTTPException(404)
-        if kind == "preview" and (state["status"] not in {"preview", "done"}
+        if kind == "preview" and ((state["status"] not in {"preview", "done"} and
+                                   not (state.get("manual_mode") and state["status"] in {"scripted", "failed"}))
                                   or clip.get("preview_key") != job.preview_identity(state, clip)
                                   or (v is not None and v != clip.get("preview_key"))):
             raise HTTPException(404)

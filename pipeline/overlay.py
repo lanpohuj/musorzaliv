@@ -70,6 +70,9 @@ def ass_escape(text):
 
 def title_style(settings=None, font="DejaVu Sans"):
     settings = settings or {}
+    family = settings.get("font_family")
+    if family in {"Dela Gothic One", "DejaVu Sans", "Arial", "Helvetica"}:
+        font = family
     size = max(26, min(76, int(settings.get("font_size", 62))))
     margin = max(140, min(450, int(settings.get("top_margin", 210))))
     outline = max(0, min(12, float(settings.get("outline_width", 7))))
