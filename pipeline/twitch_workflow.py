@@ -256,7 +256,7 @@ class Job:
         model = editor.create_editor()
         stories = not realtime and all(callable(getattr(model, method, None)) for method in ("edit_story", "verify_story"))
         self.update(editorial_source=signature[0],
-                    editorial_algorithm=f"studio-{editor.EDITOR_VERSION}-{'story-v4' if stories else 'opening'}")
+                    editorial_algorithm=f"studio-{editor.EDITOR_VERSION}-{'story-v5' if stories else 'opening'}")
         contextual_review = contextual_review or stories
         timeline = {}
         story_verdicts = {}
@@ -447,13 +447,17 @@ class Job:
                 for key in used:
                     used[key] += spent[key]
                 promo = story_analysis.promotional_payoff(result.payoff, verdict.payoff)
-                verified = (verdict.publish and not promo and verdict.opening.strip() and verdict.payoff.strip()
+                edge_flags = story_analysis.crossing_speech_edges(lo, hi, timeline["speech"])
+                verified = (verdict.publish and not promo and not edge_flags and verdict.opening.strip() and verdict.payoff.strip()
                             and 0 <= verdict.hook_at <= 8 and verdict.hook_at < verdict.payoff_at < hi-lo)
                 rejection_reason = ("Развязка сводится к продвижению другого видео или канала." if promo
                                     else "Точная вырезка не прошла проверку истории.")
+                if edge_flags:
+                    rejection_reason = "Граница пересекает реплику на полной записи. Проверьте начало и конец вручную."
+                    item["story"]["source_speech_crossings"] = edge_flags
                 log(seed, "editorial", "verified" if verified else "rejected",
                     "exact story independently verified" if verified else rejection_reason,
-                    verdict=verdict.model_dump(), window_start=lo, window_end=hi)
+                    verdict=verdict.model_dump(), window_start=lo, window_end=hi, source_speech_crossings=edge_flags)
                 item["candidate_id"] = seed["candidate_id"]
                 item["story"]["exact_review"] = verdict.model_dump()
                 if not verified:
@@ -691,7 +695,7 @@ class Job:
             ordered = sorted(pool, key=lambda seed: (-priority(seed), seed["peak"]))
             checkpoint_id = editor.stable_id(["analysis-checkpoint-v1", signature, editor.EDITOR_VERSION,
                                               editor.analysis_config()[:2], quality, contextual_review, realtime,
-                                              state.get("live_signals", []), *(["story-v4"] if stories else []),
+                                              state.get("live_signals", []), *(["story-v5"] if stories else []),
                                               *([padding] if stories and padding else [])])
             checkpoint_path = self.folder / f"analysis-{checkpoint_id}.json"
             checkpoint = editor.read_json(checkpoint_path) or {"completed": {}, "reserved": []}

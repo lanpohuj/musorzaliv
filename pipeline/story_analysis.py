@@ -101,6 +101,13 @@ def checked_story(plan, start, end, seed, speech):
                 reason=plan.hook, evidence=plan.payoff, kind=seed["kind"], cameras=[], story=story)
 
 
+def crossing_speech_edges(start, end, source_speech, tolerance=.12):
+    """Flag source-clock speech that a transcript clipped to the edit window cannot show."""
+    return [dict(edge=edge, start=row["start"], end=row["end"])
+            for edge, at in (("start", start), ("end", end))
+            for row in source_speech if row["start"]+tolerance < at < row["end"]-tolerance]
+
+
 def promotional_payoff(plan_payoff, exact_payoff):
     # Both descriptions must identify promotion as the payoff. A trailing CTA alone is insufficient.
     return bool(CTA.search(plan_payoff) and CTA.search(exact_payoff))

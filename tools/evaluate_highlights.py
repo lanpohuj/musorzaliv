@@ -80,7 +80,7 @@ def evaluate(rows, annotations):
     for e in events:
         if e["strength"] not in {"great", "good", "weak"} or not 0 <= e["start"] < e["end"] <= header["duration"]:
             raise ValueError(f"Invalid annotation {e}")
-    gold = [e for e in events if e["strength"] in {"good", "great"}]
+    gold = [e for e in events if e["strength"] in {"good", "great"} and e.get("independent_story", True) is True]
     report = {}
     for stage, decision in (("discovery", "proposed"), ("final", "selected")):
         if stage == "discovery" and header.get("historical"):

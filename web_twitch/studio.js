@@ -353,6 +353,10 @@ function renderActions() {
     link.textContent = "Журнал окна " + id;
     panel.append(link);
   }
+  if (job.source_info && !active.has(job.status)) {
+    panel.append(element("a", {href: "/ui/annotate.html?job=" + encodeURIComponent(job.id),
+      textContent: "Ручная разметка видео"}));
+  }
   if (job.highlight_trace) {
     const link = document.createElement("a");
     link.href = "/api" + route("/highlights");

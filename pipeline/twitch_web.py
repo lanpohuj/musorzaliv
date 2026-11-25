@@ -524,6 +524,14 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 manager.uploading.discard(job_id)
         return manager.start(job, "load") if kind == "source" else current
 
+    @app.get("/api/jobs/{job_id}/annotation-source")
+    def annotation_source(job_id: str):
+        job = manager.get(job_id)
+        state = job.read()
+        if not state.get("source_info") or not state.get("source") or not job.source.is_file():
+            raise HTTPException(404)
+        return {"source_id": source_hash(job.source), "duration": state["source_info"]["duration"]}
+
     @app.get("/api/jobs/{job_id}/source")
     def source_video(job_id: str):
         job = manager.get(job_id)

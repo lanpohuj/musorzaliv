@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Ручная разметка исходника</title>
+<link rel="stylesheet" href="/ui/studio.css">
+<script src="/ui/annotate.js" defer></script>
+</head>
+<body>
+<main>
+<a id="return" href="/">Вернуться в Studio</a>
+<h1>Ручная разметка исходника</h1>
+<p class="muted">Отметьте самостоятельные сильные эпизоды при просмотре всего видео. Разметка сохраняется в этом браузере. Для сравнения выгрузите JSON после полного просмотра.</p>
+<p id="notice" role="status"></p>
+<section class="panel">
+<video id="source" controls playsinline preload="metadata" style="width:min(100%,800px)" aria-label="Исходное видео"></video>
+<div class="controls-row">
+<label>Позиция <input id="seek" type="range" min="0" step="0.1"></label>
+<output id="pos"></output>
+<button type="button" class="button secondary" id="back">−5 с</button>
+<button type="button" class="button secondary" id="forward">+5 с</button>
+</div>
+</section>
+<form id="mark" class="panel settings">
+<div class="controls-row">
+<label>Начало, сек. <input id="from" type="number" min="0" step=".001" required></label>
+<button type="button" class="button secondary" id="start-now">Начало из плеера</button>
+<label>Конец, сек. <input id="to" type="number" min="0" step=".001" required></label>
+<button type="button" class="button secondary" id="end-now">Конец из плеера</button>
+</div>
+<label>Оценка <select id="strength"><option value="good">Хороший</option><option value="great">Отличный</option><option value="weak">Слабый</option></select></label>
+<label>Хук <input id="hook" maxlength="500"></label>
+<label>Развязка <input id="payoff" maxlength="500"></label>
+<label>Заметки о контексте <input id="notes" maxlength="500"></label>
+<label class="checkbox"><input id="standalone" type="checkbox" checked> Самостоятельная история</label>
+<button class="button primary">Сохранить метку</button>
+<button type="button" class="button secondary" id="reset-mark">Новая метка</button>
+</form>
+<section class="panel settings">
+<h2>Метки</h2>
+<ol id="marks"></ol>
+<label>Имя редактора (необязательно) <input id="annotator" maxlength="120"></label>
+<label class="checkbox"><input id="verified" type="checkbox"> Я просмотрел весь исходник и закончил разметку</label>
+<div class="controls-row">
+<button type="button" class="button secondary" id="export">Выгрузить JSON</button>
+<label>Открыть прежнюю разметку <input id="import" type="file" accept=".json,application/json"></label>
+</div>
+<textarea id="json" aria-label="JSON для копирования" rows="5" readonly hidden></textarea>
+</section>
+</main>
+</body>
+</html>
