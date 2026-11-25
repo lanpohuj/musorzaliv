@@ -21,7 +21,7 @@ from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, title_result
 from . import analysis_plan, story_analysis, editorial_preferences as pref, manual_annotations
 from .highlight_trace import SelectionTrace, remote_observer
 from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain
-from .speech_integrity import attach_source_spans, source_hash, tokens
+from .speech_integrity import attach_source_spans, source_hash, tokens, transcript_warnings
 from . import twitch_editor as editor
 from . import twitch_media as media
 
@@ -926,15 +926,16 @@ class Job:
             raise media.EditError("Локальная подготовка предназначена для ручной подборки.")
         speech = editor.LocalSpeech()
         clips = data["clips"]
+        has_audio = data["source_info"]["audio"]
         selected = [clip for clip in clips if clip["selected"]]
         for i, clip in enumerate(selected, 1):
             self.progress(f"Распознавание речи · {clip['title']}", i-1, len(selected))
-            identity, fingerprint, provenance, transcript_path, transcript, detected = self._clip_speech(
-                clip, speech, data["source_info"]["audio"])
+            identity, _, _, _, transcript, detected = self._clip_speech(clip, speech, has_audio)
             clip.update(manual_stage={**clip.get("manual_stage", {}), "asr": True},
                         local_asr=dict(words=sum(len(tokens(row["text"])) for row in transcript),
                                        utf8_bytes=sum(len(row["text"].encode()) for row in transcript),
-                                       segments=len(transcript), language=detected, key=identity))
+                                       segments=len(transcript), language=detected, key=identity,
+                                       warnings=transcript_warnings(transcript, clip["start"], clip["end"], has_audio)))
             self.update(clips=clips)
         self.update(status="review", progress=None)
 
@@ -1022,15 +1023,8 @@ class Job:
                                           editor.TranslationReview, lambda: model().review_translation(pairs),
                                           trace=manual_trace)
             warnings.extend("Проверьте перевод: " + problem for problem in review.omissions)
-        if has_audio and not turns:
-            warnings.append("ASR не нашёл слов. Проверьте, есть ли разборчивая речь в исходнике.")
-        for row in transcript:
-            if row.get("alternatives"):
-                warnings.append(f"Варианты ASR на {start+row['start']:.2f} с: {row['text']} / "
-                                + " / ".join(row["alternatives"]))
-            uncertain = [w["word"] for w in row.get("words", []) if w.get("probability", 1) < .55]
-            if uncertain:
-                warnings.append(f"Низкая уверенность ASR, {start+row['start']:.2f} с: {' '.join(uncertain)}.")
+        for warning in transcript_warnings(transcript, start, end, has_audio):
+            warnings.append(f"{warning['source_start']:.2f} с · {warning['message']}")
         clip.update(turns=turns, scripted=True, script_key=identity, script_usage=usage, asr=provenance, dub_original=False,
                     transcript_file=transcript_path.name, source_sha256=fingerprint,
                     speech_warnings=warnings, speech_reviewed=False)

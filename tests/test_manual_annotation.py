@@ -13,6 +13,29 @@ from pipeline.twitch_workflow import Jobs
 
 
 class ManualAnnotationTests(unittest.TestCase):
+    def test_local_asr_exposes_review_coordinates_without_contacting_providers(self):
+        from pipeline import twitch_editor as editor
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = Jobs(root/"jobs", root/"out").create("", "ASR")
+            job.update(manual_mode=True, source_info={"audio": True},
+                       clips=[dict(id="episode", selected=True, title="Эпизод", start=120., end=135.)])
+            transcript = [dict(start=2.1, end=3.4, text="a game",
+                               words=[dict(start=2.1, end=2.5, word="a", probability=.8),
+                                      dict(start=2.55, end=3.4, word="game", probability=.4)],
+                               alternatives=["again"])]
+            result = ("cached", "fingerprint", {}, job.folder/"speech-cached.json", transcript, "other")
+            with (patch.object(job, "_clip_speech", return_value=result),
+                  patch.object(editor, "create_editor", side_effect=AssertionError("cloud called")),
+                  patch.object(editor, "FishVoices", side_effect=AssertionError("Fish called"))):
+                job.manual_asr()
+            audio = job.read()["clips"][0]["local_asr"]
+            self.assertEqual(audio["segments"], 1)
+            self.assertEqual([(w["source_start"], w["source_end"]) for w in audio["warnings"]],
+                             [(122.1, 123.4), (122.55, 123.4)])
+            self.assertIn("again", audio["warnings"][0]["message"])
+
     def test_invalid_title_does_not_poison_cache_or_drop_requested_regeneration(self):
         from pipeline import twitch_editor as editor
 

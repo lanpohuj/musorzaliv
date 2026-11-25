@@ -99,6 +99,8 @@ progress { display: block; width: 100%; accent-color: var(--purple); height: 11p
 .title-composition-panel { margin-top: 12px; }
 .title-composition { background: #171820; border-radius: 8px; cursor: ns-resize; display: block;
   height: auto; margin: 8px auto; max-width: 100%; touch-action: none; width: 248px; }
+.local-asr-warnings { list-style: none; margin: 8px 0 0; padding: 0; }
+.local-asr-warnings li { align-items: baseline; display: flex; gap: 8px; margin-bottom: 6px; }
 .crop-wrap { position: relative; touch-action: none; overflow: hidden; border-radius: 8px; }
 .crop-wrap video { width: 100%; }
 .crop-overlay { position: absolute; inset: 0 0 0 0; cursor: crosshair; touch-action: none; }

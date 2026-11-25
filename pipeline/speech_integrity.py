@@ -27,6 +27,26 @@ def tokens(text):
     return re.findall(r"[^\W_]+", text.casefold().replace("ё", "е").replace("’", "'"), re.UNICODE)
 
 
+def transcript_warnings(transcript, start, end, has_audio):
+    """Report local ASR uncertainty using the original video clock."""
+    warnings = []
+
+    def add(lo, hi, message):
+        warnings.append(dict(source_start=round(max(start, min(end, start+lo)), 3),
+                             source_end=round(max(start, min(end, start+hi)), 3), message=message))
+
+    if has_audio and not transcript:
+        add(0, end-start, "ASR не нашёл слов. Проверьте, есть ли разборчивая речь в исходнике.")
+    for row in transcript:
+        if row.get("alternatives"):
+            add(row["start"], row["end"], "Варианты ASR: " + " / ".join([row["text"], *row["alternatives"]]))
+        uncertain = [word for word in row.get("words", []) if word.get("probability", 1) < .55]
+        if uncertain:
+            add(uncertain[0].get("start", row["start"]), uncertain[-1].get("end", row["end"]),
+                "Низкая уверенность ASR: " + " ".join(word["word"].strip() for word in uncertain))
+    return warnings
+
+
 def attach_source_spans(turns, transcript, offset):
     """Consume source tokens once, in order. Repeated words retain distinct positions."""
     source = []

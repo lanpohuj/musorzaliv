@@ -427,7 +427,7 @@ function renderActions() {
   if (job.status === "source_ready" && !job.manual_mode) add("Найти моменты", "analyze", "primary");
   if (!job.manual_mode && job.source_info && ["source_ready", "review", "scripted", "preview", "done"].includes(job.status))
     manualActions(panel);
-  if (job.manual_mode && job.status === "review" && job.clips.some(clip => clip.selected && !clip.local_asr))
+  if (job.manual_mode && job.status === "review" && job.clips.some(clip => clip.selected && !clip.local_asr?.warnings))
     add("Распознать речь локально", "manual-asr", "secondary");
   if (job.status === "review" && job.clips.length) {
     if ($("dubbing").checked) add("Подготовить перевод", "script", "primary");
@@ -1029,6 +1029,19 @@ function renderClips() {
       controls.prepend(element("p", {className: "muted", textContent: labels
         .map(([key, name]) => name + (stage[key] ? " ✓" : " —")).join(" · ")}));
       if (clip.manual_error) controls.prepend(element("p", {className: "notice error", textContent: clip.manual_error}));
+      const warnings = original.local_asr?.warnings || [];
+      if (warnings.length && !clip.scripted && !hasPreview) {
+        const list = element("ul", {className: "local-asr-warnings"}, warnings.map(warning =>
+          element("li", {}, [
+            button(formatTime(warning.source_start),
+              () => reference.seek(Math.max(clip.start, warning.source_start-.25), true)),
+            element("span", {textContent: warning.message}),
+          ])));
+        controls.prepend(element("details", {className: "panel"}, [
+          element("summary", {textContent: "Проверить распознавание · " + warnings.length}),
+          list,
+        ]));
+      }
     }
     if ($("overlay-mode").value !== "subtitles_only") {
       const composition = state.job.manual_mode ? titleComposition(clip, reference) : null;
