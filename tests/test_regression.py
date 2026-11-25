@@ -237,7 +237,7 @@ class DubbingSyncRegressionTests(unittest.TestCase):
         self.assertEqual(turns[3]["start"], 10.0)
         self.assertEqual(turns[3]["end"], 12.0)
 
-    def test_dub_turn_atempo_and_shorten_fallback(self):
+    def test_dub_turn_atempo_keeps_original_text(self):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             audio_path = work / "synth.wav"
@@ -258,8 +258,12 @@ class DubbingSyncRegressionTests(unittest.TestCase):
                     return "Короткая фраза"
 
             class MockSpeech:
-                def read(self, path, language):
-                    return []
+                def provenance(self, language, vad_filter):
+                    return {"model": "fixture"}
+
+                def read(self, path, language, vad_filter=True):
+                    return [{"words": [{"word": w, "start": i*.2, "end": (i+1)*.2}
+                                       for i,w in enumerate("Предложение укладывающееся с ускорением".split())]}]
 
             # 1. Test 1.25x tempo (2.5s / 2.0s = 1.25x <= 1.32x limit) -> succeeds via atempo
             turn_atempo = {
@@ -283,7 +287,7 @@ class DubbingSyncRegressionTests(unittest.TestCase):
             self.assertLessEqual(dur, 2.0 + 0.015)
             self.assertFalse(model_inst.shorten_called)
 
-    def test_captions_proportional_chunking_on_whisper_mismatch(self):
+    def test_captions_require_recognized_russian_speech(self):
         turn = {
             "start": 1.0,
             "end": 8.0,
@@ -291,21 +295,8 @@ class DubbingSyncRegressionTests(unittest.TestCase):
             "emotion": "neutral",
         }
         # ASR returned 0 matching words
-        cues = editor.captions_for_turn(turn, heard=[], speech_length=6.0)
-
-        # Must NOT collapse into 1 giant static subtitle
-        self.assertGreater(len(cues), 1)
-
-        total_words = sum(len(c["text"].split()) for c in cues)
-        self.assertEqual(total_words, len(turn["russian"].split()))
-
-        # Check chronological ordering and time boundaries
-        for i, cue in enumerate(cues):
-            self.assertGreaterEqual(cue["start"], 1.0)
-            self.assertLessEqual(cue["end"], 7.0 + 0.01)
-            self.assertGreater(cue["end"], cue["start"])
-            if i > 0:
-                self.assertGreaterEqual(cue["start"], cues[i - 1]["start"])
+        with self.assertRaises(media.EditError):
+            editor.captions_for_turn(turn, [], 4.0)
 
 
 if __name__ == "__main__":

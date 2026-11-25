@@ -7,7 +7,7 @@ const phases = {
   created: "Подготовка", loading: "Загрузка исходника", source_ready: "Настройка задачи",
   analyzing: "Поиск моментов", review: "Отбор клипов", translating: "Адаптация",
   scripted: "Проверка дубляжа", preparing: "Сборка предпросмотра",
-  preview: "Предпросмотр", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван",
+  preview: "Предпросмотр", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван", paused: "Анализ на паузе",
 };
 const active = new Set(["watching", "loading", "analyzing", "translating", "preparing", "exporting"]);
 const editPhases = new Set(["review", "scripted", "preview"]);
@@ -63,6 +63,7 @@ function formatTime(value) {
 
 async function catalogStatus() {
   const settings = await json("/status");
+  state.fishPrice = settings.fish_price;
   state.token = settings.token;
   state.jobs = settings.jobs;
   const analysis = settings.analysis;
@@ -119,6 +120,13 @@ function apply(job, keepDraft = false) {
   }
   const voices = same && keepDraft ? getVoices() : job.voices || {};
   if (!same || !keepDraft) state.draft = structuredClone(job.clips || []);
+  if (!same || !keepDraft) {
+    $("overlay-mode").value = job.overlay_mode || "subtitles_only";
+    $("dubbing").checked = job.dubbing !== false;
+    $("analysis-quality").value = job.analysis_quality || "standard";
+    loadTitleSettings(job.title_settings);
+    $("title-style").hidden = $("overlay-mode").value === "subtitles_only";
+  }
   state.id = job.id;
   state.job = job;
   state.jobs = [{ id: job.id, label: job.label, status: job.status },
@@ -131,14 +139,20 @@ function apply(job, keepDraft = false) {
   const progress = job.progress;
   $("progress").hidden = !progress;
   if (progress) {
-    $("progress-text").textContent = progress.message;
+    const stats = Number.isFinite(progress.elapsed_seconds)
+      ? " · " + formatTime(progress.elapsed_seconds) + " · API " + (progress.generation_attempts || 0)
+        + (progress.total ? " · выполнено " + progress.done + "/" + progress.total + ", осталось на этапе " + progress.remaining : "")
+      : "";
+    $("progress-text").textContent = progress.message + stats;
     const bar = $("progress").querySelector("progress");
     bar.max = Math.max(1, progress.total);
     if (job.status === "loading" || !progress.total) bar.removeAttribute("value");
     else bar.value = progress.done;
   }
   const note = $("state-note");
-  note.textContent = job.error || job.live_summary || "";
+  const reserve = job.analysis_remaining || {};
+  note.textContent = job.error || job.live_summary || (job.status === "review" && (reserve.candidates || reserve.windows)
+    ? `В резерве ${reserve.candidates || 0} кандидатов и ${reserve.windows || 0} визуальных окон.` : "");
   note.hidden = !note.textContent;
   const setup = $("setup");
   setup.hidden = !job.source_info || active.has(job.status) || job.status === "done" || job.status === "failed";
@@ -147,13 +161,9 @@ function apply(job, keepDraft = false) {
     const info = job.source_info;
     $("source-details").textContent = formatTime(info.duration) + " · " + info.width + "×" + info.height
       + (info.audio ? "" : " · без исходного звука");
-    const estimate = job.estimate;
-    $("estimate").textContent = job.status === "source_ready"
-      ? (estimate.usd == null
-        ? estimate.model + " · оценка недоступна для этой модели."
-        : estimate.windows + " окон · " + (estimate.provider || "Gemini") + " "
-          + (estimate.usd < 0.01 ? "< $0.01" : "≈ $" + estimate.usd.toFixed(2)) + ". Fish Audio отдельно.")
-      : "";
+    $("analysis-quality").disabled = job.status !== "source_ready";
+    renderEstimates();
+    renderDubbing();
     for (const role of ["streamer", "guest"]) {
       $(role).value = voices[role] ?? "";
       $(role + "-name").textContent = state.names[$(role).value] || "";
@@ -170,15 +180,41 @@ function apply(job, keepDraft = false) {
   }
 }
 
+const titleStyleInputs = {
+  font_size: ["title-size", 62], top_margin: ["title-top", 210], outline_width: ["title-outline", 7],
+  duration: ["title-duration", 4], font_color: ["title-color", "&H00FFFFFF"],
+  outline_color: ["title-border", "&H00000000"], animation: ["title-animation", true],
+};
+function assColor(rgb) {
+  return "&H00" + rgb.slice(1).match(/../g).reverse().join("").toUpperCase();
+}
+function titleSettings() {
+  return Object.fromEntries(Object.entries(titleStyleInputs).map(([key, [id]]) => {
+    const el = $(id);
+    return [key, el.type === "checkbox" ? el.checked : el.type === "color" ? assColor(el.value) : el.valueAsNumber];
+  }));
+}
+function loadTitleSettings(settings) {
+  for (const [key, [id, fallback]] of Object.entries(titleStyleInputs)) {
+    const el = $(id);
+    const value = settings?.[key] ?? fallback;
+    if (el.type === "checkbox") el.checked = value;
+    else if (el.type === "color") el.value = "#" + value.slice(4).match(/../g).reverse().join("");
+    else el.value = value;
+  }
+}
+
 function getVoices() {
   return { streamer: $("streamer").value.trim(), guest: $("guest").value.trim() };
 }
 
 function editedClips() {
   return state.draft.map((clip) => ({
+    overlay_title: clip.titleDraft ?? null, regenerate_title: Boolean(clip.regenerate_title),
     id: clip.id, selected: clip.selected, start: clip.start, end: clip.end,
     camera_mode: clip.camera_mode, camera_box: clip.camera_box, ad_enabled: clip.ad_enabled !== false,
     ad_at: Number.isFinite(clip.ad_at) ? clip.ad_at : null,
+    speech_reviewed: Boolean(clip.speech_reviewed),
     turns: clip.scripted ? clip.turns.map(({ start, end, role, russian }) => ({ start, end, role, russian })) : null,
   }));
 }
@@ -200,11 +236,55 @@ async function perform(operation) {
   }
 }
 
+function analysisNote() {
+  const job = state.job;
+  const quality = $("analysis-quality").value;
+  const estimate = job.analysis_estimates?.[quality];
+  if (!estimate) return "";
+  const costs = estimate.estimated_usd == null ? "Тариф модели уточняйте у провайдера."
+    : `Ориентир API ≈ $${estimate.estimated_usd.toFixed(3)} за проход. При тяжёлых ответах расход может превысить $${estimate.approximate_upper_usd.toFixed(3)}.`;
+  return `${estimate.coarse_windows} базовых окон, до ${estimate.dense_windows} плотных окон и ${estimate.reviews} глубоких проверок за проход. ${costs}`;
+}
+
+function renderEstimates() {
+  $("estimate").textContent = state.job && ["source_ready", "review", "paused"].includes(state.job.status) ? analysisNote() : "";
+}
+
+function renderDubbing() {
+  const enabled = $("dubbing").checked;
+  $("dubbing-help").textContent = enabled
+    ? "Вкл. — перевод и озвучка на русский через Fish Audio (может быть платно)"
+    : "Выкл. — оригинальная звуковая дорожка";
+  $("dubbing-voices").hidden = !enabled;
+  const selected = state.draft.filter(c => c.selected);
+  const clips = selected.filter(c => !c.dub_original);
+  const turns = clips.flatMap(c => c.turns || []);
+  const bytes = turns.reduce((total, turn) => total + new TextEncoder().encode(
+    (turn.emotion && turn.emotion !== "neutral" ? "[" + turn.emotion + "] " : "") + turn.russian).length, 0);
+  const price = state.job?.fish_price || state.fishPrice;
+  const rate = price?.usd_per_million_utf8_bytes;
+  $("dubbing-cost").textContent = !enabled ? "" : selected.length && !clips.length
+    ? "Исходная речь уже русская. Fish Audio не нужен."
+    : !bytes
+    ? "Смета Fish Audio появится после подготовки перевода. Русскоязычные реплики сохранятся в оригинале."
+    : `Fish Audio · ${turns.length} реплик · ${bytes.toLocaleString("ru-RU")} байт`
+      + (rate == null ? " · уточните тариф модели" : ` · ≈ $${(bytes*rate/1e6).toFixed(4)} без повторов`);
+}
+
 function action(name) {
+  if (["analyze", "more"].includes(name)) {
+    const note = analysisNote();
+    if (note && !window.confirm(note)) return;
+  }
   perform(async () => {
+    if (name === "export" && state.job.previewDirty) throw new Error("Соберите актуальный предпросмотр.");
     const job = await json(route("/action"), { method: "POST", json: {
       action: name,
-      voices: ["analyze", "script", "preview"].includes(name) ? getVoices() : null,
+      analysis_quality: $("analysis-quality").value,
+      overlay_mode: $("overlay-mode").value,
+      dubbing: $("dubbing").checked,
+      title_settings: titleSettings(),
+      voices: $("dubbing").checked && ["analyze", "script", "preview"].includes(name) ? getVoices() : null,
       clips: ["script", "preview"].includes(name) ? editedClips() : null,
     } });
     apply(job);
@@ -217,21 +297,50 @@ function renderActions() {
   state.actionSignature = actionSignature();
   panel.replaceChildren();
   const add = (label, name, style) => panel.append(button(label, () => action(name), style));
+  for (const [id, batch] of Object.entries(job.batches_stats || {})) {
+    if (!batch.highlight_trace) continue;
+    const link = document.createElement("a");
+    link.href = "/api" + route("/highlights?batch=" + encodeURIComponent(id));
+    link.textContent = "Журнал окна " + id;
+    panel.append(link);
+  }
+  if (job.highlight_trace) {
+    const link = document.createElement("a");
+    link.href = "/api" + route("/highlights");
+    link.textContent = "Скачать журнал отбора";
+    panel.append(link);
+  }
   if (job.status === "watching") panel.append(button("Завершить наблюдение", () =>
     perform(async () => apply(await json(route("/stop-live"), {method: "POST"})))));
   for (const [i, id] of (job.batches || []).entries())
     panel.append(button("Подборка " + (i+1), () => openJob(id)));
+  if (job.status === "analyzing") {
+    if (job.pause_requested) panel.append(element("span", { textContent: "Пауза после текущих проверок" }));
+    else add("Пауза", "pause", "secondary");
+  }
+  if (job.status === "paused") add("Продолжить анализ", "retry", "primary");
+  if (job.status === "review" && (job.analysis_remaining?.candidates || job.analysis_remaining?.windows))
+    add("Проверить резерв", "more", "secondary");
   if (job.status === "source_ready") add("Найти моменты", "analyze", "primary");
-  if (job.status === "review" && job.clips.length) add("Подготовить перевод", "script", "primary");
+  if (job.status === "review" && job.clips.length) {
+    if ($("dubbing").checked) add("Подготовить перевод", "script", "primary");
+    else add("Собрать предпросмотр", "preview", "primary");
+  }
   if (["scripted", "preview"].includes(job.status)) {
-    const needsScript = state.draft.some((clip) => clip.selected && !clip.scripted);
+    const needsScript = $("dubbing").checked && state.draft.some((clip) => clip.selected && !clip.scripted);
     if (needsScript) add("Подготовить перевод", "script", "primary");
-    else add("Собрать предпросмотр", "preview", job.status === "preview" ? "secondary" : "primary");
+    else {
+      add("Собрать предпросмотр", "preview", job.status === "preview" ? "secondary" : "primary");
+      if ($("dubbing").checked) add("Проверить перевод", "script", "secondary");
+    }
   }
   if (job.status === "preview" && !job.previewDirty) add("Экспортировать клипы", "export", "primary");
   if (["review", "scripted", "preview", "done"].includes(job.status))
-    panel.append(button("Повторить поиск в новой задаче", () => perform(async () =>
-      apply(await json(route("/rescan"), {method: "POST"}))), "secondary"));
+    panel.append(button("Повторить поиск в новой задаче", () => {
+      const note = analysisNote();
+      if (!note || window.confirm(note)) perform(async () =>
+        apply(await json(route("/rescan"), {method: "POST"})));
+    }, "secondary"));
   if (job.status === "created") {
     if (job.source) add("Проверить исходник", "load", "primary");
     else panel.append(button("Выбрать исходное видео", () => $("local").click(), "primary"));
@@ -246,19 +355,22 @@ function renderActions() {
 }
 
 function actionSignature() {
-  return [state.job.status, state.job.batches?.length, !!state.job.previewDirty,
+  return [$("dubbing").checked, state.job.status, state.job.highlight_trace, Object.keys(state.job.batches_stats || {}).length, state.job.batches?.length, !!state.job.previewDirty,
     state.draft.some((clip) => clip.selected && !clip.scripted)].join(":");
 }
 
 function dirty() {
-  if (state.job?.status === "preview" && !state.job.previewDirty) state.job.previewDirty = true;
+  if (state.job?.status === "preview" && !state.job.previewDirty) {
+    state.job.previewDirty = true;
+    document.querySelectorAll("video.portrait").forEach((video) => { video.pause(); video.hidden = true; });
+  }
   if (state.job && state.actionSignature !== actionSignature()) renderActions();
 }
 
 function newFile(file) {
   perform(async () => {
     const job = state.job?.status === "created" && !state.job?.vod ? state.job
-      : await json("/jobs", { method: "POST", json: { label: file.name } });
+      : await json("/jobs", { method: "POST", json: { label: file.name, overlay_mode: $("new-overlay").value } });
     apply(job);
     $("progress").hidden = false;
     $("progress").querySelector("progress").removeAttribute("value");
@@ -298,7 +410,7 @@ function select(label, options, value, handler) {
 }
 
 function roleSelect(turn) {
-  return select("Голос", [["streamer", "Стример"], ["guest", "Собеседник"], ["unknown", "Не определён · голос стримера"]],
+  return select("Голос", [["streamer", "Стример"], ["guest", "Собеседник"], ["unknown", "Не определён · выберите голос"]],
     turn.role, (role) => { turn.role = role; });
 }
 
@@ -408,7 +520,7 @@ function renderClips() {
     ]);
     const reference = referencePlayer(clip, panel);
     const preview = element("video", { controls: true, preload: "none", className: "portrait", playsInline: true });
-    const hasPreview = state.job.status === "preview" && clip.selected && !!original.preview_key;
+    const hasPreview = !state.job.previewDirty && state.job.status === "preview" && clip.selected && !!original.preview_key;
     const media = element("div");
     if (hasPreview) {
       preview.src = "/api" + route("/media/" + clip.id + "/preview") + "?v=" + original.preview_key;
@@ -424,7 +536,12 @@ function renderClips() {
     const controls = element("div", { className: "clip-controls" }, [
       element("p", { textContent: clip.reason }),
       element("p", { className: "muted", textContent: clip.evidence }),
-      checkbox("Включить в пачку", clip.selected, (value) => { clip.selected = value; }),
+      checkbox("Включить в пачку", clip.selected, (value) => {
+        clip.selected = value;
+        renderDubbing();
+        const regenerate = panel.querySelector("[data-title-regenerate]");
+        if (regenerate) regenerate.disabled = !value;
+      }),
       element("div", { className: "controls-row" }, [
         input("Начало VOD, сек.", clip.start, (value) => { clip.start = value; clip.scripted = false; clip.ad_at = null; },
           { min: clip.reference_start, max: clip.peak }),
@@ -433,12 +550,41 @@ function renderClips() {
       ]),
       reference.tools,
     ]);
+    if ($("overlay-mode").value !== "subtitles_only") {
+      const title = element("input", { type: "text", maxlength: 90, value: clip.titleDraft ?? clip.overlay_title?.text ?? "",
+        placeholder: "AI подготовит заголовок при сборке" });
+      title.addEventListener("input", () => {
+        clip.titleDraft = title.value;
+        clip.regenerate_title = false;
+        dirty();
+      });
+      controls.append(element("label", {}, ["Заголовок в кадре", title]));
+      if (clip.overlay_title?.variants?.length) {
+        controls.append(select("Варианты AI", [["", "Выберите вариант"], ...clip.overlay_title.variants.map(v => [v, v])],
+          title.value, (value) => {
+            if (value) {
+              title.value = clip.titleDraft = value;
+              clip.regenerate_title = false;
+            }
+          }));
+        controls.append(element("small", {className: "muted", textContent: clip.overlay_title.reason}));
+      }
+      const regenerate = button("Новые варианты", () => {
+        clip.regenerate_title = true;
+        dirty();
+        if (!$("dubbing").checked || state.draft.every(c => !c.selected || c.scripted)) action("preview");
+        else action("script");
+      }, "secondary");
+      regenerate.dataset.titleRegenerate = "";
+      regenerate.disabled = !clip.selected;
+      controls.append(regenerate);
+    }
     if (Number.isFinite(clip.hook_time)) controls.prepend(element("small", {className: "muted",
       textContent: "Хук на " + (clip.hook_time - original.start).toFixed(1) + " с · развязка на "
         + (clip.peak - original.start).toFixed(1) + " с от начала предложенной нарезки"}));
     if (clip.audience_views) controls.prepend(element("small", {className: "muted",
       textContent: "Зрительский клип Twitch · " + clip.audience_views.toLocaleString("ru-RU") + " просмотров"}));
-    if (state.job.ad && state.job.status !== "review") {
+    if (state.job.ad && (state.job.status !== "review" || !$("dubbing").checked)) {
       controls.append(element("div", { className: "controls-row" }, [
         checkbox("Рекламная пауза", clip.ad_enabled !== false, (value) => { clip.ad_enabled = value; }),
         input("Пауза от начала клипа, сек.", clip.ad_at, (value) => { clip.ad_at = value; },
@@ -456,6 +602,11 @@ function renderClips() {
         dirty();
       }));
     }
+    if (clip.scripted && clip.speech_warnings?.length) {
+      controls.append(element("p", {textContent: clip.speech_warnings.join(" ")}),
+        checkbox("Сверил речь и перевод с исходным видео", Boolean(clip.speech_reviewed),
+          (value) => { clip.speech_reviewed = value; }));
+    }
     panel.append(summary, element("div", { className: "clip-body" }, [media, controls]));
     if (clip.scripted && clip.turns.length) {
       const lines = element("details", { className: "turn-list" }, [
@@ -463,7 +614,7 @@ function renderClips() {
       ]);
       clip.turns.forEach((turn, i) => {
         const text = element("textarea", { value: turn.russian, rows: 2, maxLength: 400 });
-        text.addEventListener("input", () => { turn.russian = text.value; dirty(); });
+        text.addEventListener("input", () => { turn.russian = text.value; dirty(); renderDubbing(); });
         const spoken = original.spoken?.[i]?.russian;
         const row = element("div", { className: "turn" }, [
           element("p", { className: "turn-source", textContent: turn.english }),
@@ -533,7 +684,7 @@ async function loadCatalog(reset) {
 $("new").addEventListener("click", () => openJob(null));
 $("url-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  perform(async () => { apply(await json("/jobs", { method: "POST", json: { url: $("url").value } })); });
+  perform(async () => { apply(await json("/jobs", { method: "POST", json: { url: $("url").value, overlay_mode: $("new-overlay").value } })); });
 });
 $("local").addEventListener("change", (event) => {
   const file = event.target.files[0];
@@ -587,3 +738,19 @@ setInterval(async () => {
     polling = false;
   }
 }, 1250);
+
+for (const id of ["overlay-mode", "dubbing", ...Object.values(titleStyleInputs).map(([id]) => id)]) {
+  $(id).addEventListener("change", () => {
+    dirty();
+    if (id === "dubbing") {
+      if (!$("dubbing").checked) { $("audio").pause(); $("catalog").hidden = true; }
+      renderDubbing();
+    }
+    if (id === "overlay-mode") {
+      $("title-style").hidden = $("overlay-mode").value === "subtitles_only";
+    }
+    if (state.job && ["overlay-mode", "dubbing"].includes(id)) renderClips();
+  });
+}
+
+$("analysis-quality").addEventListener("change", renderEstimates);

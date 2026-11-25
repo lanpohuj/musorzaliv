@@ -9,18 +9,21 @@ import math
 import os
 from pathlib import Path
 import subprocess
+from threading import BoundedSemaphore
 
 import httpx
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ValidationError
 
-from .twitch_editor import CameraReview, EditingModel, SCAN_FPS, remote_call
+from .highlight_trace import record_remote, remote_observer
+from .twitch_editor import CameraReview, EditingModel, SCAN_FPS, DENSE_FPS, remote_call
 from .twitch_media import EditError, executable, probe
 
 RIVER_URL = "https://api.river.ai/v1"
 RIVER_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
 RIVER_RATES = {RIVER_MODEL: (0.07, 0.37), "Qwen/Qwen3.8-27B-FP8": (0.10, 2.00)}
 RIVER_DENSE_FPS = 3
+_generation_slots = BoundedSemaphore(2)
 BOARD_COLUMNS = 3
 BOARD_ROWS = 4
 
@@ -43,9 +46,10 @@ def _decode(video: Path, *args: str, seek: float | None = None) -> bytes:
     return result.stdout
 
 
-def timestamped_frames(video: Path, fps: float, width: int, height: int) -> list[dict]:
-    raw = _decode(video, "-an", "-vf", f"fps={fps}:start_time=0,scale={width}:{height},setsar=1",
-                  "-pix_fmt", "rgb24", "-threads", "2", "-f", "rawvideo")
+def timestamped_frames(video: Path, fps: float, width: int, height: int, *, start=0., duration=None) -> list[dict]:
+    span = ["-t", str(duration)] if duration is not None else []
+    raw = _decode(video, *span, "-an", "-vf", f"fps={fps}:start_time=0,scale={width}:{height},setsar=1",
+                  "-pix_fmt", "rgb24", "-threads", "2", "-f", "rawvideo", seek=start)
     frame_bytes = width * height * 3
     count = len(raw) // frame_bytes
     if not count:
@@ -65,7 +69,7 @@ def timestamped_frames(video: Path, fps: float, width: int, height: int) -> list
             x, y = col * width, row * row_height
             frame = Image.frombytes("RGB", (width, height), raw[i * frame_bytes:(i + 1) * frame_bytes])
             board.paste(frame, (x, y + stamp_height))
-            draw.text((x + 7, y + 2), f"{i / fps:.2f} s", fill="white", font=font)
+            draw.text((x + 7, y + 2), f"{start + i / fps:.2f} s", fill="white", font=font)
         output = BytesIO()
         board.save(output, format="JPEG", quality=82)
         data = base64.b64encode(output.getvalue()).decode("ascii")
@@ -102,10 +106,11 @@ def camera_frames(video: Path, duration: float) -> list[dict]:
     return content
 
 
-def audio_peaks(video: Path) -> list[float]:
+def audio_peaks(video: Path, *, start=None, duration=None) -> list[float]:
     import numpy as np
 
-    raw = _decode(video, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le")
+    span = ("-t", str(duration)) if duration is not None else ()
+    raw = _decode(video, *span, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", seek=start)
     samples = np.frombuffer(raw, dtype="<i2")
     per_block = 2000
     blocks = len(samples) // per_block
@@ -166,6 +171,7 @@ def strict_schema(model: type[BaseModel]) -> dict:
 class RiverEditor(EditingModel):
     provider = "River"
     requires_scan_transcript = True
+    supports_dense_focus = True
 
     def __init__(self):
         key = os.environ.get("RIVER_API_KEY", "").strip()
@@ -179,7 +185,7 @@ class RiverEditor(EditingModel):
         self.client.close()
 
     def query(self, prompt: str, schema: type[BaseModel], video: Path | None = None,
-              *, fps: float = SCAN_FPS) -> tuple[BaseModel, dict]:
+              *, fps: float = SCAN_FPS, focus=None) -> tuple[BaseModel, dict]:
         content = [{"type": "text", "text": prompt}]
         if video and schema is CameraReview:
             content[0]["text"] += "\nThe rulers label 0–1000 in the video image, excluding margins."
@@ -190,7 +196,7 @@ class RiverEditor(EditingModel):
             ratio = long_edge / max(info.width, info.height)
             width = max(2, round(info.width * ratio / 2) * 2)
             height = max(2, round(info.height * ratio / 2) * 2)
-            samples_per_second = min(fps, RIVER_DENSE_FPS)
+            samples_per_second = min(fps, RIVER_DENSE_FPS) if focus is not None or fps <= DENSE_FPS else fps
             peaks = audio_peaks(video) if info.audio else []
             content[0]["text"] += (
                 "\nThe available media are ordered contact sheets. Read each row left to right. "
@@ -201,6 +207,11 @@ class RiverEditor(EditingModel):
                 f"Mixed audio level jumps, useful only as cues (seconds): {peaks}."
             )
             content.extend(timestamped_frames(video, samples_per_second, width, height))
+            if focus is not None:
+                start, end = max(0, focus-2), min(info.duration, focus+2)
+                if end > start:
+                    content.append({"type": "text", "text": "Dense replay around the proposed action. Same timestamp origin."})
+                    content.extend(timestamped_frames(video, fps, width, height, start=start, duration=end-start))
         payload = {
             "model": self.model,
             "messages": [{"role": "user", "content": content}],
@@ -216,15 +227,35 @@ class RiverEditor(EditingModel):
             payload["reasoning_effort"] = "low" if video else "none"
 
         def request():
-            response = self.client.post("chat/completions", json=payload)
+            options = {}
+            if self.limit_analysis_requests and remote_observer.get() is not None:
+                options["timeout"] = httpx.Timeout(90., connect=8., pool=15.)
+            if not _generation_slots.acquire(timeout=30.):
+                raise httpx.PoolTimeout("River generation concurrency limit")
+            try:
+                response = self.client.post("chat/completions", json=payload, **options)
+            finally:
+                _generation_slots.release()
             if response.is_error:
                 # Access the status through a generic API exception without rendering response bodies.
                 response.raise_for_status()
             return response
 
+        def reported_usage(response):
+            try:
+                usage = response.json().get("usage") or {}
+                return {"input_tokens": int(usage["prompt_tokens"]), "output_tokens": int(usage["completion_tokens"])}
+            except (ValueError, TypeError, KeyError, AttributeError):
+                return {}
+
+        record_remote("ai_payload", "ready", input_images=sum(c["type"] == "image_url" for c in content),
+                      requested_fps=fps, focus=focus)
         usage = {"input": 0, "output": 0}
         for attempt in range(2):
-            response = remote_call(self.provider, request)
+            response = remote_call(self.provider, request, usage_from_response=reported_usage,
+                                   endpoint="chat_completions", max_attempts=2 if self.limit_analysis_requests else 3,
+                                   retry_read_timeout=not self.limit_analysis_requests,
+                                   before_attempt=self.analysis_checkpoint)
             try:
                 data = response.json()
                 tokens = data.get("usage") or {}
@@ -235,6 +266,7 @@ class RiverEditor(EditingModel):
                     raise ValueError("truncated")
                 return schema.model_validate_json(choice["message"]["content"]), usage
             except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError, ValidationError):
+                record_remote("ai_response", "invalid_schema", generation=attempt+1, will_retry=attempt==0)
                 if attempt == 0:
                     content[0]["text"] += "\nReturn the complete JSON object, with no prose outside it."
                     continue

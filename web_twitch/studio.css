@@ -134,3 +134,12 @@ progress { display: block; width: 100%; accent-color: var(--purple); height: 11p
   .clip-body { grid-template-columns: 1fr; }
   .source-panel .input-row { flex-wrap: wrap; }
 }
+
+#new-overlay, #overlay-mode {
+  width: 100%;
+  margin: 6px 0 14px;
+  border-left: 3px solid var(--purple);
+}
+#title-style { margin: 0 0 14px; }
+#title-style .controls-row { margin-top: 10px; }
+#title-style input[type="color"] { min-height: 36px; padding: 4px; }

@@ -148,6 +148,8 @@ def generate_clip_metadata(
         meta["uniquization"] = clip["_uniq"]
 
     os.makedirs(os.path.dirname(os.path.abspath(output_json_path)), exist_ok=True)
+    meta["overlay_mode"] = clip.get("overlay_mode")
+    meta["overlay_title"] = clip.get("overlay_title")
     with open(output_json_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
 

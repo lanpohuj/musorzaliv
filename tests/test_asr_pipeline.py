@@ -132,13 +132,15 @@ class WorkflowScriptClipVadFilterTests(unittest.TestCase):
             job = jobs.create("", "Тест")
             job.update(source="fixture.mp4", source_info={"duration": 60, "audio": True})
 
+            job.source.touch()
             clip = {"id": "c1", "start": 10.0, "peak": 18.0, "end": 25.0, "title": "Момент", "selected": True}
             fake_model = MagicMock()
             fake_turn = editor.Turn(start=1.0, end=2.0, role="streamer", english="Hello", russian="Привет", emotion="neutral")
             fake_model.adapt.return_value = (editor.Script(turns=[fake_turn], cameras=[]), {"input": 10, "output": 10})
 
             fake_speech = MagicMock()
-            fake_speech.from_video.return_value = [{"start": 1.0, "end": 2.5, "text": "Привет"}]
+            fake_speech.provenance.return_value = {"model": "fixture"}
+            fake_speech.from_video.return_value = [{"start": 1.0, "end": 2.5, "text": "Hello"}]
 
             def fake_window(src, lo, hi, dst, **kw):
                 dst.parent.mkdir(parents=True, exist_ok=True)

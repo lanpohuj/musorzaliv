@@ -48,12 +48,14 @@ def _format_bitrate(mbps: float) -> str:
     return f"{int(round(mbps * 1000))}k"
 
 
+from .overlay import legacy_layers, title_band
+
+
 class Renderer:
     def __init__(self, config: dict):
         self.cfg = config
         self.video_cfg = config.get("video", {})
         self.banner_cfg = config.get("banner", {})
-        self.sub_cfg = config.get("subtitles", {})
         self.promo_cfg = config.get("promo_midroll", {})
         self.uni_cfg = self.video_cfg.get("uniquize", {})
         self.beau_cfg = self.video_cfg.get("beautify", {})
@@ -174,12 +176,16 @@ class Renderer:
     # Побудова фільтрів
     # ------------------------------------------------------------------
 
-    def _layout_filter(self, in_label: str, uid: str, uniq: Dict[str, Any]) -> str:
+    def _layout_filter(self, in_label: str, uid: str, uniq: Dict[str, Any], *, preserve_frame=False, reserve=0) -> str:
         """
         Мікрокроп джерела -> 9:16 композиція (blur bg або center crop)
         -> sharpen fg -> вінєтка. uid уніфікує мітки для multi-input графів.
         """
         W, H = self.width, self.height
+        if preserve_frame:
+            return (f"[{in_label}]scale={W}:{H-reserve}:force_original_aspect_ratio=decrease:"
+                    f"force_divisible_by=2,pad={W}:{H}:(ow-iw)/2:{reserve}+({H-reserve}-ih)/2,"
+                    f"setsar=1[v_lay_{uid}]")
         u = uniq
         pre = ""
         if u and u.get("crop_px"):
@@ -312,11 +318,16 @@ class Renderer:
         speed = self.get_clip_speed(clip) if uniq else self.speed
         tail_trim = uniq.get("tail_trim", 0.0)
 
+        preserve_frame = clip.get("overlay_mode", self.cfg.get("overlay_mode")) == "title_only"
+        _, title_enabled = legacy_layers(self.cfg, clip.get("overlay_mode"))
+        style = self.cfg.get("subtitles", {}).get("hook_overlay", {})
+        reserve = (round(title_band(style) * self.height / 1920 / 2) * 2
+                   if title_enabled and clip.get("hook_title") else 0)
         promo_video = self.get_promo_video()
         if promo_video:
             return self._run_ffmpeg_midroll(
                 input_video, start_time, duration, promo_video, output_path,
-                ass_subtitles_split, encoder, uniq, speed, tail_trim
+                ass_subtitles_split, encoder, uniq, speed, tail_trim, preserve_frame, reserve
             )
 
         # Standard processing without promo
@@ -326,7 +337,7 @@ class Renderer:
             "-i", input_video
         ]
 
-        v_filters = [self._layout_filter("0:v", "0", uniq)]
+        v_filters = [self._layout_filter("0:v", "0", uniq, preserve_frame=preserve_frame, reserve=reserve)]
         last_v = "v_lay_0"
 
         chain = [f"setpts=PTS/{speed}"] if abs(speed - 1.0) > 0.001 else []
@@ -343,7 +354,7 @@ class Renderer:
 
         # Hook zoom: punch-in jump zoom on first N seconds for instant visual movement
         eff_dur = duration / speed
-        if self.hook_zoom_enabled and eff_dur > (self.hook_zoom_duration / speed + 1.0):
+        if self.hook_zoom_enabled and not preserve_frame and eff_dur > (self.hook_zoom_duration / speed + 1.0):
             hz_scale = self.hook_zoom_scale
             hz_dur = self.hook_zoom_duration / speed
             W, H = self.width, self.height
@@ -357,7 +368,10 @@ class Renderer:
             )
             last_v = "v_hookzoom"
 
-        if ass_subtitles_path and os.path.exists(ass_subtitles_path) and self.sub_cfg.get("enabled", True):
+        if reserve and not preserve_frame:
+            v_filters.append(self._reserve_title_band(last_v, "v_title_space", reserve))
+            last_v = "v_title_space"
+        if ass_subtitles_path and os.path.exists(ass_subtitles_path):
             escaped_ass = escape_ffmpeg_path(ass_subtitles_path)
             v_filters.append(f"[{last_v}]ass='{escaped_ass}'[v_final]")
             last_v = "v_final"
@@ -387,7 +401,9 @@ class Renderer:
         encoder: str = "nvenc",
         uniq: Optional[Dict[str, Any]] = None,
         speed: float = 1.04,
-        tail_trim: float = 0.0
+        tail_trim: float = 0.0,
+        preserve_frame: bool = False,
+        reserve: int = 0
     ) -> bool:
         """
         Part 1 (0 -> mid) -> Promo (1.00x + оригінальний звук) -> Part 2 (mid -> end).
@@ -412,7 +428,7 @@ class Renderer:
             if grade:
                 inner += f",{grade}"
             return (
-                f"{self._layout_filter(in_v, uid, uniq)};"
+                f"{self._layout_filter(in_v, uid, uniq, preserve_frame=preserve_frame, reserve=reserve)};"
                 f"[v_lay_{uid}]{inner}{noise_f},setsar=1[{out_v}]"
             )
 
@@ -436,7 +452,7 @@ class Renderer:
         # Hook zoom на початку кліпу (перша частина gameplay)
         v0_base = "v0_raw"
         eff_p1_dur = mid_dur / speed
-        if self.hook_zoom_enabled and eff_p1_dur > (self.hook_zoom_duration / speed + 1.0):
+        if self.hook_zoom_enabled and not preserve_frame and eff_p1_dur > (self.hook_zoom_duration / speed + 1.0):
             hz_scale = self.hook_zoom_scale
             hz_dur = self.hook_zoom_duration / speed
             W, H = self.width, self.height
@@ -451,21 +467,27 @@ class Renderer:
             v0_base = "v0_hookzoom"
 
         # Субтитри на частини 1 і 2 (банер — чистий екран)
-        v0_target, v2_target = v0_base, "v2_raw"
-        if ass_subtitles_split and self.sub_cfg.get("enabled", True):
+        if reserve and not preserve_frame:
+            filter_parts.append(self._reserve_title_band(v0_base, "v0_title_space", reserve))
+            filter_parts.append(self._reserve_title_band("v2_raw", "v2_title_space", reserve))
+            v0_base, v2_base = "v0_title_space", "v2_title_space"
+        else:
+            v2_base = "v2_raw"
+        v0_target, v2_target = v0_base, v2_base
+        if ass_subtitles_split:
             p1_ass, p2_ass = ass_subtitles_split
             if p1_ass and os.path.exists(p1_ass):
                 filter_parts.append(f"[{v0_base}]ass='{escape_ffmpeg_path(p1_ass)}'[v0]")
             else:
                 filter_parts.append(f"[{v0_base}]null[v0]")
             if p2_ass and os.path.exists(p2_ass):
-                filter_parts.append(f"[v2_raw]ass='{escape_ffmpeg_path(p2_ass)}'[v2]")
+                filter_parts.append(f"[{v2_base}]ass='{escape_ffmpeg_path(p2_ass)}'[v2]")
             else:
-                filter_parts.append("[v2_raw]null[v2]")
+                filter_parts.append(f"[{v2_base}]null[v2]")
             v0_target, v2_target = "v0", "v2"
         else:
             filter_parts.append(f"[{v0_base}]null[v0]")
-            filter_parts.append("[v2_raw]null[v2]")
+            filter_parts.append(f"[{v2_base}]null[v2]")
             v0_target, v2_target = "v0", "v2"
 
         filter_parts.append(f"[{v0_target}][a0][v1][a1][{v2_target}][a2]concat=n=3:v=1:a=1[v_concat][a_concat]")
@@ -480,6 +502,12 @@ class Renderer:
             input_args, filter_complex, "v_concat", "a_final",
             expected_out_dur, output_path, encoder, uniq
         )
+
+    def _reserve_title_band(self, source, output, reserve):
+        body = self.height - reserve
+        width = round(self.width * body / self.height / 2) * 2
+        return (f"[{source}]scale={width}:{body},pad={self.width}:{self.height}:(ow-iw)/2:{reserve},"
+                f"setsar=1[{output}]")
 
     def _execute_ffmpeg(
         self,

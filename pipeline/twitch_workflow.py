@@ -4,16 +4,23 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from difflib import SequenceMatcher
+from functools import lru_cache
+import json
 import logging
+import os
 import shutil
 from tempfile import TemporaryDirectory
+from time import monotonic
 from pathlib import Path
 import re
-from threading import RLock
+from threading import Lock, RLock
 import traceback
 from uuid import uuid4
 
+from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, title_result
+from . import analysis_plan
+from .highlight_trace import SelectionTrace, remote_observer
+from .speech_integrity import attach_source_spans, source_hash, tokens
 from . import twitch_editor as editor
 from . import twitch_media as media
 
@@ -34,10 +41,14 @@ NEXT = {
     "load": {"created"},
     "analyze": {"source_ready"},
     "script": {"review", "scripted", "preview"},
-    "preview": {"scripted", "preview"},
+    "preview": {"review", "scripted", "preview"},
     "export": {"preview"},
 }
 LOG = logging.getLogger(__name__)
+
+
+class AnalysisPaused(Exception):
+    """Stop at a checkpoint after committing any in-flight operation."""
 
 
 class Job:
@@ -69,7 +80,16 @@ class Job:
     def prepare_source(self) -> None:
         state = self.read()
         self.progress("Загрузка записи Twitch…" if state["vod"] else "Проверка файла…", 0, 1)
-        if state["vod"]:
+        if state.get("youtube_url"):
+            from .downloader import download_youtube_video
+            with TemporaryDirectory(dir=self.folder, prefix="youtube-") as directory:
+                paths = download_youtube_video(state["youtube_url"], directory)
+                if len(paths) != 1:
+                    raise media.EditError("YouTube не вернул один видеофайл.")
+                downloaded = Path(paths[0])
+                path = self.folder / ("source" + downloaded.suffix)
+                downloaded.replace(path)
+        elif state["vod"]:
             path = media.fetch_vod(state["vod"], self.folder)
         else:
             if not state.get("source"):
@@ -81,77 +101,235 @@ class Job:
         self.update(source=path.name, source_info=asdict(info), estimate=editor.estimate(info.duration, twitch_vod=bool(state["vod"])),
                     status="source_ready", progress=None)
 
-    def _cloud_cache(self, key: list, result_type, create) -> tuple:
-        path = self.folder / f"ai-{editor.stable_id([editor.EDITOR_VERSION, editor.analysis_config()[:2], key])}.json"
+    def _cloud_cache(self, key: list, result_type, create, *, trace=None) -> tuple:
+        provider, model, _ = editor.analysis_config()
+        cache_id = editor.stable_id([editor.EDITOR_VERSION, (provider, model), key])
+        path = self.folder / f"ai-{cache_id}.json"
         cached = editor.read_json(path)
-        if cached is None:
+        if trace is not None:
+            operation = key[-1][0] if key[0] == "discovery-v2" else key[0]
+            if key[0] == "discovery-v2":
+                fields = key[-1]
+                if operation == "refine":
+                    details = dict(candidate_id=fields[1]["candidate_id"], window_start=fields[2], window_end=fields[3])
+                elif operation == "compare-v1":
+                    details = dict(batch_size=len(fields[1]))
+                elif operation == "highlight-edit-v1":
+                    details = dict(candidate_id=fields[3]["candidate_id"], window_start=fields[1], window_end=fields[2])
+                else:
+                    details = dict(window_start=fields[1], window_end=fields[2])
+                if operation == "scan":
+                    details["requested_fps"] = fields[3]
+            else:
+                details = {}
+            trace.record("ai_cache", "miss" if cached is None else "hit", cache_id=cache_id,
+                         operation=operation, schema=result_type.__name__, **details)
+        if cached is not None:
+            return result_type.model_validate(cached["data"]), {"input": 0, "output": 0}
+        if trace is None:
             result, usage = create()
-            editor.write_json(path, {"data": result.model_dump(), "usage": usage})
-            return result, usage
-        return result_type.model_validate(cached["data"]), cached["usage"]
+        else:
+            from .twitch_river import RIVER_RATES
+            rates = RIVER_RATES.get(model) if provider == "River" else None
 
-    def analyze(self) -> None:
+            def observe(stage, decision, **metrics):
+                if rates and "input_tokens" in metrics and "output_tokens" in metrics:
+                    metrics["estimated_usd"] = round(
+                        (metrics["input_tokens"] * rates[0] + metrics["output_tokens"] * rates[1]) / 1_000_000, 8)
+                trace.record(stage, decision, cache_id=cache_id, operation=operation,
+                             schema=result_type.__name__, model=model, **metrics)
+
+            scope = remote_observer.set(observe)
+            started = monotonic()
+            try:
+                result, usage = create()
+                observe("ai_operation", "complete", elapsed_seconds=round(monotonic()-started, 4),
+                        input_tokens=usage["input"], output_tokens=usage["output"])
+            except Exception as error:
+                observe("ai_operation", "failed", elapsed_seconds=round(monotonic()-started, 4),
+                        error_type=type(error).__name__)
+                raise
+            finally:
+                remote_observer.reset(scope)
+        editor.write_json(path, {"data": result.model_dump(), "usage": usage})
+        return result, usage
+
+    @property
+    def pause_marker(self):
+        return self.folder / "analysis.pause"
+
+    def analyze(self, *, source_transcript: list | None = None) -> None:
         source = self.source
         state = self.read()
+        quality = state.get("analysis_quality", analysis_plan.DEFAULT_QUALITY)
+        pass_number = state.get("analysis_pass", 1)
+        started = monotonic()
+
+        def check_pause():
+            if self.pause_marker.exists():
+                raise AnalysisPaused
+
         source_info = state["source_info"]
         realtime = "live_origin" in state
         length = source_info["duration"]
         contextual_review = not realtime and (bool(state["vod"]) or length >= 20 * 60)
         windows = editor.window_ranges(length)
-        model = editor.create_editor()
         speech = editor.LocalSpeech()
         analysis_proxy = self.folder / "analysis.partial.mp4"
+        limits = analysis_plan.budgets(length, quality)
+        # Shared cache locks only serialize equal keys (or a rare stripe collision).
+        cache_locks = [Lock() for _ in range(64)]
+        asr_lock = Lock()
         events, refined = [], []
+        scanned_windows = set()
+        scans = 0
+        raw_proposals = 0
+        valid_scan_proposals = 0
         usage = {"input": 0, "output": 0}
+
+        source_language = "en" if (state["vod"] or realtime) else None
+        language_options = {"language": source_language} if source_language is None else {}
+        if source_transcript is not None:
+            speech_key = ["external-transcript", editor.stable_id(source_transcript)]
+        else:
+            speech_key = speech.provenance(source_language, True) if source_info["audio"] else None
+        signature = [source_hash(source), speech_key]
+
+        def read_speech(lo, hi, folder):
+            if source_transcript is None:
+                return speech.from_video(source, folder, source_info["audio"], start=lo, end=hi, **language_options)
+            rows = []
+            for row in source_transcript:
+                if row["start"] >= hi or row["end"] <= lo:
+                    continue
+                text = row["text"]
+                if row["start"] < lo or row["end"] > hi:
+                    text = " ".join(w["word"].strip() for w in row.get("words", [])
+                                    if w["start"] < hi and w["end"] > lo)
+                if text.strip():
+                    rows.append(dict(start=max(0, row["start"]-lo), end=min(hi, row["end"])-lo, text=text))
+            return rows
+
+        trace = SelectionTrace(self.folder, signature[0], length, "live" if realtime else "studio", state.get("live_origin", 0))
+        self.update(highlight_trace=trace.path.name)
+        model = editor.create_editor()
+        if isinstance(model, editor.EditingModel):
+            model.limit_analysis_requests = True
+            model.analysis_checkpoint = check_pause
+
+        trace.record("provider", "configured", model=model.model if hasattr(model, "model") else type(model).__name__)
+
+        def log(seed, stage, decision, reason, **details):
+            trace.record(stage, decision, candidate_id=seed["candidate_id"], reason=reason,
+                         start=seed["start"], peak=seed["peak"], end=seed["end"], **details)
+
+        def analysis_cache(key, result_type, create):
+            lock = cache_locks[int(editor.stable_id(key), 16) % len(cache_locks)]
+            with lock:
+                check_pause()
+                return self._cloud_cache(["discovery-v2", signature, key], result_type, create, trace=trace)
+
+        def progress(message, done, total):
+            check_pause()
+            self.update(progress=dict(message=message, done=done, total=total, remaining=max(0, total-done),
+                                      elapsed_seconds=round(monotonic()-started),
+                                      **trace.request_totals()))
 
         def collect(tokens):
             for key in usage:
                 usage[key] += tokens[key]
 
-        def scan(start, end):
+        def scan(start, end, fps):
+            options = {"fps": fps} if fps != editor.SCAN_FPS else {}
             media.cloud_window(source, start, end, analysis_proxy)
             if getattr(model, "requires_scan_transcript", False):
-                transcript = local_transcript(start, end)
-                return model.scan(analysis_proxy, end - start, transcript=hints(transcript))
-            return model.scan(analysis_proxy, end - start)
+                transcript = local_transcript(start, end, self.folder if fps != editor.SCAN_FPS else None)
+                return model.scan(analysis_proxy, end - start, transcript=hints(transcript), **options)
+            return model.scan(analysis_proxy, end - start, **options)
 
         def transcript_file(start, end):
-            return self.folder / f"asr-{editor.stable_id([editor.EDITOR_VERSION, start, end])}.json"
+            return self.folder / f"asr-{editor.stable_id([editor.EDITOR_VERSION, signature, start, end])}.json"
 
-        def local_transcript(start, end):
+        def local_transcript(start, end, work=None):
             path = transcript_file(start, end)
-            transcript = editor.read_json(path)
-            if transcript is None:
-                transcript = speech.from_video(analysis_proxy, self.folder, source_info["audio"])
+            with asr_lock:
+                transcript = editor.read_json(path)
+                if transcript is not None:
+                    return transcript
+                if source_info["audio"] and work is not None:
+                    cached = analysis_plan.cached_dialogue(
+                        windows, lambda lo, hi: editor.read_json(transcript_file(lo, hi)), start, end)
+                    if cached is not None:
+                        editor.write_json(path, cached)
+                        trace.record("asr", "reused", window_start=start, window_end=end)
+                        return cached
+                transcript = read_speech(start, end, work or self.folder)
                 editor.write_json(path, transcript)
-            return transcript
+                return transcript
 
         def hints(transcript):
             return [{key: row[key] for key in ("start", "end", "text")} for row in transcript]
 
-        def refine(seed, start, end):
-            media.cloud_window(source, start, end, analysis_proxy, dense=True)
-            transcript = local_transcript(start, end)
+        def refine(seed, start, end, work):
+            proxy = work / "proxy.mp4"
+            media.cloud_window(source, start, end, proxy, dense=True)
+            transcript = local_transcript(start, end, work)
             relative_seed = dict(seed)
             for key in ("start", "peak", "end"):
                 relative_seed[key] = round(seed[key] - start, 3)
-            return model.refine(analysis_proxy, relative_seed, hints(transcript), end - start)
+            return model.refine(proxy, relative_seed, hints(transcript), end - start, **review_options(seed, start))
 
-        def check_opening(item, minimum_novelty):
+        def check_opening(item, seed, work, tokens):
             t0, t1 = item["start"], item["end"]
-            def judge():
-                media.cloud_window(source, t0, t1, analysis_proxy, dense=True)
-                dialogue = hints(local_transcript(t0, t1))
-                return model.judge_opening(analysis_proxy, dialogue, t1-t0)
-            verdict, tokens = self._cloud_cache(["opening-v2", t0, t1], editor.OpeningReview, judge)
-            collect(tokens)
-            item = editor.apply_opening(item, verdict, minimum_novelty)
+            def opening_verdict(start, end):
+                options = review_options(seed, start)
+
+                def judge():
+                    proxy = work / "proxy.mp4"
+                    media.cloud_window(source, start, end, proxy, dense=True)
+                    dialogue = hints(local_transcript(start, end, work))
+                    return model.judge_opening(proxy, dialogue, end-start, **options)
+
+                verdict, spent = analysis_cache(["opening-v3", start, end, options], editor.OpeningReview, judge)
+                for key in tokens:
+                    tokens[key] += spent[key]
+                return verdict
+
+            verdict = opening_verdict(t0, t1)
+            reviewed_event = item
+            item = editor.apply_opening(reviewed_event, verdict)
+            log(seed, "opening", "rejected" if item is None else "verified",
+                "opening or payoff did not qualify" if item is None else "concrete opening and payoff",
+                verdict=verdict.model_dump(), window_start=t0, window_end=t1,
+                sampling=review_options(seed, t0))
             if item is None:
                 return
-            if not editor.read_json(transcript_file(t0, t1)) and not media.has_visual_change(
+            if item["start"] > t0:
+                lo = item["start"]
+                exact = opening_verdict(lo, t1)
+                valid = (exact.publish and exact.opening.strip()
+                         and exact.payoff.strip() and exact.hook_at <= 5 and exact.hook_at < exact.payoff_at < t1-lo)
+                log(seed, "editorial", "verified" if valid else "rejected",
+                    "trimmed cut stands alone" if valid else "trimmed cut failed exact opening and payoff check",
+                    window_start=lo, window_end=t1, verdict=exact.model_dump())
+                if not valid:
+                    return
+                item.update(hook_time=round(lo+exact.hook_at, 3), peak=round(lo+exact.payoff_at, 3),
+                            reason=exact.opening, evidence=exact.payoff,
+                            score=editor.multi_signal_score(reviewed_event, novelty=exact.novelty))
+            if not seed.get("dense") and not editor.read_json(transcript_file(t0, t1)) and not media.has_visual_change(
                     source, item["start"], t1):
+                log(seed, "opening", "rejected", "no speech or visual change")
                 return
-            refined.append(item)
+            return dict(item, candidate_id=seed["candidate_id"])
+
+        def review_options(seed, origin):
+            if not seed.get("dense") and seed["end"]-seed["start"] >= 1:
+                return {}
+            options = {"fps": media.VISUAL_FPS}
+            if getattr(model, "supports_dense_focus", False):
+                options["focus"] = round(seed["peak"]-origin, 3)
+            return options
 
         def review_highlight(seed):
             start, end = editor.opening_context(seed, length)
@@ -160,46 +338,40 @@ class Job:
                 work = Path(directory)
                 proxy = work / "proxy.mp4"
 
+                @lru_cache(maxsize=2)
                 def transcript(lo, hi):
-                    # Most River scans already transcribed a full overlapping window.
-                    for a, b in windows:
-                        if a > lo:
-                            break
-                        if lo >= a and hi <= b:
-                            rows = editor.read_json(transcript_file(a, b))
-                            if rows is not None:
-                                overlap = [row for row in rows if a + row["start"] < hi and a + row["end"] > lo]
-                                if all(lo <= a + row["start"] and a + row["end"] <= hi for row in overlap):
-                                    return [dict(start=round(a + row["start"] - lo, 2),
-                                                 end=round(a + row["end"] - lo, 2), text=row["text"])
-                                            for row in overlap]
-                    return hints(editor.LocalSpeech().from_video(proxy, work, source_info["audio"]))
+                    return hints(local_transcript(lo, hi, work))
 
                 def plan():
                     media.cloud_window(source, start, end, proxy, dense=True)
                     hint = {"title": seed["title"], "evidence": seed["evidence"],
                             **{k: round(seed[k] - start, 3) for k in ("start", "peak", "end")}}
-                    return model.edit_highlight(proxy, transcript(start, end), end-start, hint)
+                    return model.edit_highlight(proxy, transcript(start, end), end-start, hint, **review_options(seed, start))
 
-                cut, spent = self._cloud_cache(["highlight-edit-v1", start, end, seed], editor.HighlightEdit, plan)
+                cut, spent = analysis_cache(["highlight-edit-v1", start, end, seed], editor.HighlightEdit, plan)
                 for key in tokens:
                     tokens[key] += spent[key]
                 item = editor.checked_highlight(cut, start, end-start, seed)
+                log(seed, "context", "rejected" if item is None else "advanced",
+                    "context edit failed publication, bounds or peak check" if item is None else "proposed cut",
+                    verdict=cut.model_dump(), window_start=start, window_end=end, sampling=review_options(seed, start))
                 if item is None:
                     return None, tokens
                 lo, hi = item["start"], item["end"]
 
                 def verify():
                     media.cloud_window(source, lo, hi, proxy, dense=True)
-                    return model.verify_highlight(proxy, transcript(lo, hi), hi-lo)
+                    return model.verify_highlight(proxy, transcript(lo, hi), hi-lo, **review_options(seed, lo))
 
-                verdict, spent = self._cloud_cache(["highlight-verdict-v1", lo, hi], editor.OpeningReview, verify)
+                verdict, spent = analysis_cache(["highlight-verdict-v2", lo, hi, review_options(seed, lo)], editor.OpeningReview, verify)
                 for key in tokens:
                     tokens[key] += spent[key]
-            if not (verdict.publish and verdict.opening.strip() and verdict.payoff.strip()
+                if not (verdict.publish and verdict.opening.strip() and verdict.payoff.strip()
                     and 0 <= verdict.hook_at <= 5.0 and verdict.hook_at < verdict.payoff_at < hi-lo):
-                return None, tokens
-            speech_info = editor.compute_speech_signals(transcript(lo, hi), 0, hi - lo)
+                    log(seed, "editorial", "rejected", "no verified hook and payoff within cut",
+                        verdict=verdict.model_dump(), window_start=lo, window_end=hi, sampling=review_options(seed, lo))
+                    return None, tokens
+                speech_info = editor.compute_speech_signals(transcript(lo, hi), 0, hi - lo)
             final_score = editor.multi_signal_score(item, speech_signal=speech_info["speech_signal"],
                                                     audience_views=seed.get("audience_views", 0),
                                                     novelty=verdict.novelty)
@@ -208,177 +380,253 @@ class Job:
                         score=final_score)
             if "audience_views" in seed:
                 item["audience_views"] = seed["audience_views"]
+            item["candidate_id"] = seed["candidate_id"]
+            log(seed, "editorial", "verified", "self-contained cut passed blind review", verdict=verdict.model_dump(),
+                score=final_score, window_start=lo, window_end=hi, sampling=review_options(seed, lo))
             return item, tokens
 
-        def rank_reviewed(reviewed_clips):
-            unique = editor.deduplicate(reviewed_clips)
-            if not unique:
-                return []
-            result, tokens = self._cloud_cache(["highlight-ranking-v2", unique], editor.HighlightRanking,
-                                               lambda: model.rank_highlights(unique))
-            collect(tokens)
-            return [unique[i] for i in dict.fromkeys(result.indices) if 0 <= i < len(unique)]
+        def review_short(seed):
+            min_refine_score = 56 if realtime else 65
+            max_peak_drift = 25 if realtime else 15
+            with TemporaryDirectory(prefix="review-", dir=self.folder) as directory:
+                work = Path(directory)
+                start, end = editor.limit_window(seed, length)
+                result, tokens = analysis_cache(["refine", seed, start, end], editor.Refinement,
+                                                    lambda: refine(seed, start, end, work))
+                log(seed, "refine", "rejected" if result.event is None else "inspected",
+                    "no supported episode" if result.event is None else "context rechecked",
+                    verdict=result.model_dump(), window_start=start, window_end=end, sampling=review_options(seed, start))
+                if result.event is None:
+                    return None, tokens, "refine"
+                item = editor.checked_event(result.event, start, end - start)
+                reasons = []
+                if item is None:
+                    reasons.append("invalid refined interval")
+                else:
+                    if item["kind"] in {"menu", "loading", "filler"}:
+                        reasons.append("routine material")
+                    if item["score"] < min_refine_score:
+                        reasons.append("below editorial score threshold")
+                    if item["end"] - item["start"] > 95:
+                        reasons.append("cut exceeds 95 seconds")
+                    if (not seed["start"] <= item["peak"] <= seed["end"]
+                            and abs(item["peak"] - seed["peak"]) > max_peak_drift):
+                        reasons.append("payoff outside seed context")
+                if not reasons:
+                    transcript = editor.read_json(transcript_file(start, end)) or []
+                    item = editor.snap_speech(item, transcript, start, end)
+                    item = editor.include_reaction_tail(item, transcript, start, end)
+                    item["cameras"] = editor.camera_spans(result.cameras, start, end - start)
+                    approved = check_opening(item, seed, work, tokens)
+                    return approved, tokens, "opening" if approved is None else None
+                else:
+                    log(seed, "refine", "rejected", ", ".join(reasons),
+                        score=item["score"] if item else None, min_score=min_refine_score, max_drift=max_peak_drift)
+                    return None, tokens, "refine"
 
-        targets = editor.dynamic_vod_targets(length)
+        def add_scan(start, end, fps):
+            nonlocal scans, raw_proposals, valid_scan_proposals
+            result, tokens = analysis_cache(["scan", start, end, fps], editor.Scan, lambda: scan(start, end, fps))
+            collect(tokens)
+            scans += 1
+            raw_proposals += len(result.events)
+            scanned_windows.add((start, end, fps))
+            trace.record("window", "scanned", start=start, end=end, requested_fps=fps, proposals=len(result.events))
+            for i, raw in enumerate(result.events):
+                cid = editor.stable_id(["scan", start, end, fps, i])
+                item = editor.checked_event(raw, start, end-start)
+                trace.record("discovery", "proposed" if item else "rejected", candidate_id=cid,
+                             start=item["start"] if item else start+raw.start, peak=item["peak"] if item else start+raw.peak,
+                             end=item["end"] if item else start+raw.end,
+                             window_start=start, window_end=end, requested_fps=fps, raw=raw.model_dump(), score=editor.score(raw.model_dump()),
+                             reason="model proposal" if item else "invalid interval")
+                if item:
+                    valid_scan_proposals += 1
+                    item.update(candidate_id=cid, dense=fps == media.VISUAL_FPS)
+                    events.append(item)
+
         try:
-            min_scan_score = 48 if (realtime and state.get("live_signals")) else 54
+            from .twitch_river import audio_peaks
+            motion_peaks = []
+            sound_peaks = []
             for n, (start, end) in enumerate(windows, 1):
-                self.progress(f"Облачный просмотр VOD · окно {n} из {len(windows)}", n - 1, len(windows))
-                result, tokens = self._cloud_cache(["scan", start, end], editor.Scan, lambda: scan(start, end))
-                collect(tokens)
-                transcript = editor.read_json(transcript_file(start, end)) or []
-                for raw in result.events:
-                    item = editor.checked_event(raw, start, end-start)
-                    if item and item["score"] >= min_scan_score:
-                        item["dialogue"] = " ".join(r["text"] for r in transcript
-                                                    if start+r["end"] > item["start"]
-                                                    and start+r["start"] < item["end"])
-                        if realtime:
-                            item["signals"] = sorted({kind for t, kind in state.get("live_signals", [])
-                                                      if item["start"] <= t <= item["end"]+5})
-                        events.append(item)
-            if realtime and not events and state.get("live_signals"):
-                for sig_time, kind in state.get("live_signals")[:3]:
-                    sig_start = max(0.0, round(sig_time - 15.0, 3))
-                    sig_end = min(length, round(sig_time + 25.0, 3))
-                    if sig_end - sig_start >= 20.0:
-                        events.append({
-                            "start": sig_start,
-                            "peak": round(sig_time, 3),
-                            "end": sig_end,
-                            "title": f"Яркий момент ({kind})",
-                            "kind": "reaction" if kind == "audio" else "play",
-                            "evidence": f"Всплеск активности: {kind}",
-                            "reason": f"Сигнал зрителей или звука: {kind}",
-                            "hook": 60, "payoff": 65, "standalone": 60, "energy": 75,
-                            "score": 58,
-                            "signals": [kind],
-                            "dialogue": "",
-                        })
-            merged_events = editor.merge_semantic_events(events, max_duration=95.0)
-            pool = editor.deduplicate(merged_events)
-            ranked_pool = pool.copy()
-            first_round = []
-            candidate_count = len(pool)
-            if (realtime and pool) or len(pool) > targets["refine_limit"]:
-                pool.sort(key=lambda item: item["peak"])
-                def compare(group):
-                    result, tokens = self._cloud_cache(["compare-v1", group], editor.Nominations,
-                                                       lambda: model.nominate(group))
-                    return [group[i] for i in dict.fromkeys(result.indices) if 0 <= i < len(group)], tokens
-                if realtime and len(pool) <= 60:
-                    pool, tokens = compare(pool)
-                    collect(tokens)
-                    pool = pool[:min(len(pool), 6)]
-                while len(pool) > targets["refine_limit"]:
-                    groups = [pool[i:i + 60] for i in range(0, len(pool), 60)]
-                    self.progress(f"Сравнение {len(pool)} моментов по завязке и развязке", 0, len(groups))
-                    with ThreadPoolExecutor(max_workers=3) as comparisons:
-                        pool = []
-                        for winners, tokens in comparisons.map(compare, groups):
-                            pool.extend(winners)
-                            collect(tokens)
-                    if not first_round:
-                        first_round = pool.copy()
+                progress("Первичный поиск по всей записи", n-1, len(windows))
+                add_scan(start, end, editor.SCAN_FPS)
+                check_pause()
+                burst_cache = self.folder / f"motion-{editor.stable_id([signature[0], start, end, media.VISUAL_FPS, 1])}.json"
+                bursts = editor.read_json(burst_cache)
+                if bursts is None:
+                    bursts = media.visual_bursts(source, start, end)
+                    editor.write_json(burst_cache, bursts)
+                motion_peaks.extend(bursts)
+                trace.record("visual", "inspected", start=start, end=end, fps=media.VISUAL_FPS, peaks=bursts)
+                if source_info["audio"]:
+                    sound_cache = self.folder / f"sound-{editor.stable_id([signature[0], start, end, 1])}.json"
+                    spikes = editor.read_json(sound_cache)
+                    if spikes is None:
+                        try:
+                            spikes = [round(start+t, 3) for t in audio_peaks(source, start=start, duration=end-start)]
+                        except media.EditError:
+                            spikes = []
+                            trace.record("audio", "unavailable", start=start, end=end)
+                        else:
+                            editor.write_json(sound_cache, spikes)
+                    sound_peaks.extend(spikes)
+                    trace.record("audio", "inspected", start=start, end=end, peaks=spikes)
+            dense = analysis_plan.dense_windows(motion_peaks, length)
+            dense_limit = min(len(dense), limits["dense"]*pass_number)
+            dense_deferred_windows = dense[dense_limit:]
+            dense_deferred = len(dense_deferred_windows)
+            for position, (lo, hi) in enumerate(dense[:dense_limit]):
+                progress("Плотный просмотр визуальных событий", position, dense_limit)
+                add_scan(lo, hi, media.VISUAL_FPS)
+
             from .twitch_audience import viewer_moments
-            audience_file = self.folder / "viewer-moments.json"
             audience = []
             if contextual_review and state["vod"]:
-                audience = editor.read_json(audience_file) or viewer_moments(state["vod"], length)
-                if audience and not audience_file.exists():
+                audience_file = self.folder / "viewer-moments-v2.json"
+                audience = editor.read_json(audience_file)
+                if audience is None:
+                    audience = viewer_moments(state["vod"], length)
                     editor.write_json(audience_file, audience)
-            nominated = audience + pool
-            reviewed = len(nominated)
-            if contextual_review:
-                # Preserve promising episodes from early comparison groups and spread backup checks over the VOD.
-                priority = first_round + ranked_pool
-                reserve = []
-                checked = list(nominated)
-                region_seconds = 1800.0
-                region_counts = {}
-                max_per_region = max(2, int(targets["reserve_limit"] // max(1, length / region_seconds) + 1))
-                for seed in priority:
-                    region = int(seed["peak"] // region_seconds)
-                    if region_counts.get(region, 0) >= max_per_region:
-                        continue
-                    is_duplicate = any(
-                        abs(seed["peak"] - other["peak"]) < 25
-                        or (abs(seed["peak"] - other["peak"]) < 90
-                            and SequenceMatcher(None, seed["title"].casefold(), other["title"].casefold()).ratio() >= 0.4)
-                        or (int(other["peak"] // region_seconds) == region
-                            and SequenceMatcher(None, seed["title"].casefold(), other["title"].casefold()).ratio() >= 0.55)
-                        for other in checked
-                    )
-                    if is_duplicate:
-                        continue
-                    reserve.append(seed)
-                    checked.append(seed)
-                    region_counts[region] = region_counts.get(region, 0) + 1
-                    if len(reserve) >= targets["reserve_limit"]:
+            for at, kind in state.get("live_signals", []):
+                if 0 <= at <= length:
+                    events.append(dict(start=max(0, at-15), peak=at, end=min(length, at+25),
+                                       title=f"Сигнал {kind}", kind="reaction", evidence=kind,
+                                       reason="unverified live signal"))
+            for index, seed in enumerate(events + audience):
+                if "candidate_id" not in seed:
+                    seed["candidate_id"] = editor.stable_id([index, seed])
+                    log(seed, "discovery", "proposed", seed["evidence"], raw=dict(seed), score=None,
+                        origin="audience" if "audience_views" in seed else "live_signal")
+            all_seeds = events + audience
+            pool, duplicates = analysis_plan.unique_candidates(all_seeds)
+            for dropped, anchor in duplicates:
+                log(dropped, "preselection", "duplicate", "same proposed payoff", duplicate_of=anchor["candidate_id"])
+
+            cached_speech = {lo: editor.read_json(transcript_file(lo, hi)) or [] for lo, hi in windows}
+
+            @lru_cache(maxsize=None)
+            def signals_for(candidate_id, lo, peak, hi):
+                speech_seconds = 0.
+                for start, end in windows:
+                    if start <= peak <= end and cached_speech[start]:
+                        speech_seconds = sum(max(0., min(hi, start+r["end"])-max(lo, start+r["start"]))
+                                             for r in cached_speech[start])
                         break
-                with ThreadPoolExecutor(max_workers=3) as workers:
-                    selected = []
-                    batch = nominated
-                    for stage in ("Проверка хука и развязки", "Проверка резерва"):
-                        self.progress(stage, 0, len(batch))
-                        checked_clips = []
-                        for n, seed_result in enumerate(workers.map(review_highlight, batch), 1):
-                            item, tokens = seed_result
-                            collect(tokens)
-                            if item is not None and len(editor.deduplicate(selected + [item])) > len(selected):
-                                checked_clips.append(item)
-                            self.progress(f"{stage} · {n} из {len(batch)}", n, len(batch))
-                        self.progress("Сравнение готовых фрагментов", 0, 1)
-                        selected.extend(rank_reviewed(checked_clips)[:targets["max"] - len(selected)])
-                        if not reserve or len(selected) >= targets["target"]:
-                            break
-                        batch = reserve
-                        reserve = []
-                        reviewed += len(batch)
+                return dict(speech_coverage=round(min(1., speech_seconds/max(.1,hi-lo)), 2),
+                            visual_burst=any(abs(at-peak) <= 1.5 for at in motion_peaks),
+                            audio_burst=any(abs(at-peak) <= 1.5 for at in sound_peaks))
+
+            def priority(seed):
+                signals = signals_for(seed["candidate_id"], seed["start"], seed["peak"], seed["end"])
+                return round(seed.get("score", 58) + 5*signals["speech_coverage"] + (3 if signals["visual_burst"] else 0)
+                             + (2 if signals["audio_burst"] else 0) + (3 if seed.get("audience_views") else 0), 2)
+
+            ordered = sorted(pool, key=lambda seed: (-priority(seed), seed["peak"]))
+            checkpoint_id = editor.stable_id(["analysis-checkpoint-v1", signature, editor.EDITOR_VERSION,
+                                              editor.analysis_config()[:2], quality, contextual_review, realtime,
+                                              state.get("live_signals", [])])
+            checkpoint_path = self.folder / f"analysis-{checkpoint_id}.json"
+            checkpoint = editor.read_json(checkpoint_path) or {"completed": {}, "reserved": []}
+            completed = checkpoint["completed"]
+            saved_pass = checkpoint.get("pass", pass_number)
+            if saved_pass != pass_number:
+                checkpoint["reserved"] = []
+            # Keep accepted/rejected IDs stable if later dense scans add alternative proposals.
+            remaining = [seed for seed in ordered if seed["candidate_id"] not in completed]
+            reservation = checkpoint["reserved"]
+            if not reservation:
+                ranked = analysis_plan.diverse_order(remaining, lambda seed: seed["peak"], length)
+                if len(ranked) > limits["reviews"] and callable(getattr(model, "prioritize", None)):
+                    # Compare a bounded, temporally spread set and keep every unreviewed seed in reserve.
+                    compare = ranked[:limits["reviews"] * 2]
+                    order = []
+                    ranking_available = True
+                    for pos in range(0, len(compare), analysis_plan.RANK_BATCH_SIZE):
+                        batch = compare[pos:pos + analysis_plan.RANK_BATCH_SIZE]
+                        signals = [dict(seed, priority_signals={
+                            **signals_for(seed["candidate_id"], seed["start"], seed["peak"], seed["end"]),
+                            "local_score": priority(seed), "audience_views": seed.get("audience_views", 0),
+                        }) for seed in batch]
+                        indices = []
+                        if ranking_available:
+                            try:
+                                result, spent = analysis_cache(["compare-v1", [x["candidate_id"] for x in batch], signals],
+                                                               editor.Nominations, lambda: model.prioritize(signals))
+                                collect(spent)
+                                indices = list(dict.fromkeys(i for i in result.indices if 0 <= i < len(batch)))
+                            except media.EditError:
+                                ranking_available = False
+                                trace.record("preselection", "local_fallback", reason="batch ranking unavailable")
+                        indices += [i for i in range(len(batch)) if i not in indices]
+                        order.append([batch[i] for i in indices])
+                    # Interleave batches because local rankings have no comparable numeric score.
+                    ranked = [batch[i] for i in range(max(map(len, order))) for batch in order if i < len(batch)]
+                reservation = ranked[:limits["reviews"]]
+                checkpoint.update({"pass": pass_number, "reserved": reservation})
+                editor.write_json(checkpoint_path, checkpoint)
+            nominated = [seed for seed in reservation if seed["candidate_id"] not in completed]
+            candidate_count = len(pool)
+            reviewed = len(completed)+len(nominated)
+            trace.record("stage_summary", "discovery", scan_operations=scans, distinct_scan_windows=len(scanned_windows),
+                         proposed_by_scans=raw_proposals, rejected_by_scan_validation=raw_proposals-valid_scan_proposals,
+                         queued=len(nominated), distinct_candidate_ids=candidate_count, duplicate_proposals=len(duplicates),
+                         already_reviewed=len(completed), deferred=max(0,len(remaining)-len(nominated)),
+                         dense_deferred=dense_deferred, contextual_review=contextual_review, quality=quality)
+            refined = [row["item"] for row in completed.values() if row["item"] is not None]
+            if contextual_review:
+                def review_one(seed):
+                    item, spent = review_highlight(seed)
+                    return item, spent, "context" if item is None else None
             else:
-                refine_dropped = 0
-                opening_dropped = 0
-                min_refine_score = 56 if realtime else 65
-                max_peak_drift = 25 if realtime else 15
-                min_novelty = 52 if realtime else 78
-                for n, seed in enumerate(nominated, 1):
-                    self.progress(f"Повторный просмотр · {n} из {len(nominated)}", n - 1, len(nominated))
-                    start, end = editor.limit_window(seed, length)
-                    result, tokens = self._cloud_cache(["refine", seed, start, end], editor.Refinement,
-                                                        lambda: refine(seed, start, end))
-                    collect(tokens)
-                    if result.event is None:
-                        refine_dropped += 1
-                        continue
-                    item = editor.checked_event(result.event, start, end - start)
-                    if (item and item["score"] >= min_refine_score and item["end"] - item["start"] <= 95
-                            and abs(item["peak"] - seed["peak"]) <= max_peak_drift):
-                        transcript = editor.read_json(transcript_file(start, end)) or []
-                        item = editor.snap_speech(item, transcript, start, end)
-                        item = editor.include_reaction_tail(item, transcript, start, end)
-                        item["cameras"] = editor.camera_spans(result.cameras, start, end - start)
-                        before_opening = len(refined)
-                        check_opening(item, minimum_novelty=min_novelty)
-                        if len(refined) == before_opening:
-                            opening_dropped += 1
-                    else:
-                        refine_dropped += 1
+                review_one = review_short
+            # Only start a bounded batch. Pause waits for in-flight responses and commits their caches.
+            concurrency = 2 if getattr(model, "provider", None) == "River" else 1
+            with ThreadPoolExecutor(max_workers=concurrency) as workers:
+                for pos in range(0, len(nominated), concurrency):
+                    progress("Редакторская проверка", pos, len(nominated))
+                    batch = nominated[pos:pos+concurrency]
+                    futures = [workers.submit(review_one, seed) for seed in batch]
+                    for seed, future in zip(batch, futures):
+                        item, spent, rejection = future.result()
+                        collect(spent)
+                        completed[seed["candidate_id"]] = {"item": item, "rejection": rejection}
+                        editor.write_json(checkpoint_path, checkpoint)
+                        if item is not None:
+                            refined.append(item)
+            refine_dropped = sum(row["rejection"] == "refine" for row in completed.values())
+            opening_dropped = sum(row["rejection"] == "opening" for row in completed.values())
+            analysis_reserve = [seed for seed in pool if seed["candidate_id"] not in completed]
+            editor.write_json(self.folder / "analysis-reserve.json", {
+                "candidates": analysis_reserve, "dense_windows": dense_deferred_windows,
+                "alternative_bounds": [{"candidate": seed, "representative": anchor["candidate_id"]}
+                                       for seed, anchor in duplicates if seed["candidate_id"] != anchor["candidate_id"]],
+                "quality": quality, "pass": pass_number})
+            check_pause()
+        except AnalysisPaused:
+            trace.record("run", "paused", request_totals=trace.request_totals())
+            raise
+        except Exception as exc:
+            trace.record("run", "failed", request_totals=trace.request_totals(), error_type=type(exc).__name__, reason=str(exc) if isinstance(exc, media.EditError) else "analysis interrupted")
+            raise
         finally:
             model.close()
             analysis_proxy.unlink(missing_ok=True)
 
-        if not contextual_review:
-            if not refined and realtime and pool:
-                best = dict(max(pool, key=lambda x: (len(x.get("signals", [])), x.get("score", 0))))
-                best.setdefault("cameras", [])
-                best["live_rating"] = "signal_fallback"
-                best["score"] = round(max(50.0, min(best.get("score", 55), 65.0)), 1)
-                refined.append(best)
-            selected = editor.deduplicate(refined)[:targets["top_clips"]]
+        def duplicate(item, kept):
+            log(item, "deduplication", "rejected", "same verified payoff", score=item["score"],
+                duplicate_of=kept["candidate_id"])
+
+        selected = editor.deduplicate(refined, on_duplicate=duplicate)
+        trace.record("stage_summary", "editorial", reviewed=reviewed, editorial_rejected=reviewed-len(refined),
+                     verified_before_deduplication=len(refined), duplicate_verified=len(refined)-len(selected),
+                     distinct_verified_episodes=len(selected))
+        previous_clips = {clip["id"]: clip for clip in state.get("clips", [])}
         clips = []
         for n, clip in enumerate(selected, 1):
             clip_id = editor.stable_id([clip["start"], clip["peak"], clip["end"]])
-            self.progress(f"Подготовка исходных фрагментов · {n} из {len(selected)}", n - 1, len(selected))
+            progress("Подготовка исходных фрагментов", n-1, len(selected))
             folder = self.folder / clip_id
             folder.mkdir(exist_ok=True)
             start = max(0, clip["start"] - 5)
@@ -387,12 +635,16 @@ class Job:
             clip.update(id=clip_id, selected=True, camera_mode="auto", camera_box=None,
                         reference_start=start, reference_end=end, turns=[], scripted=False)
             clip["ad_at"] = media.choose_ad_point(clip)
-            clips.append(clip)
+            clips.append(previous_clips.get(clip_id, clip))
+            log(clip, "final", "selected", "verified and ranked", score=clip["score"], title=clip["title"], opening=clip["reason"], payoff=clip["evidence"])
+        check_pause()
+        trace.record("run", "complete", selected=len(clips), usage=usage, request_totals=trace.request_totals(),
+                     deferred=len(analysis_reserve), dense_deferred=dense_deferred)
         debug_stats = {
             "realtime": realtime,
             "scan_events": len(events),
             "pool": candidate_count,
-            "nominated": len(nominated),
+            "nominated": reviewed,
             "refine_dropped": refine_dropped if not contextual_review else 0,
             "opening_dropped": opening_dropped if not contextual_review else 0,
             "refined": len(refined),
@@ -402,7 +654,9 @@ class Job:
             print(f"[*] Live batch debug stats: {debug_stats}")
         self.update(status="review", clips=clips, contextual_review=contextual_review,
                     analysis_provider=editor.analysis_config()[0], candidates=candidate_count, finalists=reviewed, audience_candidates=len(audience),
-                    covered_windows=len(windows), analysis_usage=usage, debug_stats=debug_stats, progress=None)
+                    covered_windows=len(windows), analysis_usage=usage, debug_stats=debug_stats, progress=None,
+                    analysis_quality=quality, analysis_pass=pass_number,
+                    analysis_remaining={"candidates": len(analysis_reserve), "windows": dense_deferred})
 
     @staticmethod
     def _reference(folder: Path, source: Path, start: float, end: float) -> None:
@@ -421,33 +675,63 @@ class Job:
 
     def _script_clip(self, clip: dict, model: editor.EditingModel,
                      speech: editor.LocalSpeech, has_audio: bool) -> bool:
-        if clip.get("scripted"):
-            return False
         folder = self.folder / clip["id"]
+        folder.mkdir(exist_ok=True)
         start, end = clip["start"], clip["end"]
+        provenance = speech.provenance(None, False) if has_audio else None
+        fingerprint = source_hash(self.source)
+        identity = editor.stable_id([editor.EDITOR_VERSION, fingerprint, provenance, start, end,
+                                     editor.analysis_config()[:2]])
+        if clip.get("scripted") and clip.get("script_key") == identity and clip.get("source_sha256") == fingerprint:
+            return False
         proxy = folder / "script.partial.mp4"
+        transcript_path = folder / f"speech-{identity}.json"
+        language_path = folder / f"language-{identity}.json"
+        transcript = editor.read_json(transcript_path)
+        detected = editor.read_json(language_path)
+        if transcript is None or detected is None:
+            transcript = speech.from_video(self.source, folder, has_audio, vad_filter=False,
+                                           start=start, end=end, language=None)
+            russian_only = bool(transcript) and all(
+                not tokens(row["text"]) or sum("а" <= ch <= "я" or ch == "ё" for ch in row["text"].casefold())
+                >= sum("a" <= ch <= "z" for ch in row["text"].casefold()) for row in transcript)
+            detected = "ru" if getattr(speech, "detected_language", None) == "ru" and russian_only else "other"
+            editor.write_json(transcript_path, transcript)
+            editor.write_json(language_path, detected)
+        if detected == "ru":
+            clip.update(turns=[], scripted=True, script_key=identity, asr=provenance, dub_original=True,
+                        transcript_file=transcript_path.name, source_sha256=fingerprint,
+                        speech_warnings=[], speech_reviewed=False)
+            return True
 
         def adapt():
             media.cloud_window(self.source, start, end, proxy, dense=True)
-            try:
-                transcript = speech.from_video(proxy, folder, has_audio, vad_filter=False)
-            except TypeError:
-                transcript = speech.from_video(proxy, folder, has_audio)
             hints = [{key: row[key] for key in ("start", "end", "text")} for row in transcript]
-            result, usage = model.adapt(proxy, hints, end - start)
-            if hints and not result.turns and sum(row["end"] - row["start"] for row in hints) > 1.2:
-                raise media.EditError(f"{editor.analysis_config()[0]} пропустил речь в выбранном отрывке. Повторите перевод или измените границы.")
-            result = editor.align_turns_to_speech(result, transcript, end - start)
-            return result, usage
+            engine = model() if callable(model) and not hasattr(model, "adapt") else model
+            result, usage = engine.adapt(proxy, hints, end - start)
+            aligned = editor.align_turns_to_speech(result, transcript, end - start)
+            attach_source_spans(editor.checked_turns(aligned, end - start), transcript, start)
+            return aligned, usage
 
         try:
-            result, usage = self._cloud_cache(["script", 2, start, end, clip["id"]], editor.Script, adapt)
+            result, usage = self._cloud_cache(["script", identity, editor.stable_id(transcript)], editor.Script, adapt)
         finally:
             proxy.unlink(missing_ok=True)
-        turns = editor.checked_turns(result, end - start) if has_audio else []
-        if has_audio and result.turns and not turns:
-            raise media.EditError("Метки дубляжа вышли за границы клипа. Повторите перевод.")
-        clip.update(turns=turns, scripted=True, script_usage=usage)
+        turns = editor.checked_turns(result, end - start)
+        attach_source_spans(turns, transcript, start)
+        warnings = []
+        if has_audio and not turns:
+            warnings.append("ASR не нашёл слов. Проверьте, есть ли разборчивая речь в исходнике.")
+        for row in transcript:
+            if row.get("alternatives"):
+                warnings.append(f"Варианты ASR на {start+row['start']:.2f} с: {row['text']} / "
+                                + " / ".join(row["alternatives"]))
+            uncertain = [w["word"] for w in row.get("words", []) if w.get("probability", 1) < .55]
+            if uncertain:
+                warnings.append(f"Низкая уверенность ASR, {start+row['start']:.2f} с: {' '.join(uncertain)}.")
+        clip.update(turns=turns, scripted=True, script_key=identity, script_usage=usage, asr=provenance, dub_original=False,
+                    transcript_file=transcript_path.name, source_sha256=fingerprint,
+                    speech_warnings=warnings, speech_reviewed=False)
         clip["ad_at"] = media.choose_ad_point(clip)
         return True
 
@@ -455,15 +739,25 @@ class Job:
         data = self.read()
         clips = data["clips"]
         selected = [clip for clip in clips if clip["selected"]]
-        model = editor.create_editor()
+        if not data.get("dubbing", True):
+            raise media.EditError("Включите русский дубляж, чтобы подготовить перевод.")
+        model = None
         speech = editor.LocalSpeech()
+
+        def get_model():
+            nonlocal model
+            if model is None:
+                model = editor.create_editor()
+            return model
+
         try:
             for n, clip in enumerate(selected, 1):
                 self.progress(f"Адаптация реплик · клип {n} из {len(selected)}", n - 1, len(selected))
-                self._script_clip(clip, model, speech, data["source_info"]["audio"])
+                self._script_clip(clip, get_model, speech, data["source_info"]["audio"])
                 self.update(clips=clips)
         finally:
-            model.close()
+            if model:
+                model.close()
         self.update(status="scripted", progress=None)
 
     def _ad(self, data: dict, clip: dict) -> tuple[Path | None, media.Media | None]:
@@ -490,52 +784,156 @@ class Job:
             proxy.unlink(missing_ok=True)
         clip.update(cameras=editor.camera_spans(result.cameras, start, end-start), camera_review=key)
 
+    def _overlay_title(self, clip, model, transcript, work, used):
+        bounds = [clip["start"], clip["end"]]
+        previous = clip.get("overlay_title") or {}
+        regenerate = clip.pop("regenerate_title", False)
+        if not regenerate and previous.get("bounds") == bounds and (
+                previous.get("origin") == "manual" or previous.get("text", "").casefold() not in used):
+            return previous
+        evidence = {k: clip.get(k) for k in ("title", "reason", "evidence")}
+        excluded = set()
+        if regenerate and previous:
+            excluded.update(title.casefold() for title in [previous["text"], *previous.get("variants", [])])
+        context = dict(episode=evidence, transcript=[{k: row[k] for k in ("start", "end", "text")}
+                                                     for row in transcript], exclude=sorted(used | excluded))
+        prompt = TITLE_PROMPT + "\n" + json.dumps(context, ensure_ascii=False)
+        fallback = clip["title"] if not previous or previous.get("bounds") == bounds else clip.get("reason", "")
+        answer = title_result(None, fallback, used=used, start=clip["start"])
+        if callable(getattr(model, "query", None)):
+            with TemporaryDirectory(dir=work, prefix="title-") as directory:
+                proxy = Path(directory) / "clip.mp4"
+                media.cloud_window(self.source, *bounds, proxy)
+                for _ in range(2 if regenerate and previous else 1):
+                    try:
+                        result, _ = model.query(prompt, editor.OverlayTitles, proxy)
+                    except media.EditError:
+                        LOG.info("Title model unavailable for clip %s", clip["id"])
+                        break
+                    candidate = title_result(result.model_dump(), fallback, used=used, start=clip["start"])
+                    fresh = all(title.casefold() not in excluded for title in candidate["variants"])
+                    if not excluded or (candidate["origin"] == "ai" and fresh):
+                        answer = candidate
+                        break
+                    prompt += "\nПредыдущий ответ непригоден. Все три варианта должны отличаться от исключённых."
+        if excluded and answer["origin"] != "ai":
+            raise media.EditError("Не удалось получить новые варианты заголовка. Повторите попытку или измените его вручную.")
+        return dict(answer, bounds=bounds)
+
     def preview(self) -> None:
         data = self.read()
         clips = data["clips"]
         selected = [clip for clip in clips if clip["selected"]]
+        source_language = "en" if (data.get("vod") or "live_origin" in data) else None
+        mode = data.get("overlay_mode", "subtitles_only")
+        captions_enabled, title_enabled = layers(mode)
+        dubbing = data.get("dubbing", True)
+        used_titles = set()
         for clip in selected:
             self._ad(data, clip)
+            previous_end = 0.
+            for turn in clip["turns"] if dubbing else []:
+                if turn["role"] not in ("streamer", "guest"):
+                    raise media.EditError("Выберите голос для неопределённого говорящего.")
+                if previous_end > turn["start"]:
+                    raise media.EditError("Реплики перекрываются. Подтвердите отдельные интервалы в редакторе.")
+                previous_end = turn["end"]
         speech = editor.LocalSpeech()
         model = fish = None
         try:
-            if any(clip["turns"] for clip in selected):
+            if dubbing and any(clip["turns"] and not clip.get("dub_original") for clip in selected):
                 model = editor.create_editor()
                 fish = editor.FishVoices()
             for n, clip in enumerate(selected, 1):
                 self.progress(f"Дубляж и предпросмотр · клип {n} из {len(selected)}", n - 1, len(selected))
                 work = self.folder / clip["id"]
-                if clip.get("camera_mode") == "auto":
+                work.mkdir(exist_ok=True)
+                if mode != "title_only" and clip.get("camera_mode") == "auto":
                     if model is None:
                         model = editor.create_editor()
                     self._review_camera(clip, model, work)
+                synthesize = dubbing and not clip.get("dub_original")
+                if synthesize and clip.get("speech_warnings") and not clip.get("speech_reviewed"):
+                    raise media.EditError("Сверьте отмеченные места с оригиналом и подтвердите проверку в редакторе.")
+                if dubbing and (clip.get("source_sha256") != source_hash(self.source) or not clip.get("script_key") or (data["source_info"]["audio"] and
+                        clip.get("asr") != speech.provenance((clip.get("asr") or {}).get("language", "en"), False))):
+                    raise media.EditError("Параметры ASR изменились. Подготовьте перевод заново.")
+                transcript = []
+                fingerprint = source_hash(self.source)
+                provenance = clip.get("asr")
+                clip["preview_source_sha256"] = fingerprint
+                if not dubbing:
+                    provenance = speech.provenance(source_language, False) if data["source_info"]["audio"] else None
+                    clip["original_asr"] = provenance
+                    if data["source_info"]["audio"] and (captions_enabled or title_enabled):
+                        key = editor.stable_id([fingerprint, provenance, clip["start"], clip["end"]])
+                        path = work / f"original-{key}.json"
+                        transcript = editor.read_json(path)
+                        if transcript is None:
+                            transcript = speech.from_video(self.source, work, True, vad_filter=False,
+                                                           start=clip["start"], end=clip["end"],
+                                                           **({"language": None} if source_language is None else {}))
+                            editor.write_json(path, transcript)
+                elif (title_enabled or clip.get("dub_original")) and clip.get("transcript_file"):
+                    transcript = editor.read_json(work / clip["transcript_file"]) or []
+                if title_enabled:
+                    saved = clip.get("overlay_title") or {}
+                    needs_title = (saved.get("bounds") != [clip["start"], clip["end"]] or clip.get("regenerate_title")
+                                   or (saved.get("origin") != "manual" and saved.get("text", "").casefold() in used_titles))
+                    if needs_title and model is None and editor.analysis_config()[2]:
+                        model = editor.create_editor()
+                    clip["overlay_title"] = self._overlay_title(clip, model, transcript, work, used_titles)
+                    used_titles.add(clip["overlay_title"]["text"].casefold())
+                    self.update(clips=clips)
+                title = clip["overlay_title"]["text"] if title_enabled else ""
                 identity = self.preview_identity(data, clip)
                 target = work / "preview.mp4"
-                if target.is_file() and clip.get("preview_key") == identity:
-                    continue
+                prepared = editor.read_json(work / "prepared.json")
+                if target.is_file() and clip.get("preview_key") == identity and prepared and prepared["key"] == identity:
+                    voice = work / "voice.wav"
+                    if not prepared["voice"] or (voice.is_file() and prepared.get("voice_sha256") == source_hash(voice)):
+                        continue
                 ad, ad_info = self._ad(data, clip)
                 parts, cues, resolved = [], [], []
-                for turn in clip["turns"]:
-                    role = "guest" if turn["role"] == "guest" else "streamer"
+                split = media.frames(clip["ad_at"]) / media.FPS if ad else None
+                if captions_enabled and not synthesize:
+                    cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
+                for i, turn in enumerate(clip["turns"] if synthesize else []):
+                    role = turn["role"]
                     if clip.get("ad_at") is not None and ad:
                         point = media.frames(clip["ad_at"]) / media.FPS
                         if turn["start"] < point < turn["end"]:
                             raise media.EditError(f"Реклама в клипе «{clip['title']}» прерывает реплику. "
                                                   "Выберите паузу между репликами.")
+                    next_start = clip["turns"][i+1]["start"] if i+1 < len(clip["turns"]) else clip["end"]-clip["start"]
+                    available_end = min(next_start, split) if split is not None and turn["end"] <= split else next_start
                     try:
-                        path, spoken, captions = editor.dub_turn(turn, data["voices"][role], work, fish, model, speech)
+                        path, spoken, captions = editor.dub_turn(turn, data["voices"][role], work, fish, model, speech,
+                                                                 available_end=available_end,
+                                                                 **({} if captions_enabled else {"build_captions": False}))
                     except media.EditError as error:
                         raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
                     parts.append({"start": spoken["start"], "end": spoken["end"], "path": path})
                     cues.extend(captions)
+                    shift = media.frames(ad_info.duration) / media.FPS if ad and spoken["start"] >= split else 0
+                    spoken["output_slot_start"] = spoken["start"] + shift
+                    spoken["output_audio_end"] = spoken["output_slot_start"] + spoken["tts_seconds"]
+                    spoken["output_captions"] = [dict(c, start=c["start"]+shift, end=c["end"]+shift) for c in captions]
                     resolved.append(spoken)
                 voice = work / "voice.wav" if parts else None
                 if voice:
                     media.voice_track(parts, clip["end"] - clip["start"], voice)
                 duration = media.render(self.source, clip, data["source_info"]["audio"], work, target,
-                                        voice=voice, cues=cues, ad=ad, ad_info=ad_info, preview=True)
+                                        voice=voice, cues=cues, ad=ad, ad_info=ad_info, preview=True,
+                                        title=title, title_settings=data.get("title_settings"),
+                                        preserve_frame=mode == "title_only")
+                measurements = media.measure_dub_sync(target, voice, resolved) if voice else []
                 editor.write_json(work / "prepared.json", {"key": identity, "voice": bool(voice),
-                                                           "cues": cues, "duration": duration})
+                                                           "cues": cues, "duration": duration, "timeline": resolved,
+                                                           "title": title, "overlay_mode": mode,
+                                                           "source_start": clip["start"], "asr": provenance, "source_sha256": fingerprint,
+                                                           "voice_sha256": source_hash(voice) if voice else None,
+                                                           "preview_measurements": measurements})
                 clip.update(preview_key=identity, spoken=resolved, rendered_duration=duration)
                 self.update(clips=clips)
         finally:
@@ -547,10 +945,14 @@ class Job:
 
     @staticmethod
     def preview_identity(data: dict, clip: dict) -> str:
-        fields = ("start", "end", "turns", "camera_mode", "camera_box", "cameras", "ad_at", "ad_enabled")
+        fields = ("preview_source_sha256", "original_asr", "source_sha256", "asr", "script_key", "dub_original", "start", "end", "turns", "camera_mode", "camera_box", "cameras", "ad_at", "ad_enabled")
         return editor.stable_id([editor.EDITOR_VERSION, editor.DUB_VERSION, media.LAYOUT_VERSION,
                                  media.LOCAL_CAPTION_FONT.is_file(), editor.analysis_config()[:2],
-                                 data["voices"], data.get("ad"),
+                                 data.get("voices"), data.get("ad"), editor.asr_settings(),
+                                 data.get("dubbing", True), data.get("overlay_mode", "subtitles_only"),
+                                 data.get("title_settings"),
+                                 clip.get("overlay_title") if layers(data.get("overlay_mode", "subtitles_only"))[1] else None,
+                                 os.environ.get("TWITCH_FISH_MODEL", editor.FISH_MODEL),
                                  {field: clip.get(field) for field in fields}])
 
     def ready_to_export(self, data: dict) -> bool:
@@ -569,7 +971,8 @@ class Job:
             self.progress(f"Экспорт 1080×1920 · {n} из {len(clips)}", n - 1, len(clips))
             work = self.folder / clip["id"]
             prepared = editor.read_json(work / "prepared.json")
-            if not prepared or prepared["key"] != self.preview_identity(data, clip):
+            if (not prepared or prepared.get("source_sha256") != source_hash(self.source)
+                    or prepared["key"] != self.preview_identity(data, clip)):
                 raise media.EditError("Предпросмотр устарел. Соберите его повторно перед экспортом.")
             suffix = re.sub(r"[^\w-]+", "-", clip["title"].lower(), flags=re.UNICODE).strip("-")[:48]
             filename = f"{n:02d}-{suffix or clip['id'][:8]}.mp4"
@@ -577,18 +980,29 @@ class Job:
             ad, ad_info = self._ad(data, clip)
             target = staging / filename
             existing = self.output / filename
-            if existing.is_file():
-                media.verify_export(existing, (1080, 1920), prepared["duration"])
+            voice = work / "voice.wav" if prepared["voice"] else None
+            if voice and (not voice.exists() or prepared.get("voice_sha256") != source_hash(voice)):
+                raise media.EditError("Дорожка дубляжа изменилась. Пересоберите предпросмотр.")
+            output = existing if existing.is_file() else target
+            report = output.with_suffix(".sync.json")
+            evidence = editor.read_json(report)
+            if output.is_file() and evidence and evidence.get("key") == prepared["key"] and evidence.get("mp4_sha256") == source_hash(output):
+                media.verify_export(output, (1080, 1920), prepared["duration"])
                 continue
-            if target.is_file():
-                try:
-                    media.verify_export(target, (1080, 1920), prepared["duration"])
-                    continue
-                except media.EditError:
-                    target.unlink()
+            if output == existing:
+                raise media.EditError("Существующий экспорт отличается от предпросмотра. Создайте новую задачу.")
             media.render(self.source, clip, data["source_info"]["audio"], work, target,
-                         voice=work / "voice.wav" if prepared["voice"] else None,
-                         cues=prepared["cues"], ad=ad, ad_info=ad_info)
+                         voice=voice, cues=prepared["cues"], ad=ad, ad_info=ad_info,
+                         title=prepared.get("title", ""), title_settings=data.get("title_settings"),
+                         preserve_frame=prepared.get("overlay_mode") == "title_only")
+            measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []
+            editor.write_json(report, {"key": prepared["key"], "mp4_sha256": source_hash(output),
+                                       "source_start": clip["start"], "timeline": prepared["timeline"],
+                                       "asr": prepared["asr"], "source_sha256": prepared["source_sha256"],
+                                       "speech_reviewed": clip.get("speech_reviewed", False),
+                                       "live_origin": data.get("live_origin"), "measurements": measurements,
+                                       "overlay_mode": prepared.get("overlay_mode"),
+                                       "overlay_title": clip.get("overlay_title")})
         if self.output.is_dir():
             if any(not (self.output / f).is_file() for f in files):
                 raise media.EditError("Итоговая папка была изменена. Верните сохранённые файлы или создайте новую задачу.")
@@ -635,14 +1049,23 @@ class Jobs:
         job.read()
         return job
 
-    def create(self, url: str, label: str) -> Job:
-        vod = media.twitch_id(url) if url else ""
+    def create(self, url: str, label: str, *, overlay_mode=DEFAULT_MODE, dubbing=None) -> Job:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(url)
+        youtube = url if parsed.scheme == "https" and parsed.hostname in {
+            "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"
+        } else ""
+        vod = media.twitch_id(url) if url and not youtube else ""
+        if youtube and dubbing is None:
+            dubbing = False
         job_id = uuid4().hex[:12]
         root = self.root / job_id
         root.mkdir(parents=True, mode=0o700)
         job = Job(root, self.outputs)
         editor.write_json(job.record, {"id": job_id, "vod": vod, "label": f"Twitch {vod}" if vod else label,
-                                       "status": "created", "clips": [], "progress": None, "error": None})
+                                       "status": "created", "clips": [], "progress": None, "error": None,
+                                       "overlay_mode": overlay_mode, "youtube_url": youtube,
+                                       **({"dubbing": dubbing} if dubbing is not None else {})})
         return job
 
     def rescan(self, original: Job) -> dict:
@@ -650,21 +1073,36 @@ class Jobs:
             state = original.read()
             if state["status"] not in {"review", "scripted", "preview", "done"} or original.id in self.uploading:
                 raise media.EditError("Дождитесь завершения текущего этапа.")
-            child = self.create("", state["label"] + " · новый отбор")
+            child = self.create("", state["label"] + " · новый отбор",
+                                overlay_mode=state.get("overlay_mode", "subtitles_only"), dubbing=state.get("dubbing"))
             try:
-                names = [original.source, original.folder / "source.jpg"]
-                if (original.folder / "viewer-moments.json").is_file():
-                    names.append(original.folder / "viewer-moments.json")
+                names = [original.source]
+                if (original.folder / "source.jpg").is_file():
+                    names.append(original.folder / "source.jpg")
+                names.extend(original.folder.glob("motion-*.json"))
+                names.extend(original.folder.glob("sound-*.json"))
+                if (original.folder / "viewer-moments-v2.json").is_file():
+                    names.append(original.folder / "viewer-moments-v2.json")
                 names.extend(original.folder.glob("ai-*.json"))
                 names.extend(original.folder.glob("asr-*.json"))
                 for path in names:
                     (child.folder / path.name).hardlink_to(path)
                 child.update(source=original.source.name, source_info=state["source_info"],
-                             vod=state["vod"], voices=state.get("voices"), status="source_ready")
+                             vod=state["vod"], voices=state.get("voices"), status="source_ready",
+                             title_settings=state.get("title_settings"), analysis_quality=state.get("analysis_quality", analysis_plan.DEFAULT_QUALITY),
+                             source_language_auto=bool(state.get("youtube_url") or state.get("source_language_auto")),
+                             **{k: state[k] for k in ("live_origin", "live_signals") if k in state})
                 return self.start(child, "analyze")
             except Exception:
                 shutil.rmtree(child.folder)
                 raise
+
+    def pause_analysis(self, job: Job):
+        with self.lock:
+            if job.read()["status"] != "analyzing":
+                raise media.EditError("Сейчас анализ не выполняется.")
+            job.pause_marker.touch()
+            return dict(job.read(), pause_requested=True)
 
     def start(self, job: Job, action: str, *, changes: dict | None = None) -> dict:
         with self.lock:
@@ -672,8 +1110,13 @@ class Jobs:
             status = state["status"]
             if job.id in self.uploading:
                 raise media.EditError("Дождитесь завершения загрузки файла.")
-            if action == "retry":
-                if status != "failed" or state.get("operation") not in BUSY:
+            if action == "more":
+                if status != "review" or not any(state.get("analysis_remaining", {}).values()):
+                    raise media.EditError("Нет отложенных кандидатов.")
+                changes = {**(changes or {}), "analysis_pass": state.get("analysis_pass", 1)+1}
+                action = "analyze"
+            elif action == "retry":
+                if status not in {"failed", "paused"} or state.get("operation") not in BUSY:
                     raise media.EditError("Нет прерванного этапа.")
                 action = state["operation"]
             elif action not in NEXT or status not in NEXT[action]:
@@ -683,6 +1126,8 @@ class Jobs:
                 if status == "failed":
                     return job.update(status="scripted", error=note, progress=None)
                 raise media.EditError(note)
+            if action == "analyze":
+                job.pause_marker.unlink(missing_ok=True)
             new_state = job.update(**(changes or {}), status=BUSY[action], operation=action,
                                    previous=status if status != "failed" else state.get("previous"), error=None,
                                    progress={"message": "Этап в очереди…", "done": 0, "total": 1})
@@ -695,6 +1140,8 @@ class Jobs:
             operations = {"load": job.prepare_source, "analyze": job.analyze, "script": job.script,
                           "preview": job.preview, "export": job.export}
             operations[action]()
+        except AnalysisPaused:
+            job.update(status="paused", error=None, progress=None)
         except media.EditError as error:
             job.update(status="failed", error=str(error), progress=None)
         except Exception as error:

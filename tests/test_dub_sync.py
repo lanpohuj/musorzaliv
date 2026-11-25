@@ -110,7 +110,7 @@ class DubSyncTests(unittest.TestCase):
         self.assertEqual(turns[2]["start"], 8.0)
         self.assertEqual(turns[2]["end"], 10.0)
 
-    def test_captions_proportional_fallback_chunking(self):
+    def test_empty_russian_asr_requires_review(self):
         turn = {
             "start": 2.0,
             "end": 6.5,
@@ -121,22 +121,8 @@ class DubSyncTests(unittest.TestCase):
         heard = []
         speech_length = 4.0
 
-        cues = editor.captions_for_turn(turn, heard, speech_length)
-        # Should NOT be a single cue ("простыня")
-        self.assertGreater(len(cues), 1)
-
-        # Check chronological continuity
-        prev_end = turn["start"]
-        for cue in cues:
-            self.assertGreaterEqual(cue["start"], prev_end - 0.01)
-            self.assertGreater(cue["end"], cue["start"])
-            words = cue["text"].split()
-            self.assertGreaterEqual(len(words), 2)
-            self.assertLessEqual(len(words), 6)
-            prev_end = cue["end"]
-
-        # Last cue ends at start + speech_length
-        self.assertAlmostEqual(cues[-1]["end"], turn["start"] + speech_length, places=2)
+        with self.assertRaises(media.EditError):
+            editor.captions_for_turn(turn, [], 4.0)
 
     def test_ducking_volume_expression_syntax_and_ffmpeg_eval(self):
         intervals = [(1.5, 4.0), (4.15, 6.0), (8.5, 11.0)]
@@ -175,8 +161,12 @@ class DubSyncTests(unittest.TestCase):
                     return "Короче"
 
             class MockSpeech:
-                def read(self, path, language):
-                    return []
+                def provenance(self, language, vad_filter):
+                    return {"model": "fixture"}
+
+                def read(self, path, language, vad_filter=True):
+                    return [{"words": [{"word": w, "start": i*.2, "end": (i+1)*.2}
+                                       for i,w in enumerate("Это довольно длинное предложение для озвучки".split())]}]
 
             # Time slot is 2.0s. 2.5s / 2.0s = 1.25x (which is > 1.18x old limit, but <= 1.32x new limit)
             turn = {

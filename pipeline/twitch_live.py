@@ -1,6 +1,7 @@
 """Record and evaluate overlapping Twitch live windows while capture continues."""
 from concurrent.futures import ThreadPoolExecutor
 import csv
+import json
 from collections import deque
 import socket
 import ssl
@@ -13,6 +14,7 @@ import subprocess
 from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
 
+from .overlay import DEFAULT_MODE
 from . import twitch_media as media
 from .twitch_river import audio_peaks
 
@@ -165,11 +167,11 @@ class LiveSessions:
         self.sessions = {}
         self.lock = Lock()
 
-    def start(self, channel):
+    def start(self, channel, *, overlay_mode=DEFAULT_MODE, dubbing=False):
         with self.lock:
             if self.sessions:
                 raise media.EditError("Сначала завершите текущее наблюдение.")
-            job = self.manager.create("", f"Прямой эфир · {channel}")
+            job = self.manager.create("", f"Прямой эфир · {channel}", overlay_mode=overlay_mode, dubbing=dubbing)
             state = job.update(status="watching", channel=channel, batches=[],
                                progress={"message": "Подключение к Twitch…", "done": 0, "total": 0})
             stop = Event()
@@ -314,7 +316,9 @@ class LiveSessions:
         from dataclasses import asdict
         origin = float(rows[0][1])
         channel = parent.read()["channel"]
-        child = self.manager.create("", f"{channel} · эфир +{int(origin)//60} мин")
+        state = parent.read()
+        child = self.manager.create("", f"{channel} · эфир +{int(origin)//60} мин",
+                                    overlay_mode=state.get("overlay_mode", "subtitles_only"), dubbing=state.get("dubbing"))
         child.update(live_pending=True, live_origin=origin,
                      live_signals=[(round(t-origin, 2), kind) for t, kind in signals if t >= origin])
         manifest = parent.folder / f"window-{child.id}.txt"
@@ -340,12 +344,33 @@ class LiveSessions:
         try:
             child.analyze()
             clips = []
-            for clip in child.read().get("clips", []):
+            state = child.read()
+            duplicates = {}
+            previous_peaks = tuple(seen)
+            for clip in state.get("clips", []):
                 peak = origin + clip["peak"]
-                if all(abs(peak-other) > 5 for other in seen):
+                if all(abs(peak-other) > 1 for other in previous_peaks):
                     clips.append(clip)
                     seen.append(peak)
-            stats = child.read().get("debug_stats") or {}
+                elif "candidate_id" in clip:
+                    duplicates[clip["candidate_id"]] = min(previous_peaks, key=lambda other: abs(peak-other))
+            stats = dict(state.get("debug_stats") or {}, published=len(clips))
+            name = state.get("highlight_trace")
+            if name:
+                # The child may be deleted. Keep the run in batch time, with stream origin in its header.
+                original = child.folder / name
+                target = parent.folder / name
+                with original.open() as source, target.with_suffix(".partial").open("w") as out:
+                    for line in source:
+                        row = json.loads(line)
+                        if row["stage"] == "final" and row.get("candidate_id") in duplicates:
+                            row.update(stage="live_overlap", decision="rejected", reason="same payoff in preceding batch",
+                                       previous_stream_peak=duplicates[row["candidate_id"]])
+                        if row["stage"] == "run" and row["decision"] == "complete":
+                            row["selected"] = len(clips)
+                        out.write(json.dumps(row, ensure_ascii=False) + "\n")
+                target.with_suffix(".partial").replace(target)
+                stats["highlight_trace"] = name
             batches_stats = parent.read().get("batches_stats", {})
             batches_stats[child.id] = stats
             parent.update(batches_stats=batches_stats)

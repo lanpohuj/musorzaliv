@@ -31,8 +31,14 @@
         </div>
         <section class="panel source-panel">
           <h2>Исходное видео</h2>
+          <label for="new-overlay">Оформление клипов</label>
+          <select id="new-overlay">
+              <option value="subtitles_only">Только субтитры</option>
+              <option value="subtitles_and_title" selected>Субтитры + заголовок</option>
+              <option value="title_only">Только заголовок</option>
+            </select>
           <form id="url-form">
-            <label for="url">Ссылка на запись или канал Twitch</label>
+            <label for="url">Ссылка на YouTube, запись или канал Twitch</label>
             <div class="input-row">
               <input id="url" type="url" placeholder="https://www.twitch.tv/videos/…" required>
               <button class="button primary" type="submit">Начать</button>
@@ -62,10 +68,37 @@
             <h2>Запись</h2>
             <img id="source-image" alt="Кадр исходной записи">
             <p class="muted" id="source-details"></p>
-            <p id="estimate"></p>
+            <label for="analysis-quality">Глубина поиска</label>
+            <select id="analysis-quality">
+              <option value="fast">Быстро</option>
+              <option value="standard" selected>Стандарт</option>
+              <option value="deep">Тщательно</option>
+            </select>
+            <p id="estimate" aria-live="polite"></p>
           </div>
           <div class="panel settings">
-            <h2>Дубляж и реклама</h2>
+            <h2>Оформление и звук</h2>
+            <label for="overlay-mode">Оформление клипов</label>
+            <select id="overlay-mode">
+              <option value="subtitles_only">Только субтитры</option>
+              <option value="subtitles_and_title" selected>Субтитры + заголовок</option>
+              <option value="title_only">Только заголовок</option>
+            </select>
+            <details id="title-style"><summary>Вид заголовка</summary>
+              <div class="controls-row">
+                <label>Размер <input id="title-size" type="number" min="26" max="76" value="62"></label>
+                <label>Отступ сверху <input id="title-top" type="number" min="140" max="450" value="210"></label>
+                <label>Обводка <input id="title-outline" type="number" min="0" max="12" value="7"></label>
+                <label>Длительность, с <input id="title-duration" type="number" min=".1" max="15" step=".1" value="4"></label>
+                <label>Текст <input id="title-color" type="color" value="#ffffff"></label>
+                <label>Цвет обводки <input id="title-border" type="color" value="#000000"></label>
+                <label><input id="title-animation" type="checkbox" checked> Плавное появление</label>
+              </div>
+            </details>
+            <label class="checkbox"><input id="dubbing" type="checkbox" aria-describedby="dubbing-help"> Русский дубляж</label>
+            <p class="muted" id="dubbing-help"></p>
+            <p class="muted" id="dubbing-cost" aria-live="polite"></p>
+            <div id="dubbing-voices">
             <div class="voice-inputs">
               <div><label for="streamer">Стример</label><div class="input-row"><input id="streamer" placeholder="ID голоса" maxlength="32" autocomplete="off"><button class="button secondary voice-test" data-role="streamer" aria-label="Прослушать голос стримера" type="button">▶</button></div><small id="streamer-name"></small></div>
               <div><label for="guest">Собеседники</label><div class="input-row"><input id="guest" placeholder="ID голоса" maxlength="32" autocomplete="off"><button class="button secondary voice-test" data-role="guest" aria-label="Прослушать голос собеседников" type="button">▶</button></div><small id="guest-name"></small></div>
@@ -80,6 +113,7 @@
               <button id="catalog-more" type="button" class="button secondary" hidden>Ещё голоса</button>
             </div>
             <audio id="audio" controls hidden></audio>
+            </div>
             <div class="ad-field">
               <div><h3>Рекламный ролик</h3><span id="ad-name" class="muted">Без рекламы</span></div>
               <label class="button secondary file-button" for="ad-file">Загрузить</label>

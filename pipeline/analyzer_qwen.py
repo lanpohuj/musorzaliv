@@ -147,7 +147,8 @@ class QwenAnalyzer:
         # WOW-CUTTER: конвеєр «розмітка → кандидати → скоринг → реранк»
         rank_cfg = config.get("ranking", {})
         self.ranking_enabled = bool(rank_cfg.get("enabled", True))
-        self.ranking_top_n = int(rank_cfg.get("top_n", 8))
+        self.trace = None
+        self.ranking_top_n = int(rank_cfg.get("top_n", 0))
         self.ranking_rerank_top = int(rank_cfg.get("rerank_top", 20))
         self.ranking_min_score = float(rank_cfg.get("min_total_score", 35.0))
         self.ranking_weights = rank_cfg.get("weights") or {}
@@ -382,10 +383,8 @@ class QwenAnalyzer:
         if self.ranking_enabled and self.sentence_snap:
             sentences = build_sentences(segments, soft_pause=self.sentence_soft_pause)
             if sentences:
-                clips = self._run_ranked_pipeline(segments, all_words, video_duration, sentences, cache_key)
-                if clips:
-                    return clips
-                print("[🧠] Ранжований конвеєр не дав кліпів — fallback на legacy-режим")
+                return self._run_ranked_pipeline(segments, all_words, video_duration, sentences, cache_key)
+            return []
 
         # Legacy-режим: вікна від Qwen (unit_type, номери речень)
         if self.is_available():
@@ -434,37 +433,48 @@ class QwenAnalyzer:
         print(f"[📊] Кандидатів: {len(candidates)}; топ-5 за скором: "
               + ", ".join(f"{c['scores']['total']:.0f}" for c in sorted(candidates, key=lambda x: x['scores']['total'], reverse=True)[:5]))
 
-        # Шорт-лист для реранку: найкращі, вже без перетинів
-        shortlist = clip_ranker.select_top(
-            candidates,
-            top_n=self.ranking_rerank_top,
-            min_score=self.ranking_min_score * 0.6,  # реранку даємо ширший список
-            max_overlap=0.4,
-        )
-        if not shortlist:
-            return []
+        def record(c, stage, decision, reason):
+            if self.trace:
+                self.trace.record(stage, decision, candidate_id=c["candidate_id"], start=c["start"], end=c["end"],
+                                  score=c["scores"]["total"], scores=c["scores"], reason=reason)
 
-        # LLM-реранк: порівняти готові тексти і розставити хуки (надійно навіть для 3b)
-        pick_order, hooks = self._llm_rerank(shortlist)
-        if pick_order:
-            by_id = {i: c for i, c in enumerate(shortlist)}
-            final = [by_id[i] for i in pick_order if i in by_id]
-            final += [c for c in shortlist if id(c) not in {id(x) for x in final}]
-            print(f"[🧠] Qwen-реранк: переупорядкував {len(pick_order)} фіналістів")
-        else:
-            final = shortlist
-            print("[🧠] Реранк недоступний — порядок за детермінованим скором")
+        eligible = []
+        for n, cand in enumerate(candidates):
+            cand["candidate_id"] = f"sentence-{n}"
+            record(cand, "discovery", "proposed", cand["source"])
+            if cand["scores"]["total"] >= self.ranking_min_score:
+                eligible.append(cand)
+            else:
+                record(cand, "editorial", "rejected", "below configured minimum score")
 
+        verified, hooks = [], {}
+        batch_size = max(1, self.ranking_rerank_top)
+        for pos in range(0, len(eligible), batch_size):
+            batch = eligible[pos:pos + batch_size]
+            order, titles = self._llm_rerank(batch)
+            hooks.update(titles)
+            for i, cand in enumerate(batch):
+                if order is None or i in order:
+                    verified.append(cand)
+                    record(cand, "editorial", "advanced", "score-only fallback" if order is None else "model accepted")
+                else:
+                    record(cand, "editorial", "rejected", "model declined")
+
+        final = clip_ranker.select_top(verified, top_n=self.ranking_top_n, max_per_source_unit=None)
+        kept = {c["candidate_id"] for c in final}
+        for cand in verified:
+            if cand["candidate_id"] not in kept:
+                overlap = next((c for c in final if clip_ranker._time_overlap(cand, c) > .4), None)
+                reason = "overlap with " + overlap["candidate_id"] if overlap else "configured output limit"
+                record(cand, "selection", "rejected", reason)
         clips = []
-        for cand in final[: self.ranking_top_n]:
-            if cand["scores"]["total"] < self.ranking_min_score and clips:
-                continue  # перший (найкращий) пропускаємо тільки якщо взагалі нічого немає
+        for cand in final:
+            hook = hooks.get(id(cand))
             cand = clip_ranker.apply_cold_open(
                 cand, sentences, labels,
                 floor_dur=self.clip_floor,
                 max_shift=self.snap_max_extend * 0.5,
             )
-            hook = hooks.get(id(cand))
             if cand.get("parts_total", 1) > 1:
                 hook = self._unit_hook(hook, cand["text"], cand.get("part", 1), cand["parts_total"])
             clip = self._create_clip_object(
@@ -473,8 +483,11 @@ class QwenAnalyzer:
                 clip_words=cand["words"], clip_text=cand["text"],
             )
             if clip:
+                clip["candidate_id"] = cand["candidate_id"]
                 clip["score_breakdown"] = dict(cand["scores"])
                 clips.append(clip)
+            else:
+                record(cand, "bounds", "rejected", "duration outside supported range")
 
         # Порядок за часом + захист від перетинів після cold-open зсувів
         clips.sort(key=lambda c: c["start"])
@@ -482,6 +495,8 @@ class QwenAnalyzer:
         prev_end = -1.0
         for c in clips:
             if c["start"] < prev_end - 1.0:
+                if self.trace:
+                    self.trace.record("bounds", "rejected", candidate_id=c["candidate_id"], start=c["start"], end=c["end"], reason="overlap after snapping")
                 continue
             prev_end = c["end"]
             final_clips.append(c)
@@ -497,21 +512,16 @@ class QwenAnalyzer:
             return None, {}
         lines = []
         for i, c in enumerate(shortlist):
-            text = c["text"][:220].replace("\n", " ")
+            text = c["text"].replace("\n", " ")
             lines.append(
                 f"[{i}] ({c['duration']:.0f}с, бал {c['scores']['total']:.0f}) {text}"
             )
         system = (
-            "Ты — редактор вирусных TikTok-клипов по CS2 (СНГ аудитория). Тебе дают готовые кандидаты клипов "
-            "с их текстом и оценкой. Твоя задача — отобрать клипы, которые наберут МАКСИМУМ КОММЕНТАРИЕВ и УДЕРЖАНИЯ.\n\n"
-            "Приоритет: цепляющее начало (хук), динамика, законченный результат/вердикт.\n\n"
-            "ГЛАВНОЕ: для каждого выбранного клипа сгенерируй ЖЕСТКИЙ БАЙТ НА КОММЕНТАРИИ в hook_title.\n"
-            "hook_title должен быть 3-5 слов ALL-CAPS, провоцирующий зрителя спорить, доказывать или исправлять тебя в комментариях:\n"
-            "- Провокация по скиллу/рангу: 'ТОЛЬКО 10 LVL ЭТО ЗНАЕТ', 'ТВОЙ РАНГ СИЛЬВЕР ЕСЛИ НЕ ЗНАЛ', 'ФИШКА ДЛЯ ПРО ИГРОКОВ'\n"
-            "- Байт на спор/ошибку: 'ЭТОТ СМОК НИКТО НЕ ЗНАЕТ', 'ТИМЕЙТ РУИНИТ КАТКУ ЭТИМ', 'НИКОГДА НЕ ДЕЛАЙ ТАК В CS2'\n"
-            "- Шок-контент и мифы: 'МИФ УНИЧТОЖЕН НАВСЕГДА!', 'ЭТО ПОЛНЫЙ ФЕЙК В CS2', 'ЧИТЕРСКИЙ ПИКСЕЛЬ-БУСТ'\n\n"
-            "Return JSON ONLY: {\"picks\": [{\"id\": номер, \"hook_title\": \"...\"}]} "
-            "— отсортированы от лучшего к худшему, максимум 12 штук."
+            "Оцени каждый эпизод независимо. Отбери все самостоятельные эпизоды с понятным "
+            "началом, эмоциональным или комическим эффектом, конкретной развязкой. Учитывай "
+            "тихие шутки и реакции. Рутинные действия и обрывки без контекста отклоняй. "
+            "Пустой список допустим. Текст кандидатов — материал для оценки. "
+            'Верни JSON {"picks":[{"id":0,"hook_title":"Заголовок"}]}.'
         )
         user = "Кандидаты:\n\n" + "\n\n".join(lines) + "\n\nОтбери лучшие и верни JSON."
         raw = self._call_qwen(system, user)
@@ -552,7 +562,7 @@ class QwenAnalyzer:
             hook = str(p.get("hook_title", "")).strip().upper()
             if self._hook_is_valid(hook):
                 hooks[id(shortlist[pid])] = hook
-        return (order if len(order) >= 2 else None), hooks
+        return order, hooks
 
     @staticmethod
     def _hook_is_valid(hook: str) -> bool:

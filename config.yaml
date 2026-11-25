@@ -103,7 +103,8 @@ subtitles:
   font_color: '&H00FFFFFF'
   hook_overlay:
     enabled: true
-    duration: 3.5
+    duration: 4.0
+    animation: true
     font_size: 66
     font_color: '&H0000FFFF'
     outline_color: '&H00000000'
@@ -123,7 +124,7 @@ ranking:
   enabled: true
   llm_model: qwen2.5:7b
   auto_pull: true
-  top_n: 8
+  top_n: 0
   rerank_top: 20
   min_total_score: 35.0
   review_clips: true

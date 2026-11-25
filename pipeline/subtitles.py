@@ -1,7 +1,7 @@
 """
 Subtitle generation module (ASS format) for TikTok/Shorts vertical video (9:16).
 Features:
-- Hook Title Overlay (0.0s - 3.5s) in top-middle third: bold uppercase, bright yellow/white, thick black stroke.
+- Optional title and dialogue styles for video overlays.
 - Dynamic Subtitles (2-3 words per line) centered below crosshair/hook with active-word highlight animation.
 - Handles timing scaling with render speed and internal pause trimming.
 """
@@ -9,6 +9,9 @@ Features:
 import os
 import re
 from typing import List, Dict, Any, Optional, Tuple
+
+
+from .overlay import legacy_layers, title_event, title_style
 
 
 def format_ass_time(seconds: float) -> str:
@@ -23,41 +26,18 @@ def format_ass_time(seconds: float) -> str:
     return f"{hrs}:{mins:02d}:{secs:02d}.{cs:02d}"
 
 
-def wrap_hook_title(title: str, max_words_per_line: int = 3) -> str:
-    """Wraps hook title into 1-2 punchy lines with ASS line break \\N."""
-    if not title:
-        return ""
-    words = title.strip().split()
-    if len(words) <= max_words_per_line:
-        return " ".join(words)
-    
-    mid = (len(words) + 1) // 2
-    line1 = " ".join(words[:mid])
-    line2 = " ".join(words[mid:])
-    return f"{line1}\\N{line2}"
-
-
 class SubtitleGenerator:
     def __init__(self, config: dict):
         self.config = config
         self.cfg = config.get("subtitles", {})
-        self.enabled = bool(self.cfg.get("enabled", True))
         self.font_name = self.cfg.get("font_name", "DejaVu Sans")
         self.font_size = int(self.cfg.get("font_size", 54))
         self.words_per_group = int(self.cfg.get("words_per_group", 2))  # 2-3 words max
         self.bottom_margin = int(self.cfg.get("bottom_margin", 680))    # Centered below crosshair
         self.default_speed = float(config.get("video", {}).get("speed", 1.04))
 
-        # Hook Title Overlay configuration (0.0s - 3.5s in top-middle third)
         hook_cfg = self.cfg.get("hook_overlay", {})
-        self.hook_enabled = bool(hook_cfg.get("enabled", True))
-        self.hook_duration = float(hook_cfg.get("duration", 3.5))
-        self.hook_font_size = int(hook_cfg.get("font_size", 66))
-        self.hook_color = hook_cfg.get("font_color", "&H0000FFFF")      # Yellow (&H0000FFFF)
-        self.hook_outline_color = hook_cfg.get("outline_color", "&H00000000") # Black
-        self.hook_outline_width = int(hook_cfg.get("outline_width", 8))
-        self.hook_top_margin = int(hook_cfg.get("top_margin", 360))     # Top-middle third
-
+        self.title_settings = hook_cfg
         # Dynamic subtitles styling
         self.sub_color = self.cfg.get("font_color", "&H00FFFFFF")       # White
         self.highlight_color = self.cfg.get("active_word_color", "&H0000FFFF") # Yellow highlight
@@ -168,7 +148,8 @@ class SubtitleGenerator:
         1. Top-middle third Hook Title Overlay (0.0s - 3.5s)
         2. Dynamic animated subtitles centered below crosshair
         """
-        if not self.enabled:
+        captions, title = legacy_layers(self.config, clip.get("overlay_mode"))
+        if not (captions or title):
             return ""
 
         sp = float(speed) if speed else self.default_speed
@@ -182,7 +163,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: HookTitle,{self.font_name},{self.hook_font_size},{self.hook_color},&H000000FF,{self.hook_outline_color},&H80000000,-1,0,0,0,100,100,1,0,1,{self.hook_outline_width},3,8,40,40,{self.hook_top_margin},1
+{title_style(self.title_settings, self.font_name)}
 Style: Subtitle,{self.font_name},{self.font_size},{self.sub_color},&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,6,2,2,40,40,{self.bottom_margin},1
 
 [Events]
@@ -190,19 +171,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
         events = []
 
-        # 1. Render Hook Title Overlay (0.0s to 3.5s)
-        hook_title = clip.get("hook_title", "")
-        if self.hook_enabled and hook_title:
-            hook_wrapped = wrap_hook_title(hook_title)
-            hook_duration = min(self.hook_duration, float(clip.get("duration", 20.0)))
-            s_str = format_ass_time(0.0)
-            e_str = format_ass_time(hook_duration / sp)
-            events.append(f"Dialogue: 1,{s_str},{e_str},HookTitle,,0,0,0,,{hook_wrapped}")
-
-        # 2. Render Dynamic Subtitles
-        words = self._get_words_for_clip(clip)
-        sub_events = self._build_highlight_dialogue_events(words, sp)
-        events.extend(sub_events)
+        if title:
+            event = title_event(clip.get("hook_title", ""), clip["duration"], format_ass_time,
+                                self.title_settings, speed=sp)
+            if event:
+                events.append(event)
+        if captions:
+            events.extend(self._build_highlight_dialogue_events(self._get_words_for_clip(clip), sp))
 
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(header + "\n".join(events) + "\n")
@@ -218,11 +193,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         speed: Optional[float] = None
     ) -> Tuple[str, str]:
         """Split subtitles into Part 1 and Part 2 around mid-roll promo."""
-        if not self.enabled:
+        captions, title = legacy_layers(self.config, clip.get("overlay_mode"))
+        if not (captions or title):
             return "", ""
 
         sp = float(speed) if speed else self.default_speed
-        words = self._get_words_for_clip(clip)
+        words = self._get_words_for_clip(clip) if captions else []
         words_p1 = [w for w in words if w["end"] <= (mid_time + 0.1)]
         words_p2 = [w for w in words if w["start"] >= (mid_time - 0.1)]
 
@@ -236,7 +212,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: HookTitle,{self.font_name},{self.hook_font_size},{self.hook_color},&H000000FF,{self.hook_outline_color},&H80000000,-1,0,0,0,100,100,1,0,1,{self.hook_outline_width},3,8,40,40,{self.hook_top_margin},1
+{title_style(self.title_settings, self.font_name)}
 Style: Subtitle,{self.font_name},{self.font_size},{self.sub_color},&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,6,2,2,40,40,{self.bottom_margin},1
 
 [Events]
@@ -245,19 +221,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         # Part 1: includes hook title + words before mid-roll
         p1_events = []
-        hook_title = clip.get("hook_title", "")
-        if self.hook_enabled and hook_title:
-            hook_wrapped = wrap_hook_title(hook_title)
-            hook_duration = min(self.hook_duration, mid_time)
-            s_str = format_ass_time(0.0)
-            e_str = format_ass_time(hook_duration / sp)
-            p1_events.append(f"Dialogue: 1,{s_str},{e_str},HookTitle,,0,0,0,,{hook_wrapped}")
-        p1_events.extend(self._build_highlight_dialogue_events(words_p1, sp))
+        if title:
+            event = title_event(clip.get("hook_title", ""), mid_time, format_ass_time, self.title_settings, speed=sp)
+            if event:
+                p1_events.append(event)
+        if captions:
+            p1_events.extend(self._build_highlight_dialogue_events(words_p1, sp))
 
         with open(out_part1, "w", encoding="utf-8") as f:
             f.write(make_header() + "\n".join(p1_events) + "\n")
 
         # Part 2: words after mid-roll with offset
+        if not captions:
+            return out_part1, ""
         p2_events = self._build_highlight_dialogue_events(words_p2, sp, time_offset=mid_time)
         with open(out_part2, "w", encoding="utf-8") as f:
             f.write(make_header() + "\n".join(p2_events) + "\n")

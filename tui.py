@@ -79,7 +79,8 @@ try:
 except ImportError:
     pass
 
-from main import run_cutter, load_config, get_input_videos, ensure_project_structure
+from main import run_cutter, load_config, get_input_videos, ensure_project_structure, prepare_clip_title
+from pipeline.overlay import MODES, clean_title, layers, legacy_layers
 from pipeline.downloader import download_youtube_video
 from pipeline.transcriber import get_video_duration
 
@@ -376,7 +377,7 @@ def _pipeline_worker(config):
               "clip_i": 0, "clip_n": 0, "clips_done": 0, "last_line": "", "error": ""})
     STATE["results"] = []
 
-    review_cb = tui_review_callback if config.get("ranking", {}).get("review_clips", False) else None
+    review_cb = tui_review_callback if config.get("ranking", {}).get("review_clips", True) else None
 
     old_out, old_err = sys.stdout, sys.stderr
     tee = Tee()
@@ -399,19 +400,38 @@ def _pipeline_worker(config):
         STATE["running"] = False
 
 
-def tui_review_callback(video_name, clips, analyzer=None):
+def tui_review_callback(video_name, clips, analyzer=None, build_preview=None):
     """Місток: run_cutter (у потоці) → інтерактивний екран огляду кліпів у TUI."""
     if not clips:
         return clips
     try:
-        return review_clip_screen(video_name, clips, analyzer)
+        return review_clip_screen(video_name, clips, analyzer, build_preview)
     except (EOFError, KeyboardInterrupt):
         # stdin закрився — не роняємо пайплайн, приймаємо всі кліпи
         log_line("Огляд перервано (EOF) — приймаю всі кліпи", error=True)
         return clips
 
 
-def review_clip_screen(video_name, clips, analyzer=None):
+tui_review_callback.uses_video_preview = True
+
+
+def choose_overlay(current=None):
+    terminal = Console(file=sys.__stdout__)
+    default = current if current in MODES else "subtitles_and_title"
+    terminal.print("Оформлення кліпів")
+    for i, (mode, name) in enumerate(MODES.items(), 1):
+        terminal.print(f"  {i}. {name}" + (" · поточний" if mode == default else ""))
+    while True:
+        key = readchar.readkey()
+        if key in ("\r", "\n"):
+            return default
+        if key in ("1", "2", "3"):
+            return tuple(MODES)[int(key)-1]
+        if key in ("q", "Q", readchar.key.ESC):
+            return None
+
+
+def review_clip_screen(video_name, clips, analyzer=None, build_preview=None):
     """
     Екран огляду кліпів перед рендером:
       ↑/↓ — навігація, SPACE — виключити/повернути, R — перегенерувати хук,
@@ -449,7 +469,7 @@ def review_clip_screen(video_name, clips, analyzer=None):
         hints.append(" [SPACE] ", style=f"bold {PRIMARY}")
         hints.append("Вкл/викл  ", style="dim")
         hints.append("[R] ", style="bold cyan")
-        hints.append("Новий хук  ", style="dim")
+        hints.append("Нові варіанти  [E] Текст  [T] Варіант  [M] Режим  [V] Відео  ", style="dim")
         hints.append("[A] ", style="bold green")
         hints.append("Всі  ", style="dim")
         hints.append("[ENTER] ", style="bold green")
@@ -458,7 +478,7 @@ def review_clip_screen(video_name, clips, analyzer=None):
         hints.append("Пропустити відео", style="dim")
 
         panel = Panel(
-            Group(Align.center(t), Text(""), Align.center(hints)),
+            Group(Align.center(t), Text(MODES.get(clips[sel].get("overlay_mode"), "Оформлення за конфігурацією")), Align.center(hints)),
             border_style=SECONDARY,
             padding=(1, 3),
             title=f"[bold {PRIMARY}] 📋 CLIP REVIEW — {video_name[:40]} [/bold {PRIMARY}]",
@@ -490,10 +510,47 @@ def review_clip_screen(video_name, clips, analyzer=None):
                     excluded.discard(sel)
                 else:
                     excluded.add(sel)
-            elif key in ('r', 'R') and analyzer is not None:
-                new_hook = analyzer.regen_hook(clips[sel])
-                clips[sel]["hook_title"] = new_hook
-                log_line(f"Новий хук для кліпу #{sel + 1}: {new_hook}")
+            elif key.lower() in ("r", "e", "t", "m", "v"):
+                clip = clips[sel]
+                action = key.lower()
+                if action == "r":
+                    used = {c.get("hook_title", "").casefold() for c in clips if c is not clip}
+                    prepare_clip_title(clip, analyzer, used)
+                elif action == "e":
+                    title = clean_title(rc.input("Новий заголовок (до 90 символів): "))
+                    if title:
+                        clip["hook_title"] = title
+                        clip.setdefault("overlay_title", {}).update(text=title, origin="manual", reason="Ручна правка")
+                elif action == "t":
+                    title_data = clip.get("overlay_title") or {}
+                    variants = title_data.get("variants", [])
+                    for i, title in enumerate(variants, 1):
+                        rc.print(f"{i}. {title}", markup=False)
+                    if variants:
+                        choice = readchar.readkey()
+                        if choice in ("1", "2", "3") and int(choice) <= len(variants):
+                            title = variants[int(choice)-1]
+                            clip["hook_title"] = title
+                            title_data.update(text=title, origin="manual", reason="Варіант вибрав редактор")
+                elif action == "m":
+                    mode = choose_overlay(clip.get("overlay_mode"))
+                    if mode:
+                        clip["overlay_mode"] = mode
+                        if layers(mode)[1] and not clip.get("overlay_title"):
+                            prepare_clip_title(clip, analyzer)
+                elif build_preview:
+                    from tempfile import TemporaryDirectory
+                    import subprocess
+                    with TemporaryDirectory(prefix="musor-preview-") as directory:
+                        files = build_preview(clip, directory)
+                        if files:
+                            opener = "open" if sys.platform == "darwin" else "xdg-open"
+                            if sys.platform == "win32":
+                                os.startfile(files[0])
+                            elif shutil.which(opener):
+                                subprocess.run([opener, files[0]], check=False)
+                            rc.print(f"Перегляд: {files[0]} · натисни Enter, щоб повернутися")
+                            readchar.readkey()
             elif key in ('a', 'A'):
                 return clips
             elif key in (readchar.key.ENTER, "\r", "\n"):
@@ -541,6 +598,15 @@ def run_process():
                 pass
             return
 
+        previous_layers = legacy_layers(config)
+        current = next((mode for mode in MODES if layers(mode) == previous_layers), None)
+        try:
+            mode = choose_overlay(current)
+        except (EOFError, KeyboardInterrupt):
+            return
+        if mode is None:
+            return
+        config = {**config, "overlay_mode": mode}
         STATE["running"] = True
         STATE["progress"]["video_n"] = len(queued)
         t = threading.Thread(target=_pipeline_worker, args=(config,), daemon=True)

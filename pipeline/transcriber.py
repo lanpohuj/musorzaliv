@@ -5,6 +5,7 @@ Audio extraction and speech transcription using local faster-whisper.
 import os
 import subprocess
 import shutil
+from .twitch_media import ASR_AUDIO_FILTER, ASR_SAMPLE_RATE
 from typing import List, Dict, Any, Tuple
 
 # Fix compatibility between PyAV >= 19.0.0 and faster-whisper <= 1.2.1
@@ -68,9 +69,9 @@ def extract_audio(video_path: str, output_wav: str) -> str:
         "-loglevel", "error",
         "-i", video_path,
         "-vn",
-        "-af", "highpass=f=85,dynaudnorm",
+        "-af", ASR_AUDIO_FILTER,
         "-acodec", "pcm_s16le",
-        "-ar", "16000",
+        "-ar", str(ASR_SAMPLE_RATE),
         "-ac", "1",
         output_wav
     ]
@@ -145,7 +146,8 @@ class Transcriber:
 
         def _probe(model):
             import numpy as np
-            next(iter(model.transcribe(np.zeros(16000, dtype=np.float32), language="ru")), None)
+            segments, _ = model.transcribe(np.zeros(16000, dtype=np.float32), language="ru")
+            next(iter(segments), None)
 
         # --- Явний CPU
         if self.requested_device == "cpu":
@@ -176,7 +178,7 @@ class Transcriber:
         except Exception as e:
             print(f"[!] CUDA недоступна ({type(e).__name__}: {str(e)[:120]}) — Whisper на CPU")
 
-        compute = self.requested_compute if self.requested_compute != "auto" else "int8"
+        compute = self.requested_compute if self.requested_compute in {"int8", "float32", "int8_float32"} else "int8"
         cpu_model = self.model_size
         if cpu_model in ("large-v3-turbo", "large-v3", "large-v2", "large", "medium") and self.requested_device in ("auto", "cuda"):
             cpu_model = self.cfg.get("cpu_fallback_model", "small")
@@ -196,6 +198,14 @@ class Transcriber:
     @property
     def device(self) -> str:
         return getattr(self.model, "device", "cpu")
+
+    def provenance(self, language, vad_filter):
+        from importlib.metadata import version
+        backend = self.model.model
+        return {"engine": version("faster-whisper"), "config": self.cfg, "model": self.model_size,
+                "device": str(backend.device), "compute": str(backend.compute_type),
+                "language": language, "vad_filter": vad_filter, "batched": vad_filter and self._batched is not None,
+                "audio": ASR_AUDIO_FILTER, "sample_rate": ASR_SAMPLE_RATE, "channels": 1, "revision": 2}
 
     def transcribe(
         self,
@@ -223,7 +233,7 @@ class Transcriber:
         effective_vad_params = vad_params if vad_filter else None
 
         gen = None
-        if self._batched is not None:
+        if vad_filter and self._batched is not None:
             try:
                 gen, info = self._batched.transcribe(
                     audio_wav,

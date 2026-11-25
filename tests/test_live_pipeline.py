@@ -46,7 +46,7 @@ class LivePipelineRealtimeThresholdsTests(unittest.TestCase):
 
             # Mock refine to return score 58 (which would fail old score >= 65, but passes score >= 56)
             # and peak drift of 20s (which would fail old drift <= 15, but passes drift <= 25)
-            refine_event = editor.Event(start=0.0, peak=28.0, end=17.0, title="Refined Play", kind="play",
+            refine_event = editor.Event(start=0.0, peak=28.0, end=32.0, title="Refined Play", kind="play",
                                         evidence="Kill", reason="Play", hook=60, payoff=60, standalone=60, energy=60)
 
             class MockGemini:
@@ -72,12 +72,15 @@ class LivePipelineRealtimeThresholdsTests(unittest.TestCase):
                     pass
 
             class MockSpeech:
-                def from_video(self, path, work, has_audio, vad_filter=True):
+                def provenance(self, language, vad_filter):
+                    return {"model": "fixture", "language": language, "vad": vad_filter}
+
+                def from_video(self, path, work, has_audio, vad_filter=True, **kwargs):
                     return []
                 def read(self, path, language, vad_filter=True):
                     return []
 
-            with patch.object(editor, "create_editor", return_value=MockGemini()), \
+            with patch.object(media, "visual_bursts", return_value=[]), patch.object(editor, "create_editor", return_value=MockGemini()), \
                  patch.object(editor, "LocalSpeech", return_value=MockSpeech()), \
                  patch.object(media, "has_visual_change", return_value=True):
                 job.analyze()
@@ -90,7 +93,7 @@ class LivePipelineRealtimeThresholdsTests(unittest.TestCase):
             self.assertGreaterEqual(debug_stats.get("nominated", 0), 4, "Nominated pool should retain up to 5-6 candidates, not 2")
             self.assertGreater(debug_stats.get("refined", 0), 0)
 
-    def test_realtime_signal_fallback_on_empty_refined(self):
+    def test_rejected_live_signals_do_not_publish(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             jobs = Jobs(root / "jobs", root / "exports")
@@ -127,20 +130,22 @@ class LivePipelineRealtimeThresholdsTests(unittest.TestCase):
                     pass
 
             class MockSpeech:
-                def from_video(self, path, work, has_audio, vad_filter=True):
+                def provenance(self, language, vad_filter):
+                    return {"model": "fixture", "language": language, "vad": vad_filter}
+
+                def from_video(self, path, work, has_audio, vad_filter=True, **kwargs):
                     return []
                 def read(self, path, language, vad_filter=True):
                     return []
 
-            with patch.object(editor, "create_editor", return_value=MockGeminiDroppingRefine()), \
+            with patch.object(media, "visual_bursts", return_value=[]), patch.object(editor, "create_editor", return_value=MockGeminiDroppingRefine()), \
                  patch.object(editor, "LocalSpeech", return_value=MockSpeech()):
                 job.analyze()
 
             state = job.read()
             self.assertEqual(state["status"], "review")
-            self.assertEqual(len(state["clips"]), 1, "Should pass best candidate from pool via signal fallback")
-            clip = state["clips"][0]
-            self.assertEqual(clip.get("live_rating"), "signal_fallback")
+            self.assertEqual(state["clips"], [])
+            self.assertGreater(state["debug_stats"]["refine_dropped"], 0)
 
     def test_realtime_120s_window_passes_highlight_score58_novelty60(self):
         with TemporaryDirectory() as tmp:
@@ -192,12 +197,15 @@ class LivePipelineRealtimeThresholdsTests(unittest.TestCase):
                     pass
 
             class MockSpeech:
-                def from_video(self, path, work, has_audio, vad_filter=True):
+                def provenance(self, language, vad_filter):
+                    return {"model": "fixture", "language": language, "vad": vad_filter}
+
+                def from_video(self, path, work, has_audio, vad_filter=True, **kwargs):
                     return []
                 def read(self, path, language, vad_filter=True):
                     return []
 
-            with patch.object(editor, "create_editor", return_value=MockGemini58()), \
+            with patch.object(media, "visual_bursts", return_value=[]), patch.object(editor, "create_editor", return_value=MockGemini58()), \
                  patch.object(editor, "LocalSpeech", return_value=MockSpeech()), \
                  patch.object(media, "has_visual_change", return_value=True):
                 job.analyze()

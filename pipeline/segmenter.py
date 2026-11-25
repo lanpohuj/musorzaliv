@@ -78,6 +78,7 @@ def extract_keywords_title(text: str) -> str:
 
 class Segmenter:
     def __init__(self, config: dict, analyzer: Optional[Any] = None):
+        self.trace = None
         self.config = config
         self.cfg = config.get("clips", {})
         
@@ -116,7 +117,7 @@ class Segmenter:
             video_duration = segments[-1]["end"] if segments else 60.0
 
         if not segments:
-            return self._fallback_equal_slices(video_duration)
+            return []
 
         # Context sponsor filtering
         if self.analyzer and hasattr(self.analyzer, "filter_segments"):
@@ -126,14 +127,8 @@ class Segmenter:
 
         # Option A: Qwen LLM Analyzer
         if self.analyzer and hasattr(self.analyzer, "analyze_transcript"):
-            try:
-                llm_clips = self.analyzer.analyze_transcript(segments, video_duration, cache_key)
-                if llm_clips:
-                    validated = self._validate_and_enforce_clips(llm_clips, segments, video_duration)
-                    if validated:
-                        return validated
-            except Exception as e:
-                print(f"[!] Ошибка анализа через Qwen Analyzer ({e}), переход на локальную нарезку")
+            llm_clips = self.analyzer.analyze_transcript(segments, video_duration, cache_key)
+            return self._validate_and_enforce_clips(llm_clips, segments, video_duration)
 
         # Option B: Sentence-based segmentation targeting 15-25s
         if self.sentence_based:
@@ -235,6 +230,9 @@ class Segmenter:
 
             # Discard too short clips
             if actual_dur < self.clip_floor:
+                if self.trace:
+                    self.trace.record("bounds", "rejected", candidate_id=c.get("candidate_id"), start=s_time, end=e_time,
+                                      reason="trimmed duration below minimum", duration=actual_dur)
                 continue
 
             c["index"] = clip_index

@@ -13,7 +13,10 @@ import sys
 from urllib.parse import urlsplit
 
 from .subtitles import format_ass_time
+from .overlay import title_band, title_event, title_style
 
+ASR_AUDIO_FILTER = "highpass=f=85,dynaudnorm"
+ASR_SAMPLE_RATE = 16000
 FPS = 30
 RATE = 48000
 SAMPLES_PER_FRAME = RATE // FPS
@@ -167,8 +170,8 @@ def still(source: Path, at: float, target: Path) -> None:
 def wav(source: Path, target: Path, start: float = 0, end: float | None = None) -> None:
     length = ["-t", str(end - start)] if end is not None else []
     ffmpeg("-ss", str(start), "-i", str(source), *length, "-vn",
-           "-af", "highpass=f=85,dynaudnorm",
-           "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(target))
+           "-af", ASR_AUDIO_FILTER,
+           "-ar", str(ASR_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(target))
 
 
 def frames(seconds: float) -> int:
@@ -232,7 +235,8 @@ def _ass_escape(text: str) -> str:
 
 
 def write_ass(path: Path, cues: list[dict], split: float | None = None, ad_length: float = 0, *,
-              positions: list[tuple[float, float, int]] | None = None) -> None:
+              positions: list[tuple[float, float, int]] | None = None, title="", title_settings=None,
+              duration=float("inf")) -> None:
     if LOCAL_CAPTION_FONT.is_file():
         font, size, scale_x, scale_y, angle, outline = "Obelix Pro", 64, 100, 89, 0, 5
     else:
@@ -246,12 +250,16 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+{title_style(title_settings, "Dela Gothic One")}
 Style: Subtitle,{font},{size},&H001ADCFF,&H001ADCFF,&H00000000,&H99000000,0,0,0,0,{scale_x},{scale_y},0,{angle},1,{outline},2,5,110,110,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
+    event = title_event(title, split if split is not None else duration, format_ass_time, title_settings)
+    if event:
+        lines.append(event)
     for cue in cues:
         text = _ass_escape(cue["text"].upper())
         for begin, finish, y in positions or [(0, float("inf"), 1490)]:
@@ -326,16 +334,16 @@ def build_ducking_volume_expr(intervals: list[tuple[float, float]], base_vol: fl
     return expr
 
 
-def _fit_stream(graph: list[str], source: str, output: str, width: int, height: int) -> None:
+def _fit_stream(graph: list[str], source: str, output: str, width: int, height: int, *, reserve=0) -> None:
     small_w, small_h = max(2, width // 8 * 2), max(2, height // 8 * 2)
     graph.extend([
         f"[{source}]split=2[{output}soft][{output}sharp]",
         f"[{output}soft]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,"
         f"crop={small_w}:{small_h},boxblur=10:2,eq=brightness=-0.16:saturation=0.8,"
         f"scale={width}:{height},setsar=1[{output}background]",
-        f"[{output}sharp]scale={width}:{height}:force_original_aspect_ratio=decrease:"
+        f"[{output}sharp]scale={width}:{height-reserve}:force_original_aspect_ratio=decrease:"
         f"force_divisible_by=2,setsar=1[{output}foreground]",
-        f"[{output}background][{output}foreground]overlay=(W-w)/2:(H-h)/2[{output}]",
+        f"[{output}background][{output}foreground]overlay=(W-w)/2:{reserve}+(H-{reserve}-h)/2[{output}]",
     ])
 
 
@@ -363,7 +371,7 @@ def _gameplay_crop(source: Media, camera: tuple[int, int, int, int],
 
 
 def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
-            source: Media) -> list[tuple[float, float, int]]:
+            source: Media, *, reserve=0) -> list[tuple[float, float, int]]:
     parts = camera_layout(clip, total)
     positions = []
     band = CAPTION_BAND * height // 1920
@@ -376,7 +384,7 @@ def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
         section = f"[p{i}]trim=start_frame={lo}:end_frame={hi},setpts=PTS-STARTPTS"
         if box is None:
             graph.append(section + f"[gameinput{i}]")
-            _fit_stream(graph, f"gameinput{i}", f"v{i}", width, height)
+            _fit_stream(graph, f"gameinput{i}", f"v{i}", width, height, reserve=reserve)
             positions.append((lo / FPS, hi / FPS, 1490))
             continue
         camera = _camera_crop(source, box)
@@ -410,7 +418,7 @@ def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
 
 def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target: Path,
            *, voice: Path | None = None, cues: list[dict] | None = None, ad: Path | None = None,
-           ad_info: Media | None = None, preview: bool = False) -> float:
+           ad_info: Media | None = None, preview: bool = False, title="", title_settings=None, preserve_frame=False) -> float:
     work.mkdir(parents=True, exist_ok=True)
     size = (540, 960) if preview else (1080, 1920)
     width, height = size
@@ -427,7 +435,16 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     if ad and (split is None or not 0 < split < total or not ad_frames):
         raise EditError("Укажите точку рекламной паузы внутри клипа.")
     graph: list[str] = []
-    positions = _layout(graph, clip, total, width, height, probe(source))
+    reserve = round(title_band(title_settings) * height / 1920 / 2) * 2 if title else 0
+    positions = _layout(graph, dict(clip, camera_mode="off") if preserve_frame else clip,
+                        total, width, height, probe(source), reserve=reserve if preserve_frame else 0)
+    if reserve and not preserve_frame:
+        body = height - reserve
+        # Scale uniformly to keep the entire composed picture below the title.
+        body_width = round(width * body / height / 2) * 2
+        graph[-1] = graph[-1].removesuffix("[base]") + "[layout]"
+        graph.append(f"[layout]scale={body_width}:{body},pad={width}:{height}:(ow-iw)/2:{reserve},setsar=1[base]")
+        positions = [(lo, hi, round(reserve * 1920 / height + y * body / height)) for lo, hi, y in positions]
     sound = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
     span = total * SAMPLES_PER_FRAME
     source_audio = "[0:a]asetpts=PTS-STARTPTS," if source_has_audio else "anullsrc=r=48000:cl=stereo,"
@@ -447,6 +464,8 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     v, a = "base", "mix"
     if split is not None:
         at = split * SAMPLES_PER_FRAME
+        ad_audio = (f"[{ad_index}:a]asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=9,"
+                    if ad_info.audio else "anullsrc=r=48000:cl=stereo,")
         max_w, max_h = int(width * 0.78) // 2 * 2, int(height * 0.62) // 2 * 2
         graph.extend([
             "[base]split=3[before][freeze][after]",
@@ -461,20 +480,19 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
             "[mix]asplit=2[pre][post]",
             f"[pre]atrim=end_sample={at},asetpts=PTS-STARTPTS[a0]",
             f"[post]atrim=start_sample={at}:end_sample={span},asetpts=PTS-STARTPTS[a2]",
-            f"[{ad_index}:a]asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=9,"
-            f"{sound},apad,atrim=end_sample={ad_frames*SAMPLES_PER_FRAME}[a1]",
+            f"{ad_audio}{sound},apad,atrim=end_sample={ad_frames*SAMPLES_PER_FRAME}[a1]",
             "[v0][v1][v2]concat=n=3:v=1:a=0[edit]",
             "[a0][a1][a2]concat=n=3:v=0:a=1[aedit]",
         ])
         v, a = "edit", "aedit"
-    if cues:
+    if cues or title:
         fonts = work / "caption-fonts"
         fonts.mkdir(exist_ok=True)
         shutil.copyfile(CAPTION_FONT, fonts / CAPTION_FONT.name)
         if LOCAL_CAPTION_FONT.is_file():
             shutil.copyfile(LOCAL_CAPTION_FONT, fonts / LOCAL_CAPTION_FONT.name)
-        write_ass(work / "captions.ass", cues, split / FPS if split is not None else None, ad_frames / FPS,
-                  positions=positions)
+        write_ass(work / "captions.ass", cues or [], split / FPS if split is not None else None, ad_frames / FPS,
+                  positions=positions, title=title, title_settings=title_settings, duration=seconds)
         graph.append(f"[{v}]ass=captions.ass:fontsdir=caption-fonts[out]")
         v = "out"
     graph.append(f"[{a}]apad,atrim=end_sample={(total+ad_frames)*SAMPLES_PER_FRAME}[outaudio]")
@@ -503,3 +521,76 @@ def verify_export(path: Path, size: tuple[int, int], duration: float) -> None:
         raise EditError("Часть видео или звука не прошла проверку длительности и формата.")
     ffmpeg("-xerror", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-",
            timeout=max(180, duration * 2))
+
+
+def measure_dub_sync(mp4: Path, voice: Path, timeline: list[dict]) -> list[dict]:
+    """Locate the approved voice waveform in the *decoded mix*, including post-ad offsets."""
+    import numpy as np
+    hz = 8000
+
+    def decode(path):
+        result = subprocess.run([executable("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-i", str(path),
+                                 "-map", "0:a:0", "-ac", "1", "-ar", str(hz), "-f", "f32le", "-"],
+                                check=True, capture_output=True, timeout=120)
+        return np.frombuffer(result.stdout, dtype="<f4")
+
+    reference, output = decode(voice), decode(mp4)
+    measurements = []
+    for turn in timeline:
+        delay = turn["output_slot_start"] - turn["start"]
+        errors, correlations, gains = [], [], []
+        # Check every recognized word, including the first and last. Choose the
+        # loudest 80 ms within each word to avoid measuring a silent boundary.
+        for word in turn["heard_words"]:
+            at = round((turn["start"] + word["start"]) * hz)
+            stop = round((turn["start"] + word["end"]) * hz)
+            sound = reference[at:stop]
+            width = min(len(sound), round(.08*hz))
+            if width < 8:
+                raise EditError("Слишком короткая метка слова для проверки конечного MP4.")
+            energy = np.convolve(sound**2, np.ones(width, dtype=np.float32), mode="valid")
+            peak = int(np.argmax(energy))
+            snippet = sound[peak:peak+width]
+            expected = at + peak + round(delay * hz)
+            lo, hi = max(0, expected - hz//7), min(len(output), expected + hz//7 + width)
+            window = output[lo:hi]
+            if len(window) < width or energy[peak] < 1e-8:
+                raise EditError("Слово не слышно в контрольной дорожке дубляжа.")
+            power = np.convolve(window**2, np.ones(width, dtype=np.float32), mode="valid")
+            scores = np.correlate(window, snippet, mode="valid") / np.sqrt(np.maximum(power * energy[peak], 1e-16))
+            score = float(np.max(scores))
+            nearby = np.flatnonzero(scores >= score - .002)
+            index = min(nearby, key=lambda i: abs(lo + i - expected))
+            error = (lo + int(index) - expected) / hz
+            amplitude = np.dot(window[index:index+width], snippet) / energy[peak]
+            gain_db = float(20 * np.log10(max(float(amplitude), 1e-12)))
+            if score < .55 or abs(error) > .075 or gain_db < -20:
+                raise EditError(f"Проверьте звук MP4 на {expected/hz:.2f} с: совпадение {score:.2f}, сдвиг {error:.3f} с, уровень {gain_db:.1f} дБ.")
+            errors.append(error)
+            correlations.append(round(score, 4))
+            gains.append(round(gain_db, 2))
+        measurements.append({"english": turn["english"], "russian": turn["russian"],
+                             "output_start": turn["output_slot_start"], "word_errors_s": errors,
+                             "correlations": correlations, "gain_db": gains})
+    return measurements
+
+
+VISUAL_FPS = 12
+
+
+def visual_bursts(source: Path, start: float, end: float) -> list[float]:
+    """Localize isolated motion/cuts by their strongest 8×8 region, even in a quiet scene."""
+    import numpy as np
+    result = subprocess.run([executable("ffmpeg"), "-nostdin", "-v", "error", "-ss", str(start),
+                             "-i", str(source), "-t", str(end-start), "-an", "-vf",
+                             f"fps={VISUAL_FPS}:start_time=0,scale=64:32,format=gray",
+                             "-threads", "1", "-f", "rawvideo", "-"], capture_output=True,
+                            check=True, timeout=max(90, end-start))
+    frames = np.frombuffer(result.stdout, np.uint8).reshape(-1, 32, 64).astype(np.int16)
+    if len(frames) < 3:
+        return []
+    changes = abs(np.diff(frames, axis=0)).reshape(-1, 4, 8, 8, 8).mean(axis=(2, 4)).max(axis=(1, 2))
+    background = np.median(np.lib.stride_tricks.sliding_window_view(
+        np.pad(changes, (6, 6), mode="edge"), 13), axis=1)
+    hits = np.flatnonzero(changes > np.maximum(24, background * 2.5))
+    return [round(start + (int(index)+1)/VISUAL_FPS, 3) for index in hits]

@@ -1,0 +1,160 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from pipeline import twitch_editor as editor, twitch_media as media
+from pipeline.twitch_workflow import Jobs
+
+
+def line(at, text):
+    return editor.Turn(start=at, end=at+1, role="guest", english=text,
+                       russian="Проверка", emotion="neutral")
+
+
+class SpeechIntegrityTests(TestCase):
+    def test_missing_middle_is_rejected_before_saving_script(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = Jobs(root/"jobs", root/"out").create("", "coverage")
+            job.update(source="source.mp4")
+            job.source.touch()
+            clip = {"id": "clip", "start": 10, "peak": 15, "end": 20}
+            (job.folder/"clip").mkdir()
+            turns = [line(0, "first"), line(4, "do not open"), line(8, "last")]
+            speech = Mock()
+            speech.provenance.return_value = {"model": "fixture"}
+            speech.from_video.return_value = [dict(start=t.start, end=t.end, text=t.english) for t in turns]
+            model = Mock()
+            model.adapt.return_value = editor.Script(turns=turns[::2], cameras=[]), {}
+            with patch.object(media, "cloud_window"), self.assertRaises(media.EditError):
+                job._script_clip(clip, model, speech, True)
+            self.assertFalse(clip.get("scripted"))
+
+    def test_overlap_at_end_preserves_both_lines_for_review(self):
+        script = editor.Script(turns=[line(1, "first"), line(1, "second")], cameras=[])
+        self.assertEqual(len(editor.checked_turns(script, 2)), 2)
+
+    def test_missing_middle_tts_word_requires_review(self):
+        heard = [{"words": [{"word": "Я", "start": 0, "end": .2},
+                            {"word": "согласен", "start": .5, "end": 1}]}]
+        with self.assertRaises(media.EditError):
+            editor.captions_for_turn({"start": 10, "russian": "Я не согласен"}, heard, 1)
+
+    def test_cache_key_tracks_model_params_source_and_reuses_identical_result(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = Jobs(root/"jobs", root/"out").create("", "cache")
+            job.update(source="source.mp4")
+            job.source.write_bytes(b"source A")
+            clip = dict(id="clip", start=10, peak=13, end=20)
+            speech = Mock()
+            speech.from_video.return_value = [dict(start=1, end=2, text="Hello")]
+            model = Mock()
+            model.adapt.return_value = editor.Script(turns=[line(1, "Hello")], cameras=[]), {}
+            with patch.object(media, "cloud_window"):
+                for index, signature in enumerate([("small", .35), ("small", .35), ("medium", .35), ("medium", .4)]):
+                    speech.provenance.return_value = dict(model=signature[0], threshold=signature[1])
+                    self.assertEqual(job._script_clip(clip, model, speech, True), index != 1)
+                job.source.write_bytes(b"source B")
+                self.assertTrue(job._script_clip(clip, model, speech, True))
+            self.assertEqual(speech.from_video.call_count, 4)
+            self.assertEqual(model.adapt.call_count, 4)
+            self.assertEqual(clip["turns"][0]["source_span"]["start"], 11)
+
+    def test_too_long_voice_never_rewrites_approved_text(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root/"tone.wav"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=frequency=600:duration=2", str(raw))
+            fish, model, speech = Mock(model="tts"), Mock(model="llm"), Mock()
+            fish.synthesize.return_value = raw.read_bytes()
+            speech.provenance.return_value = {}
+            with self.assertRaises(media.EditError):
+                editor.dub_turn(line(0, "no").model_dump(), "voice", root, fish, model, speech)
+            model.shorten.assert_not_called()
+            fish.synthesize.assert_called_once()
+
+    def test_repeated_words_have_distinct_source_positions(self):
+        from pipeline.speech_integrity import attach_source_spans
+        turns = [line(at, "again").model_dump() for at in (1, 8)]
+        rows = [dict(start=t["start"], end=t["end"], text=t["english"]) for t in turns]
+        attach_source_spans(turns, rows, 100)
+        self.assertEqual([t["source_span"]["first_token"] for t in turns], [0, 1])
+        self.assertEqual([t["source_span"]["start"] for t in turns], [101, 108])
+
+    def test_uncovered_short_interjection_in_middle_triggers_review(self):
+        from pipeline.speech_integrity import check_speech_regions
+        rows = [{"words": [{"start": 0, "end": 1}, {"start": 8, "end": 9}]}]
+        regions = [{"start": 0, "end": 16000}, {"start": 64000, "end": 67840}]
+        with self.assertRaises(media.EditError):
+            check_speech_regions(regions, rows)
+
+    def test_final_mix_rejects_silent_replacement(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            voice = root/"voice.wav"
+            silent = root/"silent.m4a"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=frequency=700:duration=1", str(voice))
+            media.ffmpeg("-f", "lavfi", "-i", "anullsrc", "-t", "1", str(silent))
+            timeline = [dict(start=0, output_slot_start=0, heard_words=[{"start": .25, "end": .75}])]
+            with self.assertRaises(media.EditError):
+                media.measure_dub_sync(silent, voice, timeline)
+
+    def test_unknown_voice_fails_before_fish_or_routing_to_streamer(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = Jobs(root/"jobs", root/"out").create("", "roles")
+            turn = line(0, "first").model_dump()
+            turn["role"] = "unknown"
+            job.update(clips=[{"selected": True, "turns": [turn]}])
+            with patch.object(editor, "FishVoices") as fish, self.assertRaisesRegex(media.EditError, "голос"):
+                job.preview()
+            fish.assert_not_called()
+
+    def test_repeated_phrase_alignment_consumes_distinct_audio_words(self):
+        script = editor.Script(turns=[line(.1, "yes"), line(.21, "yes")], cameras=[])
+        rows = [dict(words=[dict(word="yes", start=.2, end=.6), dict(word="yes", start=.85, end=1.2)])]
+        aligned = editor.align_turns_to_speech(script, rows, 2)
+        self.assertAlmostEqual(aligned.turns[1].start, .8)
+
+    def test_partial_source_and_translation_meaning_are_independently_checked(self):
+        class Model(editor.EditingModel):
+            def query(self, prompt, schema, *args, **kwargs):
+                if schema is editor.Script:
+                    return editor.Script(turns=[line(0, "do not run")], cameras=[]), {}
+                return editor.TranslationReview(omissions=["Утрата отрицания"]), {}
+        with self.assertRaisesRegex(media.EditError, "отрицания"):
+            Model().adapt(Path("video.mp4"), [dict(start=0, end=1, text="do not run")], 2)
+
+    def test_local_speech_recovers_middle_without_replacing_other_lines(self):
+        speech = editor.LocalSpeech()
+        rows = [dict(start=t, end=t+1, text=word, words=[dict(word=word, start=t, end=t+1)])
+                for t, word in [(0, "first"), (4, "middle"), (8, "last")]]
+        regions = [dict(start=int(r["start"]*16000), end=int(r["end"]*16000)) for r in rows]
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = work/"fixture.wav"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=10", str(source))
+            with patch.object(speech, "read", side_effect=[rows[::2], rows]) as read, \
+                    patch("faster_whisper.vad.get_speech_timestamps", return_value=regions):
+                recovered = speech.from_video(source, work, True, vad_filter=False)
+            self.assertEqual([r["text"] for r in recovered], ["first", "middle", "last"])
+            self.assertEqual([c.kwargs["vad_filter"] for c in read.call_args_list], [False, True])
+
+    def test_legacy_cache_isolated_by_input_and_model(self):
+        import main
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            transcriber, segmenter = Mock(), Mock()
+            transcriber.transcribe.return_value = ([], 0, "en")
+            segmenter.find_clips.return_value = []
+            with patch.object(main, "get_video_duration", return_value=10), patch.object(main, "extract_audio"):
+                for folder, model in [("a", "small"), ("a", "small"), ("b", "small"), ("b", "tiny")]:
+                    source = root/folder/"same.mp4"
+                    source.parent.mkdir(exist_ok=True)
+                    if not source.exists():
+                        source.write_text(folder)
+                    transcriber.provenance.return_value = dict(model=model)
+                    main.analyze_video(str(source), {"paths": {"temp_dir": str(root/"cache")}}, transcriber, segmenter)
+            self.assertEqual(transcriber.transcribe.call_count, 3)

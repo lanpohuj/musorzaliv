@@ -40,7 +40,7 @@ class EditorChecks(unittest.TestCase):
         self.assertIsNone(editor.apply_opening(seed, verdict.model_copy(update={"publish": False}), 78))
         self.assertIsNone(editor.apply_opening(seed, verdict.model_copy(update={"payoff_at": 30}), 78))
 
-    def test_vod_uses_reserve_and_keeps_verified_hook_below_old_threshold(self):
+    def test_vod_reviews_every_seed_and_keeps_verified_hook(self):
         usage = {"input": 0, "output": 0}
 
         class FakeEditor:
@@ -71,12 +71,18 @@ class EditorChecks(unittest.TestCase):
             root = Path(directory)
             jobs = Jobs(root / "jobs", root / "exports")
             job = jobs.create("", "Архив")
-            job.update(source="fixture.mp4", source_info={"duration": 3600, "audio": False})
-            with (patch.object(editor, "create_editor", return_value=FakeEditor()),
+            job.update(source="fixture.mp4", source_info={"duration": 3600, "audio": True})
+            job.source.touch()
+            def read_existing(speech, path, work, has_audio, **kwargs):
+                self.assertTrue(path.is_file(), f"ASR source already removed: {path}")
+                return []
+            with (patch.object(media, "visual_bursts", return_value=[]), patch.object(editor.LocalSpeech, "provenance", return_value={"model": "fixture"}),
+                  patch.object(editor.LocalSpeech, "from_video", read_existing),
+                  patch.object(editor, "create_editor", return_value=FakeEditor()),
                   patch.object(media, "cloud_window", side_effect=lambda src, lo, hi, dst, **kw: dst.touch())):
                 job.analyze()
             result = job.read()
-            self.assertEqual(result["finalists"], 2)
+            self.assertEqual(result["finalists"], len(editor.window_ranges(3600)))
             self.assertEqual(len(result["clips"]), 1)
             clip = result["clips"][0]
             self.assertEqual(clip["score"], 72)
@@ -89,7 +95,7 @@ class EditorChecks(unittest.TestCase):
                              "videoOffsetSeconds": end, "viewCount": views}}
         found = seeds([clip("other", 100, 5000), clip("vod", 25092, 30),
                        clip("vod", 25089, 28000)], "vod", 52102)
-        self.assertEqual([(s["start"], s["end"]) for s in found], [(25054, 25089)])
+        self.assertEqual([(s["start"], s["end"]) for s in found], [(25054, 25089), (25057, 25092)])
 
     def test_live_chat_spike_needs_distinct_viewers(self):
         from pipeline.twitch_live import ChatPulse, channel_name
@@ -270,11 +276,15 @@ class WorkflowChecks(unittest.TestCase):
                     pass
 
             class FakeSpeech:
-                def from_video(self, path, work, has_audio, vad_filter=True):
-                    return [{"start": 1.3, "end": 2, "text": "Go!"}] if has_audio else []
+                def provenance(self, language, vad_filter):
+                    return {"model": "fixture", "language": language, "vad": vad_filter}
+
+                def from_video(self, path, work, has_audio, vad_filter=True, **kwargs):
+                    return [{"start": 1.3, "end": 2, "text": "Go!"},
+                            {"start": 8.5, "end": 10, "text": "Wait!"}] if has_audio else []
 
                 def read(self, path, language, vad_filter=True):
-                    return []  # Also verifies timed phrase captions on ambiguous word alignment.
+                    return [{"words": [{"word": calls["fish"][-1][1], "start": .05, "end": .75}]}]
 
             jobs = Jobs(root / "jobs", root / "output")
             with (patch.object(editor, "GeminiEditor", FakeGemini),
@@ -317,6 +327,10 @@ class WorkflowChecks(unittest.TestCase):
                 job = wait_for("review")
                 self.assertEqual((calls["scan"], calls["refine"]), (1, 2))
                 self.assertEqual(len(job["clips"]), 1)
+                trace_response = client.get(path + "/highlights")
+                self.assertEqual(trace_response.status_code, 200)
+                trace_rows = [json.loads(line) for line in trace_response.text.splitlines()]
+                self.assertEqual(trace_rows[-1]["selected"], 1)
                 clip_id = job["clips"][0]["id"]
                 sample = client.get(f"{path}/media/{clip_id}/reference", headers={"Range": "bytes=0-100"})
                 self.assertEqual((sample.status_code, len(sample.content)), (206, 101))
@@ -362,7 +376,7 @@ class WorkflowChecks(unittest.TestCase):
                 # The advertising box is centered. The outside pixels must freeze independently.
                 raw = root / "frame.raw"
                 media.ffmpeg("-ss", str(at), "-i", str(final), "-an", "-frames:v", "1",
-                             "-vf", "crop=90:400:0:920,format=gray", "-f", "rawvideo", str(raw))
+                             "-vf", "crop=90:180:230:1660,format=gray", "-f", "rawvideo", str(raw))
                 return np.frombuffer(raw.read_bytes(), dtype=np.uint8).astype(np.int16)
 
             self.assertLess(np.abs(frame(5.2) - frame(6.1)).mean(), 0.5)

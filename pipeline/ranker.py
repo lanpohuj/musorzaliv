@@ -343,7 +343,7 @@ def select_top(
     top_n: int,
     min_score: float = 0.0,
     max_overlap: float = 0.4,
-    max_per_source_unit: int = 3,
+    max_per_source_unit: Optional[int] = 3,
 ) -> List[Dict[str, Any]]:
     """
     Сортування за total + жадібний відбір:
@@ -360,7 +360,7 @@ def select_top(
             continue
         if c["source"] == "unit" and c["parts_total"] > 1:
             key = (c["first_idx"], c["last_idx"])
-            if unit_parts_count.get(key, 0) >= max_per_source_unit:
+            if max_per_source_unit is not None and unit_parts_count.get(key, 0) >= max_per_source_unit:
                 continue
         if any(_time_overlap(c, s) > max_overlap for s in selected):
             continue
@@ -368,7 +368,7 @@ def select_top(
         if c["source"] == "unit" and c["parts_total"] > 1:
             key = (c["first_idx"], c["last_idx"])
             unit_parts_count[key] = unit_parts_count.get(key, 0) + 1
-        if len(selected) >= top_n:
+        if top_n > 0 and len(selected) >= top_n:
             break
 
     selected.sort(key=lambda c: c["start"])

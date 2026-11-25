@@ -22,6 +22,8 @@ from pydantic import BaseModel, Field, FiniteFloat
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
 
+from .overlay import DEFAULT_MODE, OverlayMode, clean_title
+from . import analysis_plan
 from . import twitch_editor as editor
 from . import twitch_media as media
 from .twitch_workflow import BUSY, CLIP_ID, Jobs, ROOT
@@ -33,7 +35,19 @@ FILENAME = {
 }
 
 
+class TitleSettings(BaseModel):
+    font_size: int = Field(default=62, ge=26, le=76)
+    top_margin: int = Field(default=210, ge=140, le=450)
+    outline_width: FiniteFloat = Field(default=7, ge=0, le=12)
+    font_color: str = Field(default="&H00FFFFFF", pattern=r"^&H[0-9A-Fa-f]{8}$")
+    outline_color: str = Field(default="&H00000000", pattern=r"^&H[0-9A-Fa-f]{8}$")
+    duration: FiniteFloat = Field(default=4, ge=.1, le=15)
+    animation: bool = True
+
+
 class NewJob(BaseModel):
+    overlay_mode: OverlayMode = DEFAULT_MODE
+    dubbing: bool = False
     url: str = Field(default="", max_length=600)
     label: str = Field(default="Локальное видео", max_length=180)
 
@@ -57,6 +71,8 @@ class TurnEdit(BaseModel):
 
 
 class ClipEdit(BaseModel):
+    overlay_title: str | None = Field(default=None, max_length=90)
+    regenerate_title: bool = False
     id: str
     selected: bool
     start: FiniteFloat
@@ -65,13 +81,18 @@ class ClipEdit(BaseModel):
     camera_box: list[FiniteFloat] | None = Field(default=None, max_length=4)
     ad_enabled: bool = True
     ad_at: FiniteFloat | None = None
-    turns: list[TurnEdit] | None = Field(default=None, max_length=55)
+    speech_reviewed: bool = False
+    turns: list[TurnEdit] | None = None
 
 
 class Action(BaseModel):
-    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back"]
+    analysis_quality: analysis_plan.Quality | None = None
+    overlay_mode: OverlayMode | None = None
+    title_settings: TitleSettings | None = None
+    dubbing: bool | None = None
+    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause"]
     voices: Voices | None = None
-    clips: list[ClipEdit] | None = Field(default=None, max_length=editor.TOP_CLIPS)
+    clips: list[ClipEdit] | None = None
 
 
 def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
@@ -84,14 +105,14 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
         edit = by_id[original["id"]]
         lo, hi = round(edit.start, 3), round(edit.end, 3)
         if not (max(0, original["reference_start"] - .001) <= lo < hi <= original["reference_end"] + .001
-                and lo <= original["peak"] <= hi and 1 <= hi - lo <= 60):
+                and lo <= original["peak"] <= hi and 1 <= hi - lo <= 95):
             raise media.EditError(f"Проверьте границы клипа «{original['title']}». "
                                   "Пик должен оставаться внутри выбранного фрагмента.")
         changed = (lo, hi) != (original["start"], original["end"])
         box = media.camera_box(edit.camera_box or []) if edit.camera_mode == "manual" else None
         clip = {**original, "selected": edit.selected, "start": lo, "end": hi,
                 "camera_box": box, "camera_mode": edit.camera_mode, "ad_at": edit.ad_at,
-                "ad_enabled": edit.ad_enabled}
+                "ad_enabled": edit.ad_enabled, "speech_reviewed": edit.speech_reviewed and not changed}
         if not changed and edit.ad_at is not None and not 0 < media.frames(edit.ad_at) < media.frames(hi - lo):
             raise media.EditError(f"Рекламная пауза должна быть внутри клипа «{clip['title']}».")
         if changed:
@@ -103,7 +124,8 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
             for turn, update in zip(original["turns"], edit.turns):
                 start, end = round(update.start, 3), round(update.end, 3)
                 if (not 0 <= start < end <= hi - lo + .001 or end - start < 0.17
-                        or (updated and start < updated[-1]["end"]) or not update.russian.strip()):
+                        or (action == "preview" and edit.selected and updated and start < updated[-1]["end"])
+                        or not update.russian.strip()):
                     raise media.EditError(f"Проверьте текст и границы реплик клипа «{clip['title']}».")
                 text = update.russian.strip()
                 if "[" in text or "]" in text:
@@ -111,13 +133,33 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
                 updated.append({**turn, "start": start, "end": min(end, hi - lo),
                                 "role": update.role, "russian": text})
             clip["turns"] = updated
+        if changed:
+            clip.pop("overlay_title", None)
+        if edit.overlay_title is not None:
+            text = clean_title(edit.overlay_title)
+            previous = original.get("overlay_title") or {}
+            if text and (changed or text != previous.get("text")):
+                clip["overlay_title"] = {**previous, "text": text, "bounds": [lo, hi], "origin": "manual",
+                                         "reason": "Выбрано редактором"}
+            elif not text:
+                clip.pop("overlay_title", None)
+        if edit.regenerate_title:
+            clip["regenerate_title"] = True
+        elif edit.overlay_title is not None:
+            clip.pop("regenerate_title", None)
         result.append(clip)
     selected = [clip for clip in result if clip["selected"]]
     if not selected:
         raise media.EditError("Выберите хотя бы один клип.")
-    if action == "preview" and any(not clip["scripted"] for clip in selected):
+    if action == "preview" and state.get("dubbing", True) and any(not clip["scripted"] for clip in selected):
         raise media.EditError("Сначала подготовьте перевод для всех выбранных клипов и новых границ.")
     return result
+
+
+def fish_price():
+    model = os.environ.get("TWITCH_FISH_MODEL", editor.FISH_MODEL)
+    rates = {"s2.1-pro": 15., "s2.1-pro-free": 0., "s2-pro": 15.}
+    return {"model": model, "usd_per_million_utf8_bytes": rates.get(model)}
 
 
 def create_app(jobs: Jobs | None = None) -> FastAPI:
@@ -165,7 +207,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         provider, model, ready = editor.analysis_config()
         return JSONResponse({
             "token": token, "analysis": {"provider": provider, "model": model, "ready": ready},
-            "fish": bool(os.environ.get("FISH_API_KEY")), "jobs": manager.all(),
+            "fish": bool(os.environ.get("FISH_API_KEY")),
+            "fish_price": fish_price(),
+            "jobs": manager.all(),
         }, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/jobs", dependencies=write)
@@ -174,8 +218,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         if channel:
             if not editor.analysis_config()[2]:
                 raise media.EditError("Для анализа эфира настройте провайдера.")
-            return live.start(channel)
-        job = manager.create(options.url.strip(), Path(options.label).name)
+            return live.start(channel, overlay_mode=options.overlay_mode, dubbing=options.dubbing)
+        job = manager.create(options.url.strip(), Path(options.label).name,
+                             overlay_mode=options.overlay_mode, dubbing=options.dubbing)
         return manager.start(job, "load") if options.url.strip() else job.read()
 
     @app.post("/api/jobs/{job_id}/rescan", dependencies=write)
@@ -194,7 +239,26 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         state = manager.get(job_id).read()
         if state["status"] == "source_ready":
             state["estimate"] = editor.estimate(state["source_info"]["duration"], twitch_vod=bool(state["vod"]))
+        if state.get("source_info"):
+            provider, model, _ = editor.analysis_config()
+            duration = state["source_info"]["duration"]
+            state["analysis_estimates"] = {
+                name: analysis_plan.analysis_estimate(duration, name, provider, model, len(editor.window_ranges(duration)))
+                for name in analysis_plan.PROFILES
+            }
+        state["pause_requested"] = state["status"] == "analyzing" and manager.get(job_id).pause_marker.exists()
+        state["fish_price"] = fish_price()
         return JSONResponse(state, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/jobs/{job_id}/highlights")
+    def highlight_log(job_id: str, batch: str | None = None):
+        job = manager.get(job_id)
+        state = job.read()
+        name = (state.get("batches_stats", {}).get(batch, {}).get("highlight_trace")
+                if batch is not None else state.get("highlight_trace"))
+        if not name or Path(name).name != name or not (job.folder / name).is_file():
+            raise HTTPException(404)
+        return FileResponse(job.folder / name, media_type="application/x-ndjson", filename=name)
 
     @app.put("/api/jobs/{job_id}/asset/{kind}", dependencies=write)
     async def upload(job_id: str, kind: Literal["source", "ad"], request: Request, name: str = Query(max_length=200)):
@@ -263,26 +327,45 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         with manager.lock:
             state = job.read()
             action = options.action
+            if action == "pause":
+                return manager.pause_analysis(job)
             if action == "back":
                 if state["status"] != "failed" or state.get("operation") == "export" or job_id in manager.uploading:
                     raise media.EditError("Вернуться с этого этапа сейчас нельзя.")
                 return job.update(status=state["previous"], error=None)
             changes = {}
-            if action in {"analyze", "script", "preview"} and options.voices:
+            if action == "analyze" and options.analysis_quality:
+                changes["analysis_quality"] = options.analysis_quality
+            if action in {"analyze", "script", "preview"}:
+                if options.overlay_mode:
+                    changes["overlay_mode"] = options.overlay_mode
+                if options.title_settings:
+                    changes["title_settings"] = options.title_settings.model_dump()
+                if options.dubbing is not None:
+                    changes["dubbing"] = options.dubbing
+            if action == "script" and options.dubbing is None:
+                changes["dubbing"] = True
+            if action in {"analyze", "script", "preview"} and options.voices and any(options.voices.model_dump().values()):
                 changes["voices"] = options.voices.checked()
-            if action == "analyze":
-                if not changes.get("voices"):
-                    raise media.EditError("Выберите голоса для стримера и собеседников.")
+            if action in {"analyze", "more"}:
                 provider, _, ready = editor.analysis_config()
                 if not ready:
                     key = "RIVER_API_KEY" if provider == "River" else "GEMINI_API_KEY"
                     raise media.EditError(f"Задайте {key} и перезапустите приложение.")
-                if not os.environ.get("FISH_API_KEY"):
-                    raise media.EditError("Задайте FISH_API_KEY и перезапустите приложение.")
+            dubbing = changes.get("dubbing", state.get("dubbing", True))
+            if action == "script" and not dubbing:
+                raise media.EditError("Включите русский дубляж, чтобы подготовить перевод.")
             if action in {"script", "preview"}:
                 if options.clips is None:
                     raise media.EditError("Выберите клипы в списке.")
-                changes["clips"] = edited_clips(state, options.clips, action)
+                changes["clips"] = edited_clips({**state, **changes}, options.clips, action)
+                needs_voice = action == "preview" and dubbing and any(
+                    clip["selected"] and clip["turns"] and not clip.get("dub_original") for clip in changes["clips"])
+                if needs_voice:
+                    if not (changes.get("voices") or state.get("voices")):
+                        raise media.EditError("Выберите голоса для стримера и собеседников.")
+                    if not os.environ.get("FISH_API_KEY"):
+                        raise media.EditError("Задайте FISH_API_KEY и перезапустите приложение.")
             return manager.start(job, action, changes=changes)
 
     @app.get("/api/voices")
@@ -321,13 +404,19 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         return FileResponse(path, media_type="image/jpeg")
 
     @app.get("/api/jobs/{job_id}/media/{clip_id}/{kind}")
-    def clip_media(job_id: str, clip_id: str, kind: Literal["reference", "preview"]):
+    def clip_media(job_id: str, clip_id: str, kind: Literal["reference", "preview"], v: str | None = None):
         if not CLIP_ID.fullmatch(clip_id):
             raise HTTPException(404)
         name, mime = FILENAME[kind]
         job = manager.get(job_id)
         path = job.folder / clip_id / name
-        if not path.is_file() or clip_id not in {clip["id"] for clip in job.read()["clips"]}:
+        state = job.read()
+        clip = next((entry for entry in state["clips"] if entry["id"] == clip_id), None)
+        if not path.is_file() or clip is None:
+            raise HTTPException(404)
+        if kind == "preview" and (state["status"] not in {"preview", "done"}
+                                  or clip.get("preview_key") != job.preview_identity(state, clip)
+                                  or (v is not None and v != clip.get("preview_key"))):
             raise HTTPException(404)
         return FileResponse(path, media_type=mime, headers={"Cache-Control": "no-cache"})
 

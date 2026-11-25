@@ -10,11 +10,13 @@ import sys
 import json
 import argparse
 import threading
+import hashlib
 import glob
 import time
 import shutil
 import yaml
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 # Add project root to sys.path
 BASE_DIR = Path(__file__).resolve().parent
@@ -46,12 +48,14 @@ try:
 except ImportError:
     pass
 
+from pipeline.speech_integrity import source_hash, write_json
 from pipeline.transcriber import Transcriber, extract_audio, get_video_duration
 from pipeline.segmenter import Segmenter
 from pipeline.analyzer import ContextAnalyzer
 from pipeline.analyzer_qwen import QwenAnalyzer
 from pipeline.banner import create_or_get_banner
 from pipeline.subtitles import SubtitleGenerator
+from pipeline.overlay import MODES, TITLE_PROMPT, legacy_layers, title_result
 from pipeline.renderer import Renderer
 from pipeline.metadata import generate_clip_metadata
 from pipeline.downloader import fetch_channel_videos
@@ -173,7 +177,8 @@ subtitles:
   
   hook_overlay:
     enabled: true
-    duration: 3.5                 # 0.0 - 3.5 секунди
+    duration: 4.0
+    animation: true                 # 0.0 - 3.5 секунди
     font_size: 66
     font_color: "&H0000FFFF"      # Яскраво-жовтий текст
     outline_color: "&H00000000"   # Товста чорна обводка
@@ -196,7 +201,7 @@ ranking:
   enabled: true
   llm_model: "qwen2.5:7b"         # краще розуміння; авто-пул, відкат на analysis.llm_model
   auto_pull: true
-  top_n: 8                        # скільки кліпів віддавати на рендер
+  top_n: 0                        # скільки кліпів віддавати на рендер
   rerank_top: 20                  # скільки фіналістів показувати Qwen
   min_total_score: 35.0           # відсік слабких кандидатів (0-100)
   review_clips: true              # огляд кліпів перед рендером
@@ -257,6 +262,47 @@ def load_config(config_path: str = "config.yaml") -> dict:
     return {}
 
 
+def studio_clips(video_file, temp_dir, segments, *, generate_titles=False):
+    from dataclasses import asdict
+    from dotenv import load_dotenv
+    from pipeline import twitch_editor, twitch_media
+    from pipeline.twitch_workflow import Jobs
+
+    load_dotenv(BASE_DIR / ".env", interpolate=False)
+    jobs = Jobs(Path(temp_dir) / "visual-review", Path(temp_dir))
+    job = jobs.create("", video_file.name)
+    linked = job.folder / ("source" + video_file.suffix)
+    linked.symlink_to(video_file.resolve())
+    job.update(source=linked.name, source_info=asdict(twitch_media.probe(linked)))
+    job.analyze(source_transcript=segments)
+    state = job.read()
+    print(f"[*] Журнал отбора: {job.folder / state['highlight_trace']}")
+    clips = []
+    used = set()
+    model = twitch_editor.create_editor() if generate_titles and state["clips"] else None
+    try:
+        for i, item in enumerate(state["clips"], 1):
+            start, end = item["start"], item["end"]
+            rows = [row for row in segments if row["start"] < end and row["end"] > start]
+            words = [w for row in rows for w in row.get("words", []) if start <= w["start"] < end]
+            clip = dict(index=i, start=start, end=end, duration=end-start, title=f"moment_{i:03d}",
+                        hook_title=item["title"], viral_reason=item["reason"], words=words, segments=rows,
+                        text=" ".join(row["text"] for row in rows), score_breakdown={"total": item["score"]},
+                        candidate_id=item["candidate_id"],
+                        editorial_evidence={"opening": item["reason"], "payoff": item["evidence"]})
+            if model:
+                transcript = [dict(text=row["text"], start=max(0, row["start"]-start),
+                                   end=min(end, row["end"])-start) for row in rows]
+                title = job._overlay_title(item, model, transcript, job.folder / item["id"], used)
+                clip.update(hook_title=title["text"], overlay_title=title)
+                used.add(title["text"].casefold())
+            clips.append(clip)
+    finally:
+        if model:
+            model.close()
+    return clips
+
+
 def analyze_video(
     video_path: str,
     config: dict,
@@ -278,38 +324,42 @@ def analyze_video(
     temp_dir = config.get("paths", {}).get("temp_dir", "temp")
     os.makedirs(temp_dir, exist_ok=True)
 
-    # Step 1: Extract Audio
-    audio_path = os.path.join(temp_dir, f"{video_file.stem}_audio.wav")
-    print(f"[*] Видобування аудіодоріжки...")
-    extract_audio(str(video_file), audio_path)
-
-    # Step 2: Whisper Local Transcription (з кешем: повторний запуск — миттєво)
-    segments_cache = os.path.join(temp_dir, f"{video_file.stem}_segments.json")
+    # Validate the source and ASR configuration before extracting audio.
+    provenance = transcriber.provenance(transcriber.language, True)
+    source_id = source_hash(video_file)
+    key = hashlib.sha256(json.dumps([source_id, provenance], sort_keys=True).encode()).hexdigest()
+    segments_cache = Path(temp_dir) / f"segments-{key}.json"
     segments = None
-    if os.path.exists(segments_cache) and os.path.getmtime(segments_cache) > os.path.getmtime(str(video_file)):
+    if segments_cache.exists():
         try:
-            with open(segments_cache, "r", encoding="utf-8") as f:
-                segments = json.load(f).get("segments")
-            if segments:
-                print(f"[✓] Транскрипт взято з кешу ({len(segments)} сегментів) — Whisper пропущено")
-        except Exception:
-            segments = None
-
-    if segments is None:
-        print(f"[*] Локальна транскрибація через Whisper (прогрес у логах)...")
-        t0 = time.time()
-        segments, audio_dur, lang = transcriber.transcribe(audio_path)
-        t_whisper = time.time() - t0
-        print(f"[✓] Транскрибовано за {t_whisper:.2f} сек. Виявлена мова: {lang.upper()}, знайдено {len(segments)} сегментів мови.")
-        try:
-            with open(segments_cache, "w", encoding="utf-8") as f:
-                json.dump({"segments": segments}, f, ensure_ascii=False)
-        except Exception:
+            segments = json.loads(segments_cache.read_text())["segments"]
+        except (ValueError, KeyError):
             pass
+    visual_review = config.get("ranking", {}).get("visual_review", False)
+    if visual_review and segments is None:
+        from pipeline.twitch_media import probe
+        if not probe(video_file).audio:
+            segments = []
+    if segments is None:
+        with TemporaryDirectory(dir=temp_dir) as work:
+            audio_path = os.path.join(work, "source.wav")
+            extract_audio(str(video_file), audio_path)
+            segments, _, lang = transcriber.transcribe(audio_path)
+        write_json(segments_cache, {"segments": segments, "language": lang, "asr": provenance})
+
+    if visual_review:
+        return studio_clips(video_file, temp_dir, segments, generate_titles=legacy_layers(config)[1]), duration
 
     # Step 3: Ranked clip selection (labeling → candidates → scoring → rerank)
     print(f"[*] Ранжований відбір моментів (розмітка → кандидати → скоринг)...")
-    raw_clips = segmenter.find_clips(segments, duration, cache_key=video_file.stem)
+    from pipeline.highlight_trace import SelectionTrace
+    trace = SelectionTrace(Path(temp_dir), source_id, duration, "cli")
+    print(f"[*] Журнал отбора: {trace.path}")
+    analyzer = getattr(segmenter.analyzer, "qwen", None)
+    if analyzer is not None:
+        analyzer.trace = trace
+    segmenter.trace = trace
+    raw_clips = segmenter.find_clips(segments, duration, cache_key=key)
 
     # Automated check: duration bounds з конфігу (жодних зашитих 28с/12с)
     clips_cfg = config.get("clips", {})
@@ -327,7 +377,11 @@ def analyze_video(
             dur = max_dur_cfg
         if dur >= floor_cfg:
             clips.append(c)
+            trace.record("final", "selected", candidate_id=c.get("candidate_id", str(c["index"])),
+                         start=c["start"], end=c["end"], reason=c.get("viral_reason", "local selection"))
         else:
+            trace.record("bounds", "rejected", candidate_id=c.get("candidate_id", str(c.get("index"))),
+                         start=c["start"], end=c["end"], reason="below configured minimum duration")
             print(f"[⚠️] Відкинуто занадто короткий кліп ({dur:.1f}с < {floor_cfg:.0f}с).")
 
     print(f"[✓] Відібрано {len(clips)} кліпів ({floor_cfg:.0f}-{max_dur_cfg:.0f}с, довжину диктує контекст):")
@@ -337,13 +391,7 @@ def analyze_video(
         score_str = f" | Бал: {c.get('score_breakdown', {}).get('total', '?')}" if c.get("score_breakdown") else ""
         print(f"    • Кліп #{c['index']:02d}: [{c['start']:.1f}s -> {c['end']:.1f}s] ({c['duration']:.1f}с){hook_str}{score_str}")
 
-    # Cleanup audio (render_clips перечитує відео напряму)
-    if os.path.exists(audio_path):
-        try:
-            os.remove(audio_path)
-        except Exception:
-            pass
-
+    trace.record("run", "complete", selected=len(clips))
     return clips, duration
 
 
@@ -448,9 +496,10 @@ def render_clips(
 
         # Subtitles generation (standard or split for mid-roll)
         clip_speed = renderer.get_clip_speed(c)
-        ass_path = os.path.join(temp_dir, f"{video_file.stem}_clip_{c['index']:02d}.ass")
-        ass_p1 = os.path.join(temp_dir, f"{video_file.stem}_clip_{c['index']:02d}_p1.ass")
-        ass_p2 = os.path.join(temp_dir, f"{video_file.stem}_clip_{c['index']:02d}_p2.ass")
+        ass_dir = TemporaryDirectory(dir=temp_dir, prefix="clip-ass-")
+        ass_path = os.path.join(ass_dir.name, "overlay.ass")
+        ass_p1 = os.path.join(ass_dir.name, "before.ass")
+        ass_p2 = os.path.join(ass_dir.name, "after.ass")
 
         sub_file = None
         sub_split = None
@@ -491,10 +540,7 @@ def render_clips(
             _p(f"    [✗] Кліп #{c['index']}: {e}")
             return None
         finally:
-            for p in [ass_path, ass_p1, ass_p2]:
-                if os.path.exists(p):
-                    try: os.remove(p)
-                    except: pass
+            ass_dir.cleanup()
 
     if render_workers <= 1 or len(clips) <= 1:
         for c in clips:
@@ -513,6 +559,39 @@ def render_clips(
     return created_clips
 
 
+def prepare_clip_title(clip, analyzer, used=()):
+    qwen = getattr(analyzer, "qwen", None)
+    payload = None
+    if qwen and qwen.is_available():
+        context = {key: clip.get(key) for key in ("text", "hook_title", "viral_reason", "editorial_evidence")}
+        context["exclude"] = list(used)
+        raw = qwen._call_qwen(TITLE_PROMPT, json.dumps(context, ensure_ascii=False))
+        if raw:
+            try:
+                payload = json.loads(re.sub(r"^```(?:json)?\s*|```\s*$", "", raw.strip(), flags=re.MULTILINE))
+            except ValueError:
+                pass
+    evidence = clip.get("editorial_evidence", {}).get("opening") or clip.get("text", "").split(".")[0]
+    result = title_result(payload, evidence, used=used, start=clip["start"])
+    clip["hook_title"] = result["text"]
+    clip["overlay_title"] = result
+
+
+def prepare_clip_overlays(clips, config, analyzer):
+    used = set()
+    for clip in clips:
+        if config.get("overlay_mode"):
+            clip["overlay_mode"] = config["overlay_mode"]
+        elif legacy_layers(config) == (True, False):
+            clip["overlay_mode"] = "subtitles_only"
+        elif legacy_layers(config) == (True, True):
+            clip["overlay_mode"] = "subtitles_and_title"
+        if legacy_layers(config, clip.get("overlay_mode"))[1]:
+            if not clip.get("overlay_title"):
+                prepare_clip_title(clip, analyzer, used)
+            used.add(clip["hook_title"].casefold())
+
+
 def process_video(
     video_path: str,
     config: dict,
@@ -527,10 +606,18 @@ def process_video(
     video_file = Path(video_path)
 
     clips, duration = analyze_video(video_path, config, transcriber, segmenter)
+    prepare_clip_overlays(clips, config, analyzer)
 
     # Огляд кліпів перед рендером (TUI-екран або консоль)
     if review_callback and clips:
-        reviewed = review_callback(video_file.name, clips, analyzer)
+        def build_preview(clip, output_folder):
+            preview_config = {**config, "paths": {**config.get("paths", {}), "output_dir": str(output_folder)}}
+            return render_clips(video_path, preview_config, [clip], sub_generator, renderer, banner_img, analyzer)
+
+        if getattr(review_callback, "uses_video_preview", False):
+            reviewed = review_callback(video_file.name, clips, analyzer, build_preview)
+        else:
+            reviewed = review_callback(video_file.name, clips, analyzer)
         clips = reviewed if reviewed is not None else clips
         if not clips:
             print(f"[⚠️] Усі кліпи для {video_file.name} виключено в огляді — пропускаємо рендер.")
@@ -593,7 +680,7 @@ def run_cutter(config: dict = None, input_target: str = None, review_callback=No
 
     transcriber = Transcriber(config)
     analyzer = ContextAnalyzer(config)
-    if analyzer.enabled:
+    if analyzer.enabled and not config.get("ranking", {}).get("visual_review"):
         if analyzer.llm_available():
             print(f"[🧠] Контекст-аналіз: УВІМКНЕНО + локальний LLM ({analyzer.qwen.llm_model})")
         else:
@@ -613,6 +700,7 @@ def run_cutter(config: dict = None, input_target: str = None, review_callback=No
         try:
             if preview_only:
                 clips, _duration = analyze_video(v, config, transcriber, segmenter)
+                prepare_clip_overlays(clips, config, analyzer)
                 print_preview_table(Path(v).name, clips)
                 continue
 
@@ -650,16 +738,21 @@ def main():
     parser.add_argument("--no-promo", action="store_true", help="Вимкнути рекламний ролик (чисті ролики для прогріву акаунтів)")
     parser.add_argument("--archive", action="store_true", help="Автоматично переміщувати оброблені відео в input_videos/archive/")
     parser.add_argument("--no-banner", action="store_true", help="Вимкнути накладання промо-банера")
-    parser.add_argument("--no-subs", action="store_true", help="Вимкнути динамічні субтитри")
+    overlays = parser.add_mutually_exclusive_group()
+    overlays.add_argument("--overlay-mode", choices=MODES)
+    overlays.add_argument("--no-subs", action="store_true", help="Вимкнути динамічні субтитри")
     parser.add_argument("--no-nvenc", action="store_true", help="Вимкнути апаратне кодування NVENC (використовувати CPU)")
     parser.add_argument("--crop", choices=["center_crop", "blur_background"], help="Режим кропу 9:16")
     parser.add_argument("--speed", type=float, help="Швидкість відео (наприклад, 1.04)")
     parser.add_argument("--preview", action="store_true", help="Тільки аналіз + таблиця відібраних кліпів з балами (без рендеру)")
+    parser.add_argument("--visual-review", action="store_true", help="Передать окна видео настроенному провайдеру Studio для визуального отбора (требует requirements-twitch.txt)")
     parser.add_argument("--review", action="store_true", help="Огляд кліпів у консолі перед рендером (виключити невдалі)")
 
     args = parser.parse_args()
 
     config = load_config(args.config)
+    if args.visual_review:
+        config.setdefault("ranking", {})["visual_review"] = True
 
     # CLI overrides
     if args.output:
@@ -673,7 +766,10 @@ def main():
         config.setdefault("promo_midroll", {})["enabled"] = False
     if args.no_banner:
         config.setdefault("banner", {})["enabled"] = False
+    if args.overlay_mode:
+        config["overlay_mode"] = args.overlay_mode
     if args.no_subs:
+        config.pop("overlay_mode", None)
         config.setdefault("subtitles", {})["enabled"] = False
     if args.no_nvenc:
         config.setdefault("video", {})["use_nvenc"] = False
