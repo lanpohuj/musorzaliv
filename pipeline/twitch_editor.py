@@ -500,8 +500,36 @@ def retry_delay(error, attempt: int) -> float:
         return float(2 ** attempt)
 
 
+def river_request_id(response):
+    if response is None:
+        return None
+    value = response.headers.get("x-river-request-id", "")
+    return value if re.fullmatch(r"[a-zA-Z0-9_.:-]{1,120}", value) else None
+
+
+def river_retry_delay(response, attempt):
+    from datetime import datetime, timezone
+    from email.utils import parsedate_to_datetime
+    from random import uniform
+
+    value = response.headers.get("Retry-After") if response is not None else None
+    if value is None:
+        return 2 ** attempt + uniform(.1, .4)
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            delay = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return None
+    # Stop rather than resubmit earlier than instructed by River.
+    if not 0 <= delay <= 15:
+        return None
+    return delay + uniform(.1, .4)
+
+
 def remote_call(name: str, operation, *, usage_from_response=None, endpoint=None, max_attempts=3, retry_read_timeout=True,
-                before_attempt=None):
+                before_attempt=None, river_post=False):
     import httpx
     for attempt in range(max_attempts):
         if before_attempt is not None:
@@ -512,7 +540,8 @@ def remote_call(name: str, operation, *, usage_from_response=None, endpoint=None
             if remote_observer.get() is not None:
                 tokens = usage_from_response(result) if usage_from_response is not None else {}
                 record_remote("ai_attempt", "response", provider=name, endpoint=endpoint, attempt=attempt+1,
-                              elapsed_seconds=round(time.monotonic()-started, 4), **tokens)
+                              elapsed_seconds=round(time.monotonic()-started, 4),
+                              **({"request_id": river_request_id(result)} if river_post else {}), **tokens)
             return result
         except EditError as error:
             record_remote("ai_attempt", "failed", provider=name, endpoint=endpoint, attempt=attempt+1,
@@ -525,17 +554,29 @@ def remote_call(name: str, operation, *, usage_from_response=None, endpoint=None
             retryable = status in {408, 429, 500, 502, 503, 504} or isinstance(error, httpx.TransportError)
             if not retry_read_timeout and isinstance(error, (httpx.ReadTimeout, httpx.WriteTimeout)):
                 retryable = False  # The server may already have executed and billed the request.
-            delay = retry_delay(error, attempt) if retryable and attempt + 1 < max_attempts else None
+            metadata = {}
+            if river_post:
+                request_id = river_request_id(response) or getattr(error, "river_request_id", None)
+                before_dispatch = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+                refused = status in {400, 401, 402, 403, 404, 413, 422, 429} and not request_id
+                retryable = before_dispatch or (status == 429 and refused)
+                metadata = dict(request_id=request_id, safe_rejection=before_dispatch or refused)
+            delay = None
+            if retryable and attempt + 1 < max_attempts:
+                delay = river_retry_delay(response, attempt) if river_post else retry_delay(error, attempt)
             record_remote("ai_attempt", "retry" if delay is not None else "failed", provider=name,
                           endpoint=endpoint, attempt=attempt+1, elapsed_seconds=round(time.monotonic()-started, 4),
-                          http_status=status, error_type=type(error).__name__, backoff_seconds=delay)
+                          http_status=status, error_type=type(error).__name__, backoff_seconds=delay, **metadata)
             if delay is not None:
                 time.sleep(delay)
                 continue
             if status in {401, 403}:
                 raise EditError(f"{name}: проверьте API-ключ, доступ к модели и настройки оплаты.") from error
-            if status == 429:
-                raise EditError(f"{name}: превышена квота. Повторите этап позже.") from error
+            if status == 429 and (not river_post or metadata["safe_rejection"]):
+                raise EditError(f"{name}: превышена квота. Дождитесь сброса лимита или проверьте тариф.") from error
+            if river_post and not metadata["safe_rejection"]:
+                raise EditError(f"{name}: ответ потерян или обработка не подтверждена "
+                                f"({status or type(error).__name__}). Возможна оплата запроса.") from error
             if status == 402:
                 raise EditError(f"{name}: проверьте баланс или тариф.") from error
             if status == 404 and name == "Fish Audio":

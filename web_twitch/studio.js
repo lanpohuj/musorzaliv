@@ -145,11 +145,8 @@ function apply(job, keepDraft = false) {
   const progress = job.progress;
   $("progress").hidden = !progress;
   if (progress) {
-    const stats = Number.isFinite(progress.elapsed_seconds)
-      ? " · " + formatTime(progress.elapsed_seconds) + " · API " + (progress.generation_attempts || 0)
-        + (progress.total ? " · выполнено " + progress.done + "/" + progress.total + ", осталось на этапе " + progress.remaining : "")
-      : "";
-    $("progress-text").textContent = progress.message + stats;
+    const counts = progress.total ? " · " + progress.done + "/" + progress.total : "";
+    $("progress-text").textContent = progress.message + counts + analysisProgress(progress);
     const bar = $("progress").querySelector("progress");
     bar.max = Math.max(1, progress.total);
     if (job.status === "loading" || !progress.total) bar.removeAttribute("value");
@@ -159,6 +156,8 @@ function apply(job, keepDraft = false) {
   const reserve = job.analysis_remaining || {};
   note.textContent = job.error || job.live_summary || (job.status === "review" && (reserve.candidates || reserve.windows)
     ? `В резерве ${reserve.candidates || 0} кандидатов и ${reserve.windows || 0} визуальных окон.` : "");
+  if (["failed", "paused", "review"].includes(job.status) && job.analysis_stats)
+    note.textContent = [note.textContent, analysisProgress(job.analysis_stats).replace(/^ · /, "")].filter(Boolean).join(" · ");
   note.hidden = !note.textContent;
   const setup = $("setup");
   setup.hidden = !job.source_info || active.has(job.status) || job.status === "done" || job.status === "failed";
@@ -277,8 +276,19 @@ function renderDubbing() {
       + (rate == null ? " · уточните тариф модели" : ` · ≈ $${(bytes*rate/1e6).toFixed(4)} без повторов`);
 }
 
-function confirmAnalysis(label, run) {
-  const note = analysisNote();
+function analysisProgress(stats) {
+  if (!Number.isFinite(stats?.elapsed_seconds)) return "";
+  const cost = stats.priced_responses ? " · River ≈ $" + stats.estimated_usd.toFixed(3) : "";
+  return " · " + formatTime(stats.elapsed_seconds)
+    + " · уникальных событий " + (stats.unique_candidates || 0)
+    + " · проверено глубоко " + (stats.deep_checked || 0)
+    + " · запросы River " + (stats.river_requests || 0)
+    + " · повторы " + ((stats.transport_retries || 0) + (stats.schema_retries || 0))
+    + " · таймауты " + (stats.timeouts || 0)
+    + " · сохранено " + (stats.cache_saved || 0) + ", из кеша " + (stats.cache_hit || 0) + cost;
+}
+
+function confirmAnalysis(label, run, note = analysisNote()) {
   if (!note) return run();
   const panel = element("div", {id: "analysis-confirmation", className: "panel", role: "group"});
   panel.setAttribute("aria-label", "Подтверждение оценки анализа");
@@ -292,7 +302,15 @@ function confirmAnalysis(label, run) {
   confirm.focus();
 }
 
-function action(name, confirmed = false) {
+function action(name, confirmed = false, riverConfirmation = null) {
+  const pending = state.job?.river_uncertain;
+  if (!confirmed && pending && ["analyze", "retry"].includes(name)) {
+    confirmAnalysis("Повторить запрос River", () => action(name, true, pending.token),
+      "River мог списать средства за потерянный ответ. Повтор этой проверки может быть оплачен отдельно. "
+      + "Сохранённые результаты будут взяты из кеша, затем Studio продолжит оставшиеся этапы. "
+      + analysisNote());
+    return;
+  }
   if (!confirmed && ["analyze", "more"].includes(name)) {
     confirmAnalysis(name === "more" ? "Запустить проверку резерва" : "Запустить анализ",
       () => action(name, true));
@@ -302,6 +320,7 @@ function action(name, confirmed = false) {
     if (name === "export" && state.job.previewDirty) throw new Error("Соберите актуальный предпросмотр.");
     const job = await json(route("/action"), { method: "POST", json: {
       action: name,
+      river_confirmation: riverConfirmation,
       analysis_quality: $("analysis-quality").value,
       overlay_mode: $("overlay-mode").value,
       dubbing: $("dubbing").checked,
@@ -375,7 +394,7 @@ function renderActions() {
 }
 
 function actionSignature() {
-  return [$("dubbing").checked, state.job.status, state.job.highlight_trace, Object.keys(state.job.batches_stats || {}).length, state.job.batches?.length, !!state.job.previewDirty,
+  return [$("dubbing").checked, state.job.status, state.job.highlight_trace, state.job.river_uncertain?.token, state.job.pause_requested, Object.keys(state.job.batches_stats || {}).length, state.job.batches?.length, !!state.job.previewDirty,
     state.draft.some((clip) => clip.selected && !clip.scripted)].join(":");
 }
 

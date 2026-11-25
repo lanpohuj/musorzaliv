@@ -3,29 +3,55 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+import fcntl
 from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path
 import subprocess
-from threading import BoundedSemaphore
+from tempfile import gettempdir
+from time import monotonic, sleep
 
 import httpx
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ValidationError
 
-from .highlight_trace import record_remote, remote_observer
-from .twitch_editor import CameraReview, EditingModel, SCAN_FPS, DENSE_FPS, remote_call
+from .highlight_trace import record_remote
+from .twitch_editor import CameraReview, EditingModel, SCAN_FPS, DENSE_FPS, remote_call, river_request_id
+from .river_analysis_state import positive_env
 from .twitch_media import EditError, executable, probe
 
 RIVER_URL = "https://api.river.ai/v1"
 RIVER_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
 RIVER_RATES = {RIVER_MODEL: (0.07, 0.37), "Qwen/Qwen3.8-27B-FP8": (0.10, 2.00)}
 RIVER_DENSE_FPS = 3
-_generation_slots = BoundedSemaphore(2)
+RIVER_TIMEOUT_SECONDS = {"TEXT": 45., "SCAN": 120., "REVIEW": 90.}
 BOARD_COLUMNS = 3
 BOARD_ROWS = 4
+
+
+@contextmanager
+def generation_slot(timeout, checkpoint):
+    # Local Studio HTTP, analysis workers and LIVE share two advisory locks.
+    deadline = monotonic() + timeout
+    while True:
+        if checkpoint is not None:
+            checkpoint()
+        for index in range(2):
+            path = Path(gettempdir()) / f"musorzaliv-river-{os.getuid()}-{index}.lock"
+            with path.open("a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                yield
+                return
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise httpx.PoolTimeout("River generation concurrency limit")
+        sleep(min(.15, remaining))
 
 
 def model_name() -> str:
@@ -46,7 +72,7 @@ def _decode(video: Path, *args: str, seek: float | None = None) -> bytes:
     return result.stdout
 
 
-def timestamped_frames(video: Path, fps: float, width: int, height: int, *, start=0., duration=None) -> list[dict]:
+def timestamped_frames(video: Path, fps: float, width: int, height: int, *, start=0., duration=None, counts=None) -> list[dict]:
     span = ["-t", str(duration)] if duration is not None else []
     raw = _decode(video, *span, "-an", "-vf", f"fps={fps}:start_time=0,scale={width}:{height},setsar=1",
                   "-pix_fmt", "rgb24", "-threads", "2", "-f", "rawvideo", seek=start)
@@ -54,6 +80,8 @@ def timestamped_frames(video: Path, fps: float, width: int, height: int, *, star
     count = len(raw) // frame_bytes
     if not count:
         raise EditError("Во фрагменте для River нет читаемых кадров.")
+    if counts is not None:
+        counts.append(count)
     stamp_height = 27
     row_height = height + stamp_height
     board_count = BOARD_COLUMNS * BOARD_ROWS
@@ -178,7 +206,7 @@ class RiverEditor(EditingModel):
         if not key:
             raise EditError("Задайте RIVER_API_KEY, чтобы запустить анализ Twitch через River.")
         self.model = model_name()
-        self.client = httpx.Client(base_url=RIVER_URL + "/", timeout=180,
+        self.client = httpx.Client(base_url=RIVER_URL + "/",
                                    headers={"Authorization": f"Bearer {key}"})
 
     def close(self):
@@ -187,9 +215,11 @@ class RiverEditor(EditingModel):
     def query(self, prompt: str, schema: type[BaseModel], video: Path | None = None,
               *, fps: float = SCAN_FPS, focus=None) -> tuple[BaseModel, dict]:
         content = [{"type": "text", "text": prompt}]
+        counts = []
         if video and schema is CameraReview:
             content[0]["text"] += "\nThe rulers label 0–1000 in the video image, excluding margins."
             content.extend(camera_frames(video, probe(video).duration))
+            counts.append(sum(part["type"] == "image_url" for part in content))
         elif video:
             info = probe(video)
             long_edge = 384 if fps == SCAN_FPS else 448
@@ -206,12 +236,12 @@ class RiverEditor(EditingModel):
                 "identity, or sound effects from still frames. Unknown speaker is valid. "
                 f"Mixed audio level jumps, useful only as cues (seconds): {peaks}."
             )
-            content.extend(timestamped_frames(video, samples_per_second, width, height))
+            content.extend(timestamped_frames(video, samples_per_second, width, height, counts=counts))
             if focus is not None:
                 start, end = max(0, focus-2), min(info.duration, focus+2)
                 if end > start:
                     content.append({"type": "text", "text": "Dense replay around the proposed action. Same timestamp origin."})
-                    content.extend(timestamped_frames(video, fps, width, height, start=start, duration=end-start))
+                    content.extend(timestamped_frames(video, fps, width, height, start=start, duration=end-start, counts=counts))
         payload = {
             "model": self.model,
             "messages": [{"role": "user", "content": content}],
@@ -226,18 +256,31 @@ class RiverEditor(EditingModel):
         elif self.model == "Qwen/Qwen3.8-27B-FP8":
             payload["reasoning_effort"] = "low" if video else "none"
 
+        kind = "TEXT" if video is None else "SCAN" if schema.__name__ == "Scan" and fps == SCAN_FPS else "REVIEW"
+        timeout = httpx.Timeout(
+            connect=positive_env("TWITCH_RIVER_CONNECT_TIMEOUT", 8.),
+            read=positive_env(f"TWITCH_RIVER_{kind}_READ_TIMEOUT", RIVER_TIMEOUT_SECONDS[kind]),
+            write=positive_env("TWITCH_RIVER_WRITE_TIMEOUT", 25.),
+            pool=positive_env("TWITCH_RIVER_POOL_TIMEOUT", 15.),
+        )
+        image_count = sum(part["type"] == "image_url" for part in content)
+        rates = RIVER_RATES.get(self.model)
+
         def request():
-            options = {}
-            if self.limit_analysis_requests and remote_observer.get() is not None:
-                options["timeout"] = httpx.Timeout(90., connect=8., pool=15.)
-            if not _generation_slots.acquire(timeout=30.):
-                raise httpx.PoolTimeout("River generation concurrency limit")
-            try:
-                response = self.client.post("chat/completions", json=payload, **options)
-            finally:
-                _generation_slots.release()
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+            with generation_slot(timeout.pool, self.analysis_checkpoint):
+                # Approximate charge reservation from the measured sheet size and output cap.
+                estimate = None
+                if rates:
+                    text_bytes = sum(len(part["text"].encode()) for part in content if part["type"] == "text")
+                    estimate = ((image_count * 1600 + text_bytes + 1500) * rates[0]
+                                + payload["max_completion_tokens"] * rates[1]) / 1_000_000
+                record_remote("ai_dispatch", "started", method="POST", payload_bytes=len(body),
+                              input_images=image_count, input_frames=sum(counts), projected_usd=estimate or 0.,
+                              read_timeout=timeout.read)
+                response = self.client.post("chat/completions", content=body, timeout=timeout,
+                                            headers={"Content-Type": "application/json"})
             if response.is_error:
-                # Access the status through a generic API exception without rendering response bodies.
                 response.raise_for_status()
             return response
 
@@ -248,13 +291,12 @@ class RiverEditor(EditingModel):
             except (ValueError, TypeError, KeyError, AttributeError):
                 return {}
 
-        record_remote("ai_payload", "ready", input_images=sum(c["type"] == "image_url" for c in content),
-                      requested_fps=fps, focus=focus)
+        record_remote("ai_payload", "ready", input_images=image_count, input_frames=sum(counts),
+                      requested_fps=fps, focus=focus, read_timeout=timeout.read)
         usage = {"input": 0, "output": 0}
         for attempt in range(2):
             response = remote_call(self.provider, request, usage_from_response=reported_usage,
-                                   endpoint="chat_completions", max_attempts=2 if self.limit_analysis_requests else 3,
-                                   retry_read_timeout=not self.limit_analysis_requests,
+                                   endpoint="chat_completions", max_attempts=2, river_post=True,
                                    before_attempt=self.analysis_checkpoint)
             try:
                 data = response.json()
@@ -270,7 +312,7 @@ class RiverEditor(EditingModel):
                 if attempt == 0:
                     content[0]["text"] += "\nReturn the complete JSON object, with no prose outside it."
                     continue
-                request_id = response.headers.get("x-river-request-id")
+                request_id = river_request_id(response)
                 detail = f" Идентификатор River: {request_id}." if request_id else ""
                 raise EditError(f"River вернул неполный ответ. Повторите этап.{detail}") from None
         raise AssertionError("unreachable")

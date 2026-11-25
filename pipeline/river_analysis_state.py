@@ -1,0 +1,135 @@
+"""Persist River dispatches before I/O so a killed worker cannot silently resend them."""
+
+import json
+import math
+import os
+from pathlib import Path
+import re
+from threading import Lock
+from uuid import uuid4
+
+from .twitch_editor import read_json, write_json
+from .twitch_media import EditError
+
+
+class RiverAnalysisStop(EditError):
+    """A paid operation needs a decision before analysis can advance."""
+
+
+class RiverUncertain(RiverAnalysisStop):
+    def __init__(self, pending, error_type=None):
+        self.pending = pending
+        window = pending.get("window")
+        where = f" · {window[0]:g}–{window[1]:g} с исходника" if window else ""
+        reason = f" ({error_type})" if error_type else ""
+        super().__init__(f"River: результат запроса неизвестен{reason}{where}. "
+                         "River мог обработать и списать средства за запрос. "
+                         "Готовые результаты сохранены. Подтвердите повтор только этого запроса.")
+
+
+def positive_env(name, default):
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        value = default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+class RiverAnalysisState:
+    def __init__(self, folder: Path):
+        self.path = folder / "river-analysis.json"
+        self.lock = Lock()
+
+    def _read(self):
+        state = read_json(self.path)
+        if state is not None:
+            return state
+        if self.path.exists():
+            raise RiverAnalysisStop("River: журнал запросов повреждён. Анализ остановлен, чтобы избежать повторного списания.")
+        return {"spent": 0., "pending": {}}
+
+    def pending(self, cache_id):
+        with self.lock:
+            return self._read()["pending"].get(cache_id)
+
+    def latest_uncommitted(self):
+        with self.lock:
+            pending = self._read()["pending"]
+            return next((pending[key] for key in reversed(pending)
+                         if not (self.path.parent / f"ai-{key}.json").is_file()), None)
+
+    def check(self, cache_id, confirmed):
+        pending = self.pending(cache_id)
+        if pending and confirmed != pending["token"]:
+            raise RiverUncertain(pending, pending.get("error_type"))
+
+    def event(self, cache_id, stage, decision, details, metrics):
+        if stage not in {"ai_dispatch", "ai_attempt"}:
+            return
+        with self.lock:
+            state = self._read()
+            pending = state["pending"]
+            if stage == "ai_dispatch":
+                amount = metrics.get("projected_usd", 0.)
+                cap = positive_env("TWITCH_RIVER_JOB_BUDGET_USD", 2.)
+                if state["spent"] + amount > cap:
+                    raise RiverAnalysisStop(f"River: достигнут лимит оценки расходов ${cap:g} для задачи. "
+                                            "Кеш сохранён. Для продолжения увеличьте TWITCH_RIVER_JOB_BUDGET_USD.")
+                state["spent"] += amount
+                window = [details["window_start"], details["window_end"]] if "window_start" in details else None
+                pending[cache_id] = dict(token=uuid4().hex, window=window, operation=details["operation"],
+                                         projected_usd=amount)
+            elif cache_id in pending:
+                if metrics.get("safe_rejection"):
+                    state["spent"] -= pending.pop(cache_id)["projected_usd"]
+                elif decision == "response":
+                    previous = pending[cache_id]["projected_usd"]
+                    state["spent"] += metrics.get("estimated_usd", previous) - previous
+                else:
+                    pending[cache_id].update(error_type=metrics.get("error_type"), request_id=metrics.get("request_id"))
+            else:
+                return
+            state["spent"] = round(max(0., state["spent"]), 8)
+            write_json(self.path, state)
+
+    def complete(self, cache_id):
+        with self.lock:
+            state = self._read()
+            if state["pending"].pop(cache_id, None) is not None:
+                write_json(self.path, state)
+
+    def recover_legacy(self, state, folder):
+        name = state.get("highlight_trace") or ""
+        if not re.fullmatch(r"highlights-[a-f0-9]{32}\.jsonl", name):
+            return
+        with self.lock:
+            book = self._read()
+            if self.path.exists():
+                return
+            path = folder / name
+            if not path.is_file():
+                return
+            requests = {}
+            windows = {}
+            spent = 0.
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    key = row.get("cache_id")
+                    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{20}", key):
+                        continue
+                    if row.get("stage") == "ai_cache" and "window_start" in row:
+                        windows[key] = [row["window_start"], row["window_end"]]
+                    if row.get("stage") == "ai_attempt" and row.get("provider") == "River":
+                        requests[key] = row
+                        spent += row.get("estimated_usd", 0.)
+            for key, row in requests.items():
+                if (row.get("error_type") in {"ReadTimeout", "WriteTimeout", "ReadError", "WriteError", "RemoteProtocolError"}
+                        and not (folder / f"ai-{key}.json").is_file()):
+                    book["pending"].setdefault(key, dict(token=uuid4().hex, window=windows.get(key),
+                                                         operation=row.get("operation"), error_type=row.get("error_type"), projected_usd=0.))
+            book["spent"] = round(book["spent"] + spent, 8)
+            write_json(self.path, book)

@@ -1,0 +1,240 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from pipeline import twitch_editor as editor, twitch_river as river
+from pipeline.highlight_trace import SelectionTrace
+from pipeline.twitch_media import EditError
+from pipeline.twitch_workflow import Jobs
+
+
+class RiverTimeoutTests(unittest.TestCase):
+    def editor(self, handler, url=river.RIVER_URL):
+        with patch.dict("os.environ", {"RIVER_API_KEY": "fixture"}):
+            model = river.RiverEditor()
+        model.close()
+        model.client = httpx.Client(base_url=url, transport=httpx.MockTransport(handler))
+        self.addCleanup(model.close)
+        return model
+
+    @staticmethod
+    def response():
+        return httpx.Response(200, headers={"x-river-request-id": "fixture-id"}, json={
+            "choices": [{"message": {"content": '{"events":[]}'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+        })
+
+    def test_ambiguous_post_never_retries(self):
+        for failure in (httpx.ReadTimeout, httpx.WriteTimeout, httpx.RemoteProtocolError, 500, 503):
+            with self.subTest(failure=failure):
+                requests = []
+
+                def reply(request):
+                    requests.append(request)
+                    if isinstance(failure, int):
+                        return httpx.Response(failure)
+                    raise failure("private data")
+
+                model = self.editor(reply)
+                with patch.object(editor.time, "sleep"), self.assertRaises(EditError):
+                    model.query("fixture", editor.Scan)
+                self.assertEqual(len(requests), 1)
+
+    def test_lost_response_and_cache_survive_restart(self):
+        requests = []
+
+        def reply(request):
+            requests.append(request)
+            if len(requests) == 2:
+                raise httpx.ReadTimeout("private data")
+            return self.response()
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            manager = Jobs(root / "jobs", root / "out")
+            job = manager.create("", "Fixture")
+            model = self.editor(reply)
+            with patch.object(editor, "analysis_config", return_value=("River", river.RIVER_MODEL, True)):
+                first = SelectionTrace(job.folder, "fixture", 10, "studio")
+                call = lambda: model.query("private prompt", editor.Scan)
+                job._cloud_cache(["scan", 1], editor.Scan, call, trace=first)
+                with patch.object(editor.time, "sleep"), self.assertRaises(EditError):
+                    job._cloud_cache(["scan", 2], editor.Scan, call, trace=first)
+                job = manager.get(job.id)
+                again = SelectionTrace(job.folder, "fixture", 10, "studio")
+                job._cloud_cache(["scan", 1], editor.Scan, call, trace=again)
+                with self.assertRaises(EditError):
+                    job._cloud_cache(["scan", 2], editor.Scan, call, trace=again)
+                self.assertEqual(len(requests), 2)
+
+    def test_respects_retry_after_or_stops_without_early_retry(self):
+        for retry_after, expected_requests in (("2", 2), ("60", 1)):
+            with self.subTest(retry_after=retry_after):
+                requests = []
+
+                def reply(request):
+                    requests.append(request)
+                    if len(requests) == 1:
+                        return httpx.Response(429, headers={"Retry-After": retry_after})
+                    return self.response()
+
+                model = self.editor(reply)
+                with patch.object(editor.time, "sleep") as sleep:
+                    if expected_requests == 2:
+                        self.assertEqual(model.query("fixture", editor.Scan)[1], {"input": 10, "output": 2})
+                        self.assertGreaterEqual(sleep.call_args.args[0], 2)
+                    else:
+                        with self.assertRaises(EditError):
+                            model.query("fixture", editor.Scan)
+                self.assertEqual(len(requests), expected_requests)
+
+    def test_real_http_slow_timeout_and_confirmed_studio_resume(self):
+        from dataclasses import asdict
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        from time import monotonic, sleep
+        from fastapi.testclient import TestClient
+
+        from pipeline import twitch_media as media
+        from pipeline.twitch_web import create_app
+
+        calls = []
+
+        class Provider(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                calls.append((self.path, len(body)))
+                sleep(.75 if len(calls) == 1 else .05)
+                payload = RiverTimeoutTests.response().content
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("x-river-request-id", "integration-fixture")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *_):
+                pass
+
+        def wait_for_job(client, path, status):
+            deadline = monotonic() + 15
+            while monotonic() < deadline:
+                result = client.get(path).json()
+                if result["status"] == status:
+                    return result
+                sleep(.03)
+            self.fail(f"expected {status}, got {result}")
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server, TemporaryDirectory() as temp:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                root = Path(temp)
+                manager = Jobs(root / "jobs", root / "out")
+                job = manager.create("", "Fixture", dubbing=False)
+                src = job.folder / "source.mp4"
+                media.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=96x54:rate=10",
+                             "-t", "4", "-c:v", "libx264", str(src))
+                job.update(status="source_ready", source=src.name, source_info=asdict(media.probe(src)))
+                path = f"/api/jobs/{job.id}"
+                url = f"http://127.0.0.1:{server.server_port}/v1"
+                env = {"RIVER_API_KEY": "fixture", "TWITCH_ANALYSIS_PROVIDER": "river",
+                       "TWITCH_RIVER_SCAN_READ_TIMEOUT": ".25"}
+                with patch.dict("os.environ", env), patch.object(river, "RIVER_URL", url):
+                    with TestClient(create_app(manager), base_url="http://localhost") as client:
+                        headers = {"x-twitch-token": client.get("/api/status").json()["token"]}
+                        start = client.post(path + "/action", headers=headers, json={"action": "analyze"})
+                        self.assertEqual(start.json()["status"], "analyzing")
+                        failed = wait_for_job(client, path, "failed")
+                        self.assertIn("ReadTimeout", failed["error"])
+                        self.assertEqual(failed["analysis_stats"]["timeouts"], 1)
+                        self.assertEqual(len(calls), 1)
+
+                    manager = Jobs(root / "jobs", root / "out")
+                    with TestClient(create_app(manager), base_url="http://localhost") as client:
+                        headers = {"x-twitch-token": client.get("/api/status").json()["token"]}
+                        refused = client.post(path + "/action", headers=headers, json={"action": "retry"})
+                        self.assertEqual(refused.status_code, 400)
+                        self.assertEqual(len(calls), 1)
+                        resumed = client.post(path + "/action", headers=headers, json={
+                            "action": "retry", "river_confirmation": failed["river_uncertain"]["token"],
+                        })
+                        self.assertEqual(resumed.json()["status"], "analyzing")
+                        result = wait_for_job(client, path, "review")
+                        rows = [json.loads(line) for line in
+                                (job.folder / result["highlight_trace"]).read_text().splitlines()]
+                        self.assertTrue(any(row.get("request_id") == "integration-fixture" for row in rows))
+                        self.assertTrue(any(row["stage"] == "ai_dispatch" and row["payload_bytes"] == calls[1][1]
+                                            and row["input_frames"] == 8 for row in rows))
+                        self.assertEqual({target for target, _ in calls}, {"/v1/chat/completions"})
+                        self.assertEqual(calls.count(calls[0]), 2)
+                        self.assertTrue(list(job.folder.glob("ai-*.json")))
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+
+    def test_legacy_trace_marks_exact_request_and_preserves_paid_cache(self):
+        from pipeline.river_analysis_state import RiverAnalysisState, RiverUncertain
+
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            name = "highlights-" + "1" * 32 + ".jsonl"
+            cached, timed_out = "a" * 20, "b" * 20
+            (folder / f"ai-{cached}.json").write_text("{}")
+            rows = [
+                dict(stage="ai_attempt", cache_id=cached, provider="River", estimated_usd=.001),
+                dict(stage="ai_cache", cache_id=timed_out, window_start=660., window_end=810),
+                dict(stage="ai_attempt", cache_id=timed_out, provider="River", operation="scan",
+                     error_type="ReadTimeout"),
+            ]
+            (folder / name).write_text("\n".join(json.dumps(row) for row in rows))
+            state = RiverAnalysisState(folder)
+            state.recover_legacy({"highlight_trace": name}, folder)
+            self.assertIsNone(state.pending(cached))
+            with self.assertRaisesRegex(RiverUncertain, "660–810"):
+                state.check(timed_out, None)
+            self.assertEqual(json.loads(state.path.read_text())["spent"], .001)
+            state.recover_legacy({"highlight_trace": name}, folder)
+            self.assertEqual(json.loads(state.path.read_text())["spent"], .001)
+            self.assertEqual((folder / f"ai-{cached}.json").read_text(), "{}")
+
+    def test_persisted_cost_budget_stops_before_post_and_keeps_cache(self):
+        calls = []
+        model = self.editor(lambda request: calls.append(request) or self.response())
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            manager = Jobs(root / "jobs", root / "out")
+            job = manager.create("", "Fixture")
+            pay = lambda: model.query("fixture", editor.Scan)
+            first = SelectionTrace(job.folder, "fixture", 10, "studio")
+            with patch.object(editor, "analysis_config", return_value=("River", river.RIVER_MODEL, True)):
+                job._cloud_cache(["scan", 1], editor.Scan, pay, trace=first)
+                job = manager.get(job.id)
+                with patch.dict("os.environ", {"TWITCH_RIVER_JOB_BUDGET_USD": ".00001"}):
+                    job._cloud_cache(["scan", 1], editor.Scan, pay, trace=first)
+                    with self.assertRaisesRegex(EditError, "лимит оценки расходов"):
+                        job._cloud_cache(["scan", 2], editor.Scan, pay, trace=first)
+                self.assertEqual(len(calls), 1)
+
+    def test_supervisor_time_budget_persists_between_starts(self):
+        from pipeline.twitch_analysis_process import supervise
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            manager = Jobs(root / "jobs", root / "out")
+            job = manager.create("", "Fixture")
+            job.update(status="analyzing")
+            command = lambda _: ["/bin/sleep", "10"]
+            with patch.dict("os.environ", {"TWITCH_ANALYSIS_JOB_SECONDS": ".20"}):
+                supervise(job, command=command, idle_timeout=30)
+                self.assertIn("лимит времени", job.read()["error"])
+                job.update(status="analyzing")
+                supervise(job, command=lambda _: self.fail("worker started after budget was exhausted"))
+                self.assertIn("общий бюджет времени", job.read()["error"])

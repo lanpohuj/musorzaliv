@@ -92,6 +92,7 @@ class Action(BaseModel):
     dubbing: bool | None = None
     action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause"]
     voices: Voices | None = None
+    river_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     clips: list[ClipEdit] | None = None
 
 
@@ -374,7 +375,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                         raise media.EditError("Выберите голоса для стримера и собеседников.")
                     if not os.environ.get("FISH_API_KEY"):
                         raise media.EditError("Задайте FISH_API_KEY и перезапустите приложение.")
-            return manager.start(job, action, changes=changes)
+            return manager.start(job, action, changes=changes, river_confirmation=options.river_confirmation)
 
     @app.get("/api/voices")
     def voices(q: str = Query(default="", max_length=80), page: int = Query(default=1, ge=1, le=100)):

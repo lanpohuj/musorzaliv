@@ -20,6 +20,7 @@ from uuid import uuid4
 from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, title_result
 from . import analysis_plan
 from .highlight_trace import SelectionTrace, remote_observer
+from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain
 from .speech_integrity import attach_source_spans, source_hash, tokens
 from . import twitch_editor as editor
 from . import twitch_media as media
@@ -59,6 +60,7 @@ class Job:
         self.id = folder.name
         self.record = folder / "job.json"
         self.output = output_root / f"twitch-{self.id}"
+        self.river_state = RiverAnalysisState(folder)
 
     def read(self) -> dict:
         data = editor.read_json(self.record)
@@ -108,6 +110,7 @@ class Job:
         cache_id = editor.stable_id([editor.EDITOR_VERSION, (provider, model), key])
         path = self.folder / f"ai-{cache_id}.json"
         cached = editor.read_json(path)
+        paid_analysis = trace is not None and provider == "River"
         if trace is not None:
             operation = key[-1][0] if key[0] == "discovery-v2" else key[0]
             if key[0] == "discovery-v2":
@@ -127,17 +130,37 @@ class Job:
             trace.record("ai_cache", "miss" if cached is None else "hit", cache_id=cache_id,
                          operation=operation, schema=result_type.__name__, **details)
         if cached is not None:
-            return result_type.model_validate(cached["data"]), {"input": 0, "output": 0}
+            result = result_type.model_validate(cached["data"])
+            if paid_analysis:
+                self.river_state.complete(cache_id)
+            return result, {"input": 0, "output": 0}
+        if paid_analysis:
+            self.river_state.check(cache_id, self.read().get("river_retry_confirmation"))
         if trace is None:
             result, usage = create()
         else:
             from .twitch_river import RIVER_RATES
             rates = RIVER_RATES.get(model) if provider == "River" else None
 
+            dispatched = False
+            uncertain_error = None
+
             def observe(stage, decision, **metrics):
+                nonlocal dispatched, uncertain_error
                 if rates and "input_tokens" in metrics and "output_tokens" in metrics:
                     metrics["estimated_usd"] = round(
                         (metrics["input_tokens"] * rates[0] + metrics["output_tokens"] * rates[1]) / 1_000_000, 8)
+                if paid_analysis:
+                    if stage == "ai_dispatch":
+                        self.river_state.event(cache_id, stage, decision, dict(details, operation=operation), metrics)
+                        dispatched = True
+                    elif stage == "ai_attempt" and dispatched:
+                        self.river_state.event(cache_id, stage, decision, details, metrics)
+                        dispatched = False
+                        if decision == "failed" and not metrics.get("safe_rejection"):
+                            uncertain_error = metrics.get("error_type")
+                    elif stage == "ai_response" and not metrics.get("will_retry"):
+                        self.river_state.complete(cache_id)
                 trace.record(stage, decision, cache_id=cache_id, operation=operation,
                              schema=result_type.__name__, model=model, **metrics)
 
@@ -150,10 +173,16 @@ class Job:
             except Exception as error:
                 observe("ai_operation", "failed", elapsed_seconds=round(monotonic()-started, 4),
                         error_type=type(error).__name__)
+                if uncertain_error:
+                    pending = self.river_state.pending(cache_id)
+                    if pending:
+                        raise RiverUncertain(pending, uncertain_error) from error
                 raise
             finally:
                 remote_observer.reset(scope)
         editor.write_json(path, {"data": result.model_dump(), "usage": usage})
+        if paid_analysis:
+            self.river_state.complete(cache_id)
         return result, usage
 
     @property
@@ -185,6 +214,7 @@ class Job:
         events, refined = [], []
         scanned_windows = set()
         scans = 0
+        candidate_count = deep_checked = 0
         raw_proposals = 0
         valid_scan_proposals = 0
         usage = {"input": 0, "output": 0}
@@ -212,6 +242,8 @@ class Job:
                     rows.append(dict(start=max(0, row["start"]-lo), end=min(hi, row["end"])-lo, text=text))
             return rows
 
+        if editor.analysis_config()[0] == "River":
+            self.river_state.recover_legacy(state, self.folder)
         trace = SelectionTrace(self.folder, signature[0], length, "live" if realtime else "studio", state.get("live_origin", 0))
         self.update(highlight_trace=trace.path.name)
         model = editor.create_editor()
@@ -231,11 +263,14 @@ class Job:
                 check_pause()
                 return self._cloud_cache(["discovery-v2", signature, key], result_type, create, trace=trace)
 
+        def analysis_stats():
+            return dict(elapsed_seconds=round(monotonic()-started), unique_candidates=candidate_count,
+                        deep_checked=deep_checked, **trace.request_totals())
+
         def progress(message, done, total):
             check_pause()
             self.update(progress=dict(message=message, done=done, total=total, remaining=max(0, total-done),
-                                      elapsed_seconds=round(monotonic()-started),
-                                      **trace.request_totals()))
+                                      **analysis_stats()))
 
         def collect(tokens):
             for key in usage:
@@ -558,6 +593,8 @@ class Job:
                                                                editor.Nominations, lambda: model.prioritize(signals))
                                 collect(spent)
                                 indices = list(dict.fromkeys(i for i in result.indices if 0 <= i < len(batch)))
+                            except RiverAnalysisStop:
+                                raise
                             except media.EditError:
                                 ranking_available = False
                                 trace.record("preselection", "local_fallback", reason="batch ranking unavailable")
@@ -570,6 +607,7 @@ class Job:
                 editor.write_json(checkpoint_path, checkpoint)
             nominated = [seed for seed in reservation if seed["candidate_id"] not in completed]
             candidate_count = len(pool)
+            deep_checked = len(completed)
             reviewed = len(completed)+len(nominated)
             trace.record("stage_summary", "discovery", scan_operations=scans, distinct_scan_windows=len(scanned_windows),
                          proposed_by_scans=raw_proposals, rejected_by_scan_validation=raw_proposals-valid_scan_proposals,
@@ -595,6 +633,7 @@ class Job:
                         collect(spent)
                         completed[seed["candidate_id"]] = {"item": item, "rejection": rejection}
                         editor.write_json(checkpoint_path, checkpoint)
+                        deep_checked += 1
                         if item is not None:
                             refined.append(item)
             refine_dropped = sum(row["rejection"] == "refine" for row in completed.values())
@@ -607,9 +646,11 @@ class Job:
                 "quality": quality, "pass": pass_number})
             check_pause()
         except AnalysisPaused:
+            self.update(analysis_stats=analysis_stats())
             trace.record("run", "paused", request_totals=trace.request_totals())
             raise
         except Exception as exc:
+            self.update(analysis_stats=analysis_stats())
             trace.record("run", "failed", request_totals=trace.request_totals(), error_type=type(exc).__name__, reason=str(exc) if isinstance(exc, media.EditError) else "analysis interrupted")
             raise
         finally:
@@ -657,6 +698,7 @@ class Job:
         self.update(status="review", clips=clips, contextual_review=contextual_review,
                     analysis_provider=editor.analysis_config()[0], candidates=candidate_count, finalists=reviewed, audience_candidates=len(audience),
                     covered_windows=len(windows), analysis_usage=usage, debug_stats=debug_stats, progress=None,
+                    analysis_stats=analysis_stats(),
                     analysis_quality=quality, analysis_pass=pass_number,
                     analysis_remaining={"candidates": len(analysis_reserve), "windows": dense_deferred})
 
@@ -1074,6 +1116,22 @@ class Jobs:
                 job.update(status="failed", live_pending=False, error="Приложение закрылось во время обработки. "
                                             "Успешные этапы сохранены, нажмите «Повторить этап».", progress=None)
 
+        for entry in self.all(include_pending=True):
+            if entry["status"] not in {"failed", "paused"}:
+                continue
+            job = self.get(entry["id"])
+            state = job.read()
+            if state.get("operation") != "analyze" or state.get("river_uncertain"):
+                continue
+            try:
+                job.river_state.recover_legacy(state, job.folder)
+                pending = job.river_state.latest_uncommitted()
+            except RiverAnalysisStop as error:
+                job.update(status="failed", error=str(error))
+            else:
+                if pending:
+                    job.update(river_uncertain=pending, error=str(RiverUncertain(pending, pending.get("error_type"))))
+
     def get(self, job_id: str) -> Job:
         if not JOB_ID.fullmatch(job_id):
             raise media.EditError("Задача не найдена.")
@@ -1136,7 +1194,7 @@ class Jobs:
             job.pause_marker.touch()
             return dict(job.read(), pause_requested=True)
 
-    def start(self, job: Job, action: str, *, changes: dict | None = None) -> dict:
+    def start(self, job: Job, action: str, *, changes: dict | None = None, river_confirmation=None) -> dict:
         with self.lock:
             state = job.read()
             status = state["status"]
@@ -1163,6 +1221,10 @@ class Jobs:
             if action == "analyze":
                 if not state.get("source_info") or not state.get("source") or not job.source.is_file():
                     raise media.EditError("Исходное видео недоступно. Загрузите файл в новую задачу.")
+                pending = state.get("river_uncertain")
+                if pending and pending["token"] != river_confirmation:
+                    raise RiverUncertain(pending)
+                changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
                 job.pause_marker.unlink(missing_ok=True)
             new_state = job.update(**(changes or {}), status=BUSY[action], operation=action,
                                    previous=status if status != "failed" else state.get("previous"), error=None,
@@ -1182,6 +1244,8 @@ class Jobs:
             operations[action]()
         except AnalysisPaused:
             job.update(status="paused", error=None, progress=None)
+        except RiverUncertain as error:
+            job.update(status="failed", error=str(error), progress=None, river_uncertain=error.pending)
         except media.EditError as error:
             job.update(status="failed", error=str(error), progress=None)
         except Exception as error:

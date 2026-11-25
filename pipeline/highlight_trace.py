@@ -19,10 +19,14 @@ class SelectionTrace:
         line = json.dumps(dict(stage=stage, decision=decision, **details), ensure_ascii=False, allow_nan=False)
         with self.lock, self.path.open("a", encoding="utf-8") as stream:
             stream.write(line + "\n")
-            if stage == "ai_attempt":
+            if stage == "ai_dispatch":
+                self.metrics["river_requests"] += 1
+            elif stage == "ai_attempt":
                 self.metrics["http_attempts"] += 1
                 if details.get("endpoint") in {"chat_completions", "generate_content"}:
                     self.metrics["generation_attempts"] += 1
+                if str(details.get("error_type", "")).endswith("Timeout"):
+                    self.metrics["timeouts"] += 1
                 if decision == "retry":
                     self.metrics["transport_retries"] += 1
                 if "input_tokens" in details:
@@ -32,6 +36,8 @@ class SelectionTrace:
                 if "estimated_usd" in details:
                     self.metrics["priced_responses"] += 1
                     self.metrics["estimated_usd"] += details["estimated_usd"]
+            elif stage == "ai_operation" and decision == "complete":
+                self.metrics["cache_saved"] += 1
             elif stage == "ai_cache":
                 self.metrics[f"cache_{decision}"] += 1
             elif stage == "ai_response" and details.get("will_retry"):

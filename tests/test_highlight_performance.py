@@ -26,7 +26,7 @@ class HighlightPerformanceTests(unittest.TestCase):
                     "choices": [{"message": {"content": content}}],
                     "usage": {"prompt_tokens": tokens, "completion_tokens": 2},
                 })
-            river.client.post.side_effect = [httpx.ReadTimeout("must not appear in trace"),
+            river.client.post.side_effect = [httpx.ConnectTimeout("must not appear in trace"),
                                              response("invalid", 10), response('{"events":[]}', 12)]
             create = lambda: river.query("private prompt", editor.Scan)
             with patch.object(editor.time, "sleep"), patch.object(editor, "analysis_config",
