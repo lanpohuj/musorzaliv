@@ -6,6 +6,7 @@ import argparse
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from hashlib import sha256
+import mimetypes
 import os
 from pathlib import Path
 import secrets
@@ -24,6 +25,7 @@ from typing import Literal
 
 from .overlay import DEFAULT_MODE, OverlayMode, clean_title
 from . import analysis_plan
+from .story_analysis import MAX_STORY_SECONDS, library_from_trace
 from . import twitch_editor as editor
 from . import twitch_media as media
 from .twitch_workflow import BUSY, CLIP_ID, Jobs, ROOT
@@ -96,6 +98,30 @@ class Action(BaseModel):
     clips: list[ClipEdit] | None = None
 
 
+class Curation(BaseModel):
+    action: Literal["save", "restore", "add", "merge", "split"]
+    clips: list[ClipEdit]
+    ids: list[str] = Field(default_factory=list, max_length=2)
+    start: FiniteFloat | None = None
+    end: FiniteFloat | None = None
+    title: str = Field(default="", max_length=110)
+
+
+def curated_clip(state, start, end, title, proposal=None):
+    maximum = state["source_info"]["duration"]
+    if start is None or end is None or not 0 <= start < end <= maximum + .001 or not 1 <= end-start <= MAX_STORY_SECONDS:
+        raise media.EditError(f"Выберите фрагмент исходника длительностью от 1 до {MAX_STORY_SECONDS} с.")
+    start, end = round(start, 3), round(min(end, maximum), 3)
+    clip = dict(proposal or {})
+    clip.update(id=secrets.token_hex(10), start=start, end=end, title=title.strip()[:110] or "Ручной фрагмент",
+                curated=True,
+                peak=clip.get("peak", (start+end)/2), kind=clip.get("kind", "story"),
+                score=clip.get("score"), reason=clip.get("reason", "Границы выбраны редактором."),
+                evidence=clip.get("evidence", ""), selected=True, camera_mode="auto", camera_box=None,
+                cameras=[], reference_start=0, reference_end=maximum, turns=[], scripted=False, ad_at=None)
+    return clip
+
+
 def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
     originals = state["clips"]
     by_id = {edit.id: edit for edit in edits}
@@ -105,10 +131,13 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
     for original in originals:
         edit = by_id[original["id"]]
         lo, hi = round(edit.start, 3), round(edit.end, 3)
-        if not (max(0, original["reference_start"] - .001) <= lo < hi <= original["reference_end"] + .001
-                and lo <= original["peak"] <= hi and 1 <= hi - lo <= 95):
-            raise media.EditError(f"Проверьте границы клипа «{original['title']}». "
-                                  "Пик должен оставаться внутри выбранного фрагмента.")
+        source_end = state.get("source_info", {}).get("duration")
+        minimum = 0 if source_end is not None else original["reference_start"]
+        maximum = source_end if source_end is not None else original["reference_end"]
+        if not (minimum <= lo < hi <= maximum + .001 and 1 <= hi-lo <= MAX_STORY_SECONDS):
+            raise media.EditError(f"Границы клипа «{original['title']}» должны быть внутри исходника. "
+                                  f"Допустимая длительность: 1–{MAX_STORY_SECONDS} с.")
+        hi = min(hi, maximum)
         changed = (lo, hi) != (original["start"], original["end"])
         box = media.camera_box(edit.camera_box or []) if edit.camera_mode == "manual" else None
         clip = {**original, "selected": edit.selected, "start": lo, "end": hi,
@@ -117,7 +146,10 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
         if not changed and edit.ad_at is not None and not 0 < media.frames(edit.ad_at) < media.frames(hi - lo):
             raise media.EditError(f"Рекламная пауза должна быть внутри клипа «{clip['title']}».")
         if changed:
-            clip.update(turns=[], scripted=False, spoken=[], preview_key=None, ad_at=None)
+            peak = original.get("peak", lo)
+            clip.update(turns=[], scripted=False, spoken=[], preview_key=None, ad_at=None,
+                        peak=peak if lo <= peak < hi else round((lo+hi)/2, 3),
+                        hook_time=lo, cameras=[])
         elif edit.turns is not None:
             if len(edit.turns) != len(original["turns"]):
                 raise media.EditError("Число реплик изменилось. Обновите предпросмотр.")
@@ -148,13 +180,25 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
             clip["regenerate_title"] = True
         elif edit.overlay_title is not None:
             clip.pop("regenerate_title", None)
+        if changed or edit.selected != original.get("selected") or clip.get("overlay_title") != original.get("overlay_title"):
+            clip["curated"] = True
         result.append(clip)
     selected = [clip for clip in result if clip["selected"]]
-    if not selected:
+    if not selected and action != "save":
         raise media.EditError("Выберите хотя бы один клип.")
     if action == "preview" and state.get("dubbing", True) and any(not clip["scripted"] for clip in selected):
         raise media.EditError("Сначала подготовьте перевод для всех выбранных клипов и новых границ.")
     return result
+
+
+def stored_library(job, state):
+    if "candidate_library" in state:
+        return state["candidate_library"]
+    name = state.get("highlight_trace")
+    if not name or Path(name).name != name:
+        return []
+    path = job.folder / name
+    return library_from_trace(path, state["clips"]) if path.is_file() else []
 
 
 def fish_price():
@@ -237,7 +281,10 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
 
     @app.get("/api/jobs/{job_id}")
     def read_job(job_id: str):
-        state = manager.get(job_id).read()
+        job = manager.get(job_id)
+        state = job.read()
+        if state["status"] in {"review", "scripted", "preview", "done"}:
+            state["candidate_library"] = stored_library(job, state)
         if state["status"] == "source_ready":
             state["estimate"] = editor.estimate(state["source_info"]["duration"], twitch_vod=bool(state["vod"]))
         if state.get("source_info"):
@@ -321,6 +368,86 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             with manager.lock:
                 manager.uploading.discard(job_id)
         return manager.start(job, "load") if kind == "source" else current
+
+    @app.get("/api/jobs/{job_id}/source")
+    def source_video(job_id: str):
+        job = manager.get(job_id)
+        state = job.read()
+        if not state.get("source_info") or not job.source.is_file():
+            raise HTTPException(404)
+        mime = mimetypes.guess_type(job.source.name)[0] or "application/octet-stream"
+        return FileResponse(job.source, media_type=mime, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/jobs/{job_id}/source-window")
+    def source_window(job_id: str, index: int = Query(ge=0)):
+        job = manager.get(job_id)
+        state = job.read()
+        duration = state.get("source_info", {}).get("duration", 0)
+        start = index * 120
+        if start >= duration or not job.source.is_file():
+            raise HTTPException(404)
+        end = min(duration, start+120)
+        folder = job.folder / f"source-window-{index}"
+        folder.mkdir(exist_ok=True)
+        # The marker makes repeated seeks into the same fallback window cheap.
+        if not (folder / "reference.mp4").is_file():
+            import fcntl
+            with (folder / "build.lock").open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                job._reference(folder, job.source, start, end)
+        return FileResponse(folder / "reference.mp4", media_type="video/mp4")
+
+    @app.post("/api/jobs/{job_id}/curation", dependencies=write)
+    def curate(job_id: str, request: Curation):
+        job = manager.get(job_id)
+        with manager.lock:
+            state = job.read()
+            interrupted = (state["status"] in {"failed", "paused"} and state.get("operation") == "analyze"
+                           and state.get("candidate_library"))
+            if (not interrupted and state["status"] not in {"review", "scripted", "preview", "done"}) or job_id in manager.uploading:
+                raise media.EditError("Редактирование доступно после завершения или остановки анализа.")
+            clips = edited_clips(state, request.clips, "save")
+            by_id = {clip["id"]: clip for clip in clips}
+            replacing = []
+            if request.action == "restore":
+                if len(request.ids) != 1:
+                    raise media.EditError("Выберите кандидата.")
+                proposal = next((row for row in stored_library(job, state)
+                                 if row["candidate_id"] == request.ids[0]), None)
+                if proposal is None or any(row.get("candidate_id") == request.ids[0] for row in clips):
+                    raise media.EditError("Кандидат недоступен или уже находится в клипах.")
+                clips.append(curated_clip(state, proposal["start"], proposal["end"], proposal["title"], proposal))
+            elif request.action == "add":
+                clips.append(curated_clip(state, request.start, request.end, request.title))
+            elif request.action in {"merge", "split"}:
+                if any(key not in by_id for key in request.ids) or len(set(request.ids)) != len(request.ids):
+                    raise media.EditError("Выберите клипы из текущей подборки.")
+                replacing = sorted((by_id[key] for key in request.ids), key=lambda row: row["start"])
+                if request.action == "merge":
+                    ordered_ids = [row["id"] for row in sorted(clips, key=lambda row: row["start"])]
+                    if len(replacing) != 2 or abs(ordered_ids.index(request.ids[0]) - ordered_ids.index(request.ids[1])) != 1:
+                        raise media.EditError("Для объединения выберите два соседних клипа.")
+                    first, second = replacing
+                    merged = curated_clip(state, first["start"], max(first["end"], second["end"]),
+                                          request.title or first["title"])
+                    clips = [row for row in clips if row["id"] not in request.ids] + [merged]
+                else:
+                    if len(replacing) != 1 or request.start is None:
+                        raise media.EditError("Укажите точку разделения одного клипа.")
+                    original = replacing[0]
+                    halves = [curated_clip(state, start, end, original["title"] + f" · {part}")
+                              for part, (start, end) in enumerate(((original["start"], request.start),
+                                                                 (request.start, original["end"])), 1)]
+                    clips = [row for row in clips if row["id"] != original["id"]] + halves
+            if request.action != "save":
+                clips.sort(key=lambda row: row["start"])
+            suppressed = set(state.get("curated_replacements", []))
+            suppressed.update(row["candidate_id"] for row in replacing if row.get("candidate_id"))
+            if request.action == "restore":
+                suppressed.discard(request.ids[0])
+            status = state["status"] if interrupted or clips == state["clips"] else "review"
+            return job.update(clips=clips, status=status, curated_replacements=sorted(suppressed),
+                              error=state.get("error") if interrupted else None)
 
     @app.post("/api/jobs/{job_id}/action", dependencies=write)
     def act(job_id: str, options: Action):

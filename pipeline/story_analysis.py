@@ -1,0 +1,251 @@
+"""Source-clock evidence and boundaries for non-live Studio stories."""
+
+import json
+import re
+import shutil
+import subprocess
+
+from pydantic import BaseModel, Field, FiniteFloat
+
+from . import twitch_media as media
+
+MAX_STORY_SECONDS = 180
+NORMAL_MAX_SECONDS = 120
+HEADING = re.compile(r"\b(?:mistake|ошибка|tip|совет)\s*(?:number|номер|no\.?|#|№)?\s*(\d{1,2})\b", re.I)
+
+CTA = re.compile(
+    r"\b(?:watch (?:this|the|my|our|another|next|recommended) (?:next )?video|"
+    r"subscribe to (?:my|our|the|this) channel|посмотр(?:и|ите|еть) (?:это|следующее|рекомендуемое) видео|"
+    r"подписаться на канал)\b", re.I)
+
+
+class StoryEdit(BaseModel):
+    publish: bool
+    context_start: FiniteFloat
+    hook_at: FiniteFloat
+    event_start: FiniteFloat
+    development_at: FiniteFloat
+    climax_at: FiniteFloat
+    action_end: FiniteFloat
+    reaction_at: FiniteFloat | None
+    end_at: FiniteFloat
+    title: str
+    hook: str
+    setup: str
+    development: str
+    payoff: str
+    ending: str
+    audio_evidence: str
+    video_evidence: str
+    confidence: int = Field(ge=0, le=100)
+    score: int = Field(ge=0, le=100)
+    reason: str
+    duration_explanation: str
+    needs_context: str = Field(pattern="^(none|before|after|both)$")
+
+
+def context_window(seed, duration, markers, *, expand="none"):
+    before = 65 if expand in {"before", "both"} else 23
+    after = 95 if expand in {"after", "both"} else 38
+    lo, hi = max(0., seed["start"]-before), min(duration, seed["end"]+after)
+    if expand == "none":
+        previous = [at for at in markers if lo <= at <= seed["start"]]
+        following = [at for at in markers if seed["end"] <= at <= hi]
+        if previous:
+            lo = max(0., previous[-1]-5)
+        if following:
+            hi = min(duration, following[0]+8)
+    if hi-lo > 235:
+        midpoint = (seed["start"]+seed["end"])/2
+        target = midpoint - (145 if expand == "before" else 90 if expand == "after" else 117.5)
+        lo = max(lo, min(hi-235, target))
+        hi = lo+235
+    return round(lo, 3), round(hi, 3)
+
+
+def checked_story(plan, start, end, seed, speech):
+    """Validate order/evidence and expand to whole spoken lines on the source clock."""
+    hook, peak = start+plan.hook_at, start+plan.climax_at
+    lo, hi = start+plan.context_start, start+plan.end_at
+    if (plan.needs_context != "none" or not 0 <= plan.context_start <= min(plan.hook_at, plan.event_start)
+            <= max(plan.hook_at, plan.event_start) <= plan.development_at
+            <= plan.climax_at <= plan.action_end <= plan.end_at <= end-start+.03
+            or not plan.hook_at < plan.climax_at < plan.end_at
+            or not seed["start"]-25 <= start+plan.event_start <= seed["end"]+25
+            or not all(value.strip() for value in (plan.title, plan.hook, plan.setup, plan.development,
+                                                    plan.payoff, plan.ending, plan.reason))
+            or not (plan.audio_evidence.strip() or plan.video_evidence.strip())):
+        return None
+    if plan.reaction_at is not None and not plan.climax_at <= plan.reaction_at < plan.end_at:
+        return None
+    for row in speech:
+        left, right = start+row["start"], start+row["end"]
+        if left+.025 < lo < right-.025:
+            lo = left
+        if left+.025 < hi < right-.025:
+            hi = right
+    hi = min(hi, end)
+    length = hi-lo
+    if (not 3 <= length <= MAX_STORY_SECONDS or hook-lo > 8
+            or (length < 20 or length > NORMAL_MAX_SECONDS) and not plan.duration_explanation.strip()):
+        return None
+    story = plan.model_dump()
+    for field in ("context_start", "hook_at", "event_start", "development_at",
+                  "climax_at", "action_end", "reaction_at", "end_at"):
+        if story[field] is not None:
+            story[field] = round(start+story[field], 3)
+    story.update(context_start=round(lo, 3), end_at=round(hi, 3))
+    return dict(start=round(lo, 3), end=round(hi, 3), peak=round(peak, 3),
+                hook_time=round(hook, 3), score=plan.score, title=plan.title[:110],
+                reason=plan.hook, evidence=plan.payoff, kind=seed["kind"], cameras=[], story=story)
+
+
+def promotional_payoff(plan_payoff, exact_payoff):
+    # Both descriptions must identify promotion as the payoff. A trailing CTA alone is insufficient.
+    return bool(CTA.search(plan_payoff) and CTA.search(exact_payoff))
+
+
+def candidate_library(pool, completed, recommended, signals, verdicts):
+    accepted = {item["candidate_id"]: item for item in recommended}
+    rows = []
+    reasons = {
+        "refine": "Повторный просмотр не подтвердил событие.",
+        "opening": "Точная вырезка не прошла проверку начала и развязки.",
+        "context": "AI не подтвердил самостоятельную историю.",
+        "duplicate": "В рекомендациях оставлена другая версия этой развязки.",
+    }
+    for seed in sorted(pool, key=lambda item: (item["start"], item["end"])):
+        key = seed["candidate_id"]
+        review = completed.get(key)
+        item = accepted.get(key) or (review or {}).get("item") or seed
+        status = "recommended" if key in accepted else "rejected" if review else "reserve"
+        reason = (reasons.get(review.get("rejection") or "duplicate") if status == "rejected"
+                  else "Самостоятельная история подтверждена." if status == "recommended"
+                  else "Ожидает подробной проверки.")
+        story = {**(item.get("story") or {}), **(verdicts.get(key) or {})}
+        rows.append({**item, "source_start": seed["start"], "source_end": seed["end"], "status": status,
+                     "review_reason": story.get("reason") or reason, "story": story,
+                     "signals": signals.get(key, {})})
+    return rows
+
+
+def chapters(source):
+    result = media.run_media([media.executable("ffprobe"), "-v", "error", "-show_chapters",
+                              "-of", "json", str(source)], timeout=30)
+    return [dict(at=float(row["start_time"]), end=float(row["end_time"]),
+                 text=row.get("tags", {}).get("title", ""))
+            for row in json.loads(result).get("chapters", [])]
+
+
+def headings_from_speech(dialogue):
+    result = []
+    for row in dialogue:
+        match = HEADING.search(row["text"])
+        if match:
+            result.append(dict(at=row["start"], index=int(match.group(1)), text=match.group(0), origin="speech"))
+    return result
+
+
+def screen_headings(source, duration, hints, check_pause):
+    """Bound OCR to representative frames and cues. Ordinary on-screen text is not a candidate."""
+    executable = shutil.which("tesseract")
+    if executable is None:
+        return [], "unavailable"
+    targets = list(dict.fromkeys([round(cue["at"]+1., 2) for cue in hints[:12]]
+                                 + [round(duration*i/13, 2) for i in range(1, 13)]))
+    result = []
+    completed = 0
+    for at in targets:
+        if at >= duration:
+            continue
+        check_pause()
+        try:
+            frame = subprocess.run([media.executable("ffmpeg"), "-nostdin", "-v", "error", "-ss", str(at),
+                                    "-i", str(source), "-frames:v", "1", "-vf", "scale=960:-2",
+                                    "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                                   capture_output=True, timeout=8, check=True).stdout
+            text = subprocess.run([executable, "stdin", "stdout", "--psm", "11", "-l", "eng"], input=frame,
+                                  capture_output=True, timeout=5, check=True).stdout.decode(errors="replace")
+        except (OSError, subprocess.SubprocessError):
+            continue
+        completed += 1
+        if match := HEADING.search(text):
+            result.append(dict(at=at, index=int(match.group(1)), text=match.group(0), origin="screen"))
+    return result, "sampled" if completed else "unavailable"
+
+
+def scene_changes(source, duration, check_pause):
+    points = []
+    lo = 0
+    while lo < duration:
+        check_pause()
+        output = media.ffmpeg("-ss", str(lo), "-i", str(source), "-t", str(min(150, duration-lo)), "-an",
+                              "-vf", "fps=3,scale=192:-2,select='gt(scene,0.38)',metadata=print:file=-",
+                              "-f", "null", "-")
+        points.extend(round(lo+float(value), 3) for value in re.findall(r"pts_time:([\d.]+)", output))
+        lo += 150
+    return points
+
+
+def owned_dialogue(windows, get_rows):
+    rows = []
+    lower = 0.
+    for i, (lo, hi) in enumerate(windows):
+        upper = (hi+windows[i+1][0])/2 if i+1 < len(windows) else hi
+        for line in get_rows(lo, hi) or []:
+            start, end = lo+line["start"], lo+line["end"]
+            if lower <= (start+end)/2 < upper:
+                rows.append(dict(start=round(start, 3), end=round(end, 3), text=line["text"]))
+        lower = upper
+    return rows
+
+
+def marker_proposals(timeline, existing, duration, id_for):
+    """Surface editorial divisions with real context. A title card alone is never a recommendation."""
+    markers = timeline["markers"]
+    for i, mark in enumerate(markers):
+        at = mark["at"]
+        end = min(duration, at+MAX_STORY_SECONDS, markers[i+1]["at"] if i+1 < len(markers) else duration)
+        if end-at < 12 or any(abs(seed["start"]-at) < 8 and seed["end"] >= end-12 for seed in existing):
+            continue
+        dialogue = [row for row in timeline["speech"] if row["start"] < end and row["end"] > at]
+        cuts = [point for point in timeline["scenes"] if at+2 < point < end-2]
+        if len(dialogue) < 2 and len(cuts) < 2:
+            continue
+        peak = (dialogue[-1]["start"] if dialogue else cuts[-1])
+        yield dict(candidate_id=id_for(["story-marker-v1", at, end]), start=at, end=end,
+                   peak=min(end, max(at, peak)), title=mark["text"] or "Граница главы", kind="story",
+                   evidence="Кандидат по границе главы и окружающему материалу.",
+                   reason="Проверьте развитие и развязку.", score=60, origin=mark.get("origin", "chapter"))
+
+
+def library_from_trace(path, clips):
+    """Restore the library for already-reviewed jobs without contacting a provider."""
+    rows, completed, verdicts = [], {}, {}
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            key = row.get("candidate_id")
+            raw = row.get("raw") or {}
+            stage, decision = row.get("stage"), row.get("decision")
+            if stage == "discovery" and decision == "proposed" and key:
+                rows.append({**raw, **{k: row[k] for k in ("candidate_id", "start", "peak", "end", "score")},
+                             "title": raw.get("title") or "Сигнал из исходника",
+                             "reason": raw.get("reason") or row.get("reason", "")})
+            elif key and stage in {"refine", "opening", "context", "editorial"}:
+                verdict = row.get("verdict") or {}
+                if decision == "rejected":
+                    completed[key] = {"item": None, "rejection": stage}
+                if row.get("reason"):
+                    previous = verdicts.get(key, {})
+                    verdicts[key] = {**previous, "reason": row["reason"],
+                                     "hook": verdict.get("opening") or previous.get("hook"),
+                                     "payoff": verdict.get("payoff") or previous.get("payoff")}
+    from .analysis_plan import unique_candidates
+
+    rows, _ = unique_candidates(rows)
+    recommended = [clip for clip in clips if clip.get("candidate_id")]
+    return candidate_library(rows, completed, recommended, {}, verdicts)

@@ -18,7 +18,7 @@ import traceback
 from uuid import uuid4
 
 from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, title_result
-from . import analysis_plan
+from . import analysis_plan, story_analysis
 from .highlight_trace import SelectionTrace, remote_observer
 from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain
 from .speech_integrity import attach_source_spans, source_hash, tokens
@@ -87,7 +87,7 @@ class Job:
         if state.get("youtube_url"):
             from .downloader import download_youtube_video
             with TemporaryDirectory(dir=self.folder, prefix="youtube-") as directory:
-                paths = download_youtube_video(state["youtube_url"], directory)
+                paths = download_youtube_video(state["youtube_url"], directory, embed_chapters=True)
                 if len(paths) != 1:
                     raise media.EditError("YouTube не вернул один видеофайл.")
                 downloaded = Path(paths[0])
@@ -119,7 +119,7 @@ class Job:
                     details = dict(candidate_id=fields[1]["candidate_id"], window_start=fields[2], window_end=fields[3])
                 elif operation == "compare-v1":
                     details = dict(batch_size=len(fields[1]))
-                elif operation == "highlight-edit-v1":
+                elif operation in {"highlight-edit-v1", "story-edit-v1"}:
                     details = dict(candidate_id=fields[3]["candidate_id"], window_start=fields[1], window_end=fields[2])
                 else:
                     details = dict(window_start=fields[1], window_end=fields[2])
@@ -247,6 +247,11 @@ class Job:
         trace = SelectionTrace(self.folder, signature[0], length, "live" if realtime else "studio", state.get("live_origin", 0))
         self.update(highlight_trace=trace.path.name)
         model = editor.create_editor()
+        stories = not realtime and all(callable(getattr(model, method, None)) for method in ("edit_story", "verify_story"))
+        contextual_review = contextual_review or stories
+        timeline = {}
+        story_verdicts = {}
+        library_snapshot = None
         if isinstance(model, editor.EditingModel):
             model.limit_analysis_requests = True
             model.analysis_checkpoint = check_pause
@@ -367,6 +372,84 @@ class Job:
             if getattr(model, "supports_dense_focus", False):
                 options["focus"] = round(seed["peak"]-origin, 3)
             return options
+
+        def review_story(seed):
+            used = {"input": 0, "output": 0}
+            markers = [mark["at"] for mark in timeline["markers"]]
+            with TemporaryDirectory(prefix="story-", dir=self.folder) as directory:
+                work = Path(directory)
+                proxy = work / "proxy.mp4"
+
+                def samples(origin, stop, peak):
+                    if getattr(model, "supports_dense_focus", False) and origin <= peak < stop:
+                        return {"focus": round(peak-origin, 3), "focus_fps": media.VISUAL_FPS}
+                    return {}
+
+                def plan(lo, hi):
+                    hint = {**{k: seed[k] for k in ("title", "evidence")},
+                            **{key: round(seed[key]-lo, 3) for key in ("start", "peak", "end")}}
+                    cues = [dict(text=mark["text"], at=round(mark["at"]-lo, 3))
+                            for mark in timeline["markers"] if lo <= mark["at"] <= hi]
+                    scene_times = [round(at-lo, 3) for at in timeline["scenes"] if lo <= at <= hi]
+                    def nearby(points):
+                        inside = [at for at in points if lo <= at <= hi]
+                        closest = sorted(inside, key=lambda at: abs(at-seed["peak"]))[:24]
+                        return [round(at-lo, 3) for at in sorted(closest)]
+                    evidence = dict(markers=cues, scenes=scene_times,
+                                    sound_cues=nearby(timeline["audio_changes"]),
+                                    motion_cues=nearby(timeline["visual_changes"]))
+                    def call():
+                        media.cloud_window(source, lo, hi, proxy)
+                        return model.edit_story(proxy, hints(local_transcript(lo, hi, work)), hi-lo, hint,
+                                                evidence,
+                                                **samples(lo, hi, seed["peak"]))
+                    result, spent = analysis_cache(["story-edit-v1", lo, hi, seed, evidence],
+                                                   story_analysis.StoryEdit, call)
+                    for key in used:
+                        used[key] += spent[key]
+                    story_verdicts[seed["candidate_id"]] = dict(reason=result.reason, confidence=result.confidence,
+                                                               hook=result.hook, setup=result.setup,
+                                                               development=result.development, payoff=result.payoff,
+                                                               ending=result.ending, audio_evidence=result.audio_evidence,
+                                                               video_evidence=result.video_evidence)
+                    log(seed, "story", "inspected", result.reason, verdict=result.model_dump(), window_start=lo, window_end=hi)
+                    return result
+
+                lo, hi = story_analysis.context_window(seed, length, markers)
+                result = plan(lo, hi)
+                if result.needs_context != "none":
+                    expanded = story_analysis.context_window(seed, length, markers, expand=result.needs_context)
+                    if expanded != (lo, hi):
+                        lo, hi = expanded
+                        result = plan(lo, hi)
+                item = story_analysis.checked_story(result, lo, hi, seed, local_transcript(lo, hi, work))
+                if item is None:
+                    return None, used, "context"
+                lo, hi = item["start"], item["end"]
+                peak = item["peak"]
+
+                def verify():
+                    media.cloud_window(source, lo, hi, proxy)
+                    return model.verify_story(proxy, hints(local_transcript(lo, hi, work)), hi-lo,
+                                              **samples(lo, hi, peak))
+
+                verdict, spent = analysis_cache(["story-verify-v1", lo, hi, peak], editor.OpeningReview, verify)
+                for key in used:
+                    used[key] += spent[key]
+                promo = story_analysis.promotional_payoff(result.payoff, verdict.payoff)
+                verified = (verdict.publish and not promo and verdict.opening.strip() and verdict.payoff.strip()
+                            and 0 <= verdict.hook_at <= 8 and verdict.hook_at < verdict.payoff_at < hi-lo)
+                rejection_reason = ("Развязка сводится к продвижению другого видео или канала." if promo
+                                    else "Точная вырезка не прошла проверку истории.")
+                log(seed, "editorial", "verified" if verified else "rejected",
+                    "exact story independently verified" if verified else rejection_reason,
+                    verdict=verdict.model_dump(), window_start=lo, window_end=hi)
+                item["candidate_id"] = seed["candidate_id"]
+                item["story"]["exact_review"] = verdict.model_dump()
+                if not verified:
+                    story_verdicts[seed["candidate_id"]]["reason"] = rejection_reason
+                    return item, used, "opening"
+                return item, used, None
 
         def review_highlight(seed):
             start, end = editor.opening_context(seed, length)
@@ -536,8 +619,43 @@ class Job:
                     seed["candidate_id"] = editor.stable_id([index, seed])
                     log(seed, "discovery", "proposed", seed["evidence"], raw=dict(seed), score=None,
                         origin="audience" if "audience_views" in seed else "live_signal")
+            if stories:
+                progress("Карта глав, речи и сцен", 0, 1)
+                map_path = self.folder / f"timeline-{editor.stable_id([signature, 'story-map-v1'])}.json"
+                timeline = editor.read_json(map_path)
+                if timeline is None:
+                    if source_info["audio"] and not getattr(model, "requires_scan_transcript", False):
+                        for start, end in windows:
+                            check_pause()
+                            local_transcript(start, end, self.folder)
+                    dialogue = story_analysis.owned_dialogue(windows, lambda lo, hi: editor.read_json(transcript_file(lo, hi)))
+                    try:
+                        chapter_marks = story_analysis.chapters(source)
+                        scenes = story_analysis.scene_changes(source, length, check_pause)
+                    except media.EditError:
+                        chapter_marks, scenes = [], []
+                        trace.record("timeline", "degraded", reason="ffprobe or local scene detection unavailable")
+                    speech_marks = story_analysis.headings_from_speech(dialogue)
+                    frames, ocr = story_analysis.screen_headings(source, length, speech_marks + chapter_marks, check_pause)
+                    markers = list(chapter_marks)
+                    for heading in sorted(speech_marks + frames, key=lambda row: row["at"]):
+                        if not any(abs(row["at"]-heading["at"]) < 8 or
+                                   (row.get("index") == heading["index"] and abs(row["at"]-heading["at"]) < 60)
+                                   for row in markers):
+                            markers.append(heading)
+                    timeline = dict(speech=dialogue, markers=sorted(markers, key=lambda row: row["at"]),
+                                    visual_changes=sorted(set(motion_peaks)), audio_changes=sorted(set(sound_peaks)),
+                                    scenes=scenes, ocr=ocr,
+                                    time_reference="source_video_s")
+                    editor.write_json(map_path, timeline)
+                for seed in story_analysis.marker_proposals(timeline, events, length, editor.stable_id):
+                    events.append(seed)
+                    log(seed, "discovery", "proposed", seed["reason"], raw=seed, origin=seed["origin"])
+                trace.record("timeline", "built", file=map_path.name, markers=timeline["markers"],
+                             scenes=len(timeline["scenes"]), ocr=timeline["ocr"])
             all_seeds = events + audience
             pool, duplicates = analysis_plan.unique_candidates(all_seeds)
+            candidate_count = len(pool)
             for dropped, anchor in duplicates:
                 log(dropped, "preselection", "duplicate", "same proposed payoff", duplicate_of=anchor["candidate_id"])
 
@@ -563,10 +681,21 @@ class Job:
             ordered = sorted(pool, key=lambda seed: (-priority(seed), seed["peak"]))
             checkpoint_id = editor.stable_id(["analysis-checkpoint-v1", signature, editor.EDITOR_VERSION,
                                               editor.analysis_config()[:2], quality, contextual_review, realtime,
-                                              state.get("live_signals", [])])
+                                              state.get("live_signals", []), *(["story-v4"] if stories else [])])
             checkpoint_path = self.folder / f"analysis-{checkpoint_id}.json"
             checkpoint = editor.read_json(checkpoint_path) or {"completed": {}, "reserved": []}
             completed = checkpoint["completed"]
+            story_verdicts.update(checkpoint.get("stories", {}))
+            deep_checked = len(completed)
+            library_signals = {seed["candidate_id"]: signals_for(seed["candidate_id"], seed["start"], seed["peak"], seed["end"])
+                               for seed in pool}
+
+            def library_snapshot():
+                verified = editor.deduplicate([row["item"] for row in completed.values() if row["item"] and not row["rejection"]])
+                return story_analysis.candidate_library(pool, completed, verified, library_signals, story_verdicts)
+
+            if not realtime:
+                self.update(candidate_library=library_snapshot())
             saved_pass = checkpoint.get("pass", pass_number)
             if saved_pass != pass_number:
                 checkpoint["reserved"] = []
@@ -606,16 +735,16 @@ class Job:
                 checkpoint.update({"pass": pass_number, "reserved": reservation})
                 editor.write_json(checkpoint_path, checkpoint)
             nominated = [seed for seed in reservation if seed["candidate_id"] not in completed]
-            candidate_count = len(pool)
-            deep_checked = len(completed)
             reviewed = len(completed)+len(nominated)
             trace.record("stage_summary", "discovery", scan_operations=scans, distinct_scan_windows=len(scanned_windows),
                          proposed_by_scans=raw_proposals, rejected_by_scan_validation=raw_proposals-valid_scan_proposals,
                          queued=len(nominated), distinct_candidate_ids=candidate_count, duplicate_proposals=len(duplicates),
                          already_reviewed=len(completed), deferred=max(0,len(remaining)-len(nominated)),
                          dense_deferred=dense_deferred, contextual_review=contextual_review, quality=quality)
-            refined = [row["item"] for row in completed.values() if row["item"] is not None]
-            if contextual_review:
+            refined = [row["item"] for row in completed.values() if row["item"] is not None and not row["rejection"]]
+            if stories:
+                review_one = review_story
+            elif contextual_review:
                 def review_one(seed):
                     item, spent = review_highlight(seed)
                     return item, spent, "context" if item is None else None
@@ -632,9 +761,11 @@ class Job:
                         item, spent, rejection = future.result()
                         collect(spent)
                         completed[seed["candidate_id"]] = {"item": item, "rejection": rejection}
+                        if stories:
+                            checkpoint["stories"] = {key: story_verdicts[key] for key in completed if key in story_verdicts}
                         editor.write_json(checkpoint_path, checkpoint)
                         deep_checked += 1
-                        if item is not None:
+                        if item is not None and not rejection:
                             refined.append(item)
             refine_dropped = sum(row["rejection"] == "refine" for row in completed.values())
             opening_dropped = sum(row["rejection"] == "opening" for row in completed.values())
@@ -646,11 +777,13 @@ class Job:
                 "quality": quality, "pass": pass_number})
             check_pause()
         except AnalysisPaused:
-            self.update(analysis_stats=analysis_stats())
+            saved = {"candidate_library": library_snapshot()} if library_snapshot and not realtime else {}
+            self.update(analysis_stats=analysis_stats(), **saved)
             trace.record("run", "paused", request_totals=trace.request_totals())
             raise
         except Exception as exc:
-            self.update(analysis_stats=analysis_stats())
+            saved = {"candidate_library": library_snapshot()} if library_snapshot and not realtime else {}
+            self.update(analysis_stats=analysis_stats(), **saved)
             trace.record("run", "failed", request_totals=trace.request_totals(), error_type=type(exc).__name__, reason=str(exc) if isinstance(exc, media.EditError) else "analysis interrupted")
             raise
         finally:
@@ -665,21 +798,34 @@ class Job:
         trace.record("stage_summary", "editorial", reviewed=reviewed, editorial_rejected=reviewed-len(refined),
                      verified_before_deduplication=len(refined), duplicate_verified=len(refined)-len(selected),
                      distinct_verified_episodes=len(selected))
+        library = story_analysis.candidate_library(
+            pool, completed, selected,
+            library_signals, story_verdicts)
         previous_clips = {clip["id"]: clip for clip in state.get("clips", [])}
+        active_candidates = {clip.get("candidate_id"): clip for clip in previous_clips.values() if clip.get("candidate_id")}
+        suppressed = set(state.get("curated_replacements", []))
         clips = []
         for n, clip in enumerate(selected, 1):
+            if clip["candidate_id"] in suppressed:
+                continue
             clip_id = editor.stable_id([clip["start"], clip["peak"], clip["end"]])
             progress("Подготовка исходных фрагментов", n-1, len(selected))
             folder = self.folder / clip_id
             folder.mkdir(exist_ok=True)
             start = max(0, clip["start"] - 5)
             end = min(length, clip["end"] + 5)
-            self._reference(folder, source, start, end)
+            if stories:
+                start, end = 0, length
+            else:
+                self._reference(folder, source, start, end)
             clip.update(id=clip_id, selected=True, camera_mode="auto", camera_box=None,
                         reference_start=start, reference_end=end, turns=[], scripted=False)
             clip["ad_at"] = media.choose_ad_point(clip)
-            clips.append(previous_clips.get(clip_id, clip))
+            clips.append(active_candidates.get(clip["candidate_id"]) or previous_clips.get(clip_id, clip))
             log(clip, "final", "selected", "verified and ranked", score=clip["score"], title=clip["title"], opening=clip["reason"], payoff=clip["evidence"])
+        existing_ids = {clip["id"] for clip in clips}
+        clips.extend(clip for clip in previous_clips.values()
+                     if clip["id"] not in existing_ids and (clip.get("curated") or not clip.get("candidate_id")))
         check_pause()
         trace.record("run", "complete", selected=len(clips), usage=usage, request_totals=trace.request_totals(),
                      deferred=len(analysis_reserve), dense_deferred=dense_deferred)
@@ -695,7 +841,7 @@ class Job:
         }
         if realtime:
             print(f"[*] Live batch debug stats: {debug_stats}")
-        self.update(status="review", clips=clips, contextual_review=contextual_review,
+        self.update(status="review", clips=clips, candidate_library=library, contextual_review=contextual_review,
                     analysis_provider=editor.analysis_config()[0], candidates=candidate_count, finalists=reviewed, audience_candidates=len(audience),
                     covered_windows=len(windows), analysis_usage=usage, debug_stats=debug_stats, progress=None,
                     analysis_stats=analysis_stats(),

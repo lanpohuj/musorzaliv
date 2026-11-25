@@ -118,7 +118,7 @@ def get_ffmpeg_location_args() -> List[str]:
 def download_youtube_video(
     url: str,
     output_dir: str = "input_videos",
-    max_height: int = 720
+    max_height: int = 720, *, embed_chapters: bool = False
 ) -> List[str]:
     """
     Downloads a video from YouTube URL into output_dir capped at max_height (default 720p).
@@ -131,6 +131,7 @@ def download_youtube_video(
         "--no-playlist",
         "-f", f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]/best",
         "--merge-output-format", "mp4",
+        *(["--embed-chapters"] if embed_chapters else []),
         "-o", os.path.join(output_dir, "%(title).80B.%(ext)s"),
         url.strip()
     ]

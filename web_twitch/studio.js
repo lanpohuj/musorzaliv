@@ -10,7 +10,7 @@ const phases = {
   preview: "Предпросмотр", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван", paused: "Анализ на паузе",
 };
 const active = new Set(["watching", "loading", "analyzing", "translating", "preparing", "exporting"]);
-const editPhases = new Set(["review", "scripted", "preview"]);
+const editPhases = new Set(["review", "scripted", "preview", "done"]);
 
 function element(tag, properties = {}, children = []) {
   const node = document.createElement(tag);
@@ -453,29 +453,168 @@ function roleSelect(turn) {
     turn.role, (role) => { turn.role = role; });
 }
 
+function sourcePlayback(start, stopAt = () => Infinity) {
+  const player = element("video", { controls: true, preload: "none", playsInline: true });
+  const source = "/api" + route("/source");
+  const fallback = "/api" + route("/source-window");
+  let offset = 0;
+  let target = start;
+  let useWindows = false;
+  let pendingPlay = false;
+  let loadingWindow = false;
+  const duration = state.job.source_info.duration;
+
+  function seek(seconds, play = false) {
+    target = Math.max(0, Math.min(duration - .02, seconds));
+    pendingPlay = play;
+    if (useWindows) {
+      const index = Math.floor(target / 120);
+      offset = index * 120;
+      const path = fallback + "?index=" + index;
+      if (!player.src.endsWith(path)) {
+        loadingWindow = true;
+        player.src = path;
+        player.load();
+        return;
+      }
+    }
+    if (player.readyState) {
+      player.currentTime = target - offset;
+      if (pendingPlay) player.play().catch(() => {});
+    }
+  }
+  player.addEventListener("loadedmetadata", () => {
+    loadingWindow = false;
+    player.currentTime = target - offset;
+    if (pendingPlay) player.play().catch(() => {});
+  });
+  player.addEventListener("play", () => { pendingPlay = false; });
+  player.addEventListener("ended", () => {
+    const next = offset + 120;
+    if (useWindows && next < Math.min(duration, stopAt())) seek(next, true);
+  });
+  player.addEventListener("error", () => {
+    if (!useWindows) {
+      useWindows = true;
+      seek(target, pendingPlay);
+    }
+  });
+  function load() {
+    if (!player.src) {
+      player.src = source;
+      player.preload = "metadata";
+    }
+  }
+  return { player, load, seek, time: () => loadingWindow ? target : offset + player.currentTime };
+}
+
+async function curate(action, args = {}) {
+  await perform(async (generation) => {
+    await json(route("/curation"), { method: "POST", json: { action, clips: editedClips(), ...args } });
+    const job = await json(route());
+    if (generation === state.generation) apply(job);
+  });
+}
+
+function sourceEditor() {
+  const duration = state.job.source_info?.duration;
+  const panel = element("details", {className: "panel"}, [
+    element("summary", {textContent: "Редактор исходного видео"}),
+  ]);
+  if (!duration) return panel;
+  let start = 0;
+  let end = Math.min(duration, 60);
+  const source = sourcePlayback(start);
+  const title = element("input", {type: "text", maxLength: 110, placeholder: "Название клипа"});
+  const from = input("Начало, сек.", start, value => { start = value; source.seek(value); }, {min: 0, max: duration});
+  const to = input("Конец, сек.", end, value => { end = value; source.seek(value); }, {min: 0, max: duration});
+  function readTime(field) {
+    const time = Number(source.time().toFixed(3));
+    const control = field.querySelector("input");
+    control.value = time;
+    control.dispatchEvent(new Event("change"));
+  }
+  panel.addEventListener("toggle", () => panel.open ? source.load() : source.player.pause());
+  panel.append(source.player, element("div", {className: "controls-row"}, [
+    input("Перейти к позиции, сек.", 0, value => source.seek(value), {min: 0, max: duration}),
+    from, to, button("Начало из плеера", () => readTime(from)), button("Конец из плеера", () => readTime(to)),
+    element("label", {}, ["Название", title]),
+    button("Добавить клип", () => curate("add", {start, end, title: title.value})),
+  ]), button("Сохранить правки клипов", () => curate("save")));
+
+  const clips = [...state.draft].sort((a, b) => a.start - b.start);
+  if (clips.length) {
+    let current = clips[0].id;
+    const pick = select("Клип для разделения или объединения",
+      clips.map(c => [c.id, formatTime(c.start) + " · " + c.title]), current, value => { current = value; });
+    panel.append(element("div", {className: "controls-row"}, [
+      pick, button("Разделить в позиции плеера", () => curate("split", { ids: [current], start: source.time() })),
+      button("Объединить со следующим", () => {
+        const ordered = [...state.draft].sort((a, b) => a.start - b.start);
+        const next = ordered[ordered.findIndex(clip => clip.id === current) + 1];
+        if (!next) return errorMessage("После выбранного клипа нет следующего эпизода.");
+        curate("merge", { ids: [current, next.id] });
+      }),
+    ]));
+  }
+  return panel;
+}
+
+function candidateLibrary() {
+  const rows = state.job.candidate_library || [];
+  const draftIds = new Set(state.draft.map(clip => clip.candidate_id));
+  const panel = element("details", {className: "panel"}, [
+    element("summary", {textContent: "Все кандидаты · " + rows.length}),
+  ]);
+  if (!rows.length) panel.append(element("p", {textContent: "Список появится после анализа в новой версии Studio."}));
+  const statuses = {recommended: "Рекомендован", rejected: "Отклонён AI", reserve: "В резерве"};
+  for (const row of rows) {
+    const story = row.story || {};
+    const item = element("details", {className: "panel"}, [
+      element("summary", {textContent: formatTime(row.start) + "–" + formatTime(row.end) + " · " + row.title
+        + " · " + statuses[row.status] + (Number.isFinite(row.score) ? " · " + row.score + "/100" : "")}),
+      element("p", {textContent: row.review_reason}),
+      element("p", {className: "muted", textContent: "Исходное предложение · "
+        + formatTime(row.source_start) + "–" + formatTime(row.source_end)}),
+    ]);
+    const source = sourcePlayback(row.start, () => row.end);
+    source.player.addEventListener("timeupdate", () => {
+      if (!source.player.paused && source.time() >= row.end) source.player.pause();
+    });
+    item.addEventListener("toggle", () => item.open ? source.load() : source.player.pause());
+    item.append(source.player);
+    const lines = [["Хук", story.hook], ["Контекст", story.setup], ["Развитие", story.development],
+      ["Развязка", story.payoff || row.evidence], ["Конец", story.ending], ["Аудио", story.audio_evidence],
+      ["Видео", story.video_evidence], ["Уверенность", Number.isFinite(story.confidence) ? story.confidence + "%" : ""],
+      ["Длительность", story.duration_explanation], ["Проверка финального начала", story.exact_review?.opening],
+      ["Проверка финальной развязки", story.exact_review?.payoff]];
+    for (const [label, text] of lines) {
+      if (text) item.append(element("p", {textContent: label + " · " + text}));
+    }
+    if (!draftIds.has(row.candidate_id)) item.append(button("Добавить в клипы",
+      () => curate("restore", {ids: [row.candidate_id]})));
+    panel.append(item);
+  }
+  return panel;
+}
+
 function referencePlayer(clip, panel) {
   const wrap = element("div", { className: "crop-wrap" });
-  const player = element("video", { controls: true, preload: "metadata", playsInline: true });
+  let playClip = false;
+  const source = sourcePlayback(clip.start, () => playClip ? clip.end : Infinity);
+  const player = source.player;
   const layer = element("div", { className: "crop-overlay", hidden: true, ariaHidden: "true" });
   const rect = element("div", { className: "crop-rect", hidden: true });
   layer.append(rect);
   wrap.append(player, layer);
-  player.addEventListener("loadedmetadata", () => { player.currentTime = Math.max(0, clip.start - clip.reference_start); });
-  player.addEventListener("play", () => {
-    const time = player.currentTime + clip.reference_start;
-    if (time < clip.start || time >= clip.end - .05) player.currentTime = clip.start - clip.reference_start;
-  });
   player.addEventListener("timeupdate", () => {
-    if (!player.paused && player.currentTime + clip.reference_start >= clip.end) player.pause();
+    if (playClip && source.time() >= clip.end) {
+      playClip = false;
+      player.pause();
+    }
   });
-  function load() {
-    if (!player.src) player.src = "/api" + route("/media/" + clip.id + "/reference");
-  }
-  panel.addEventListener("toggle", () => {
-    if (panel.open) load();
-    else player.pause();
-  });
-  if (panel.open) load();
+  panel.addEventListener("toggle", () => panel.open ? source.load() : player.pause());
+  if (panel.open) source.load();
 
   let origin = null;
   let box = null;
@@ -533,29 +672,36 @@ function referencePlayer(clip, panel) {
     finish();
   });
   layer.addEventListener("pointercancel", finish);
-  tools.append(mode, button("Выделить вебку мышью", pick));
-  return { wrap, tools, player };
+  tools.append(mode, button("Выделить вебку мышью", pick), button("Смотреть клип", () => {
+    playClip = true;
+    source.seek(clip.start, true);
+  }));
+  return { wrap, tools, player, time: source.time, seek: source.seek };
 }
 
 function renderClips() {
   const root = $("clips");
-  root.hidden = !editPhases.has(state.job.status);
+  const interrupted = ["paused", "failed"].includes(state.job.status)
+    && state.job.operation === "analyze" && state.job.candidate_library?.length;
+  root.hidden = !editPhases.has(state.job.status) && !interrupted;
   if (root.hidden) return;
+  const sections = [sourceEditor(), candidateLibrary(),
+    element("h3", {textContent: "Подборка для экспорта"})];
   if (!state.draft.length) {
     const {covered_windows, candidates, finalists} = state.job;
     const counts = Number.isInteger(finalists)
       ? `Первичный поиск дал ${candidates ?? 0} кандидатов из ${covered_windows ?? 0} окон. Подробно проверено ${finalists}.`
       : `Просмотрено окон записи: ${covered_windows ?? 0}.`;
-    root.replaceChildren(element("div", { className: "panel muted", textContent:
+    root.replaceChildren(...sections, element("div", { className: "panel muted", textContent:
       "Готовых клипов нет. " + counts + " Ни один эпизод не прошёл проверку начала и развязки." }));
     return;
   }
-  root.replaceChildren(...state.draft.map((clip, index) => {
+  root.replaceChildren(...sections, ...state.draft.map((clip, index) => {
     const panel = element("details", { className: "panel clip", open: index === 0 });
     const original = state.job.clips.find((item) => item.id === clip.id);
     const summary = element("summary", {}, [
       element("strong", { textContent: clip.title }),
-      element("span", { textContent: formatTime(clip.start) + "–" + formatTime(clip.end) + (state.job.contextual_review ? "" : " · " + clip.score + "/100") }),
+      element("span", { textContent: formatTime(clip.start) + "–" + formatTime(clip.end) + (Number.isFinite(clip.score) ? " · " + clip.score + "/100" : "") }),
     ]);
     const reference = referencePlayer(clip, panel);
     const preview = element("video", { controls: true, preload: "none", className: "portrait", playsInline: true });
@@ -583,9 +729,9 @@ function renderClips() {
       }),
       element("div", { className: "controls-row" }, [
         input("Начало VOD, сек.", clip.start, (value) => { clip.start = value; clip.scripted = false; clip.ad_at = null; },
-          { min: clip.reference_start, max: clip.peak }),
+          { min: 0, max: state.job.source_info.duration }),
         input("Конец VOD, сек.", clip.end, (value) => { clip.end = value; clip.scripted = false; clip.ad_at = null; },
-          { min: clip.peak, max: clip.reference_end }),
+          { min: 0, max: state.job.source_info.duration }),
       ]),
       reference.tools,
     ]);
@@ -629,7 +775,7 @@ function renderClips() {
         input("Пауза от начала клипа, сек.", clip.ad_at, (value) => { clip.ad_at = value; },
           { min: .034, max: clip.end - clip.start }),
       ]), button("Взять точку из исходного плеера", () => {
-        const point = Number((reference.player.currentTime + clip.reference_start - clip.start).toFixed(3));
+        const point = Number((reference.time() - clip.start).toFixed(3));
         if (point <= 0 || point >= clip.end - clip.start) {
           errorMessage("Перейдите к паузе между репликами внутри выбранного клипа.");
           return;

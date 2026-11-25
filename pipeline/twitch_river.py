@@ -213,7 +213,7 @@ class RiverEditor(EditingModel):
         self.client.close()
 
     def query(self, prompt: str, schema: type[BaseModel], video: Path | None = None,
-              *, fps: float = SCAN_FPS, focus=None) -> tuple[BaseModel, dict]:
+              *, fps: float = SCAN_FPS, focus=None, focus_fps=None) -> tuple[BaseModel, dict]:
         content = [{"type": "text", "text": prompt}]
         counts = []
         if video and schema is CameraReview:
@@ -241,7 +241,7 @@ class RiverEditor(EditingModel):
                 start, end = max(0, focus-2), min(info.duration, focus+2)
                 if end > start:
                     content.append({"type": "text", "text": "Dense replay around the proposed action. Same timestamp origin."})
-                    content.extend(timestamped_frames(video, fps, width, height, start=start, duration=end-start, counts=counts))
+                    content.extend(timestamped_frames(video, focus_fps or fps, width, height, start=start, duration=end-start, counts=counts))
         payload = {
             "model": self.model,
             "messages": [{"role": "user", "content": content}],
@@ -292,7 +292,7 @@ class RiverEditor(EditingModel):
                 return {}
 
         record_remote("ai_payload", "ready", input_images=image_count, input_frames=sum(counts),
-                      requested_fps=fps, focus=focus, read_timeout=timeout.read)
+                      requested_fps=fps, focus=focus, focus_fps=focus_fps, read_timeout=timeout.read)
         usage = {"input": 0, "output": 0}
         for attempt in range(2):
             response = remote_call(self.provider, request, usage_from_response=reported_usage,
