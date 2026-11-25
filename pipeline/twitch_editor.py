@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from difflib import SequenceMatcher
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -16,7 +17,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from .highlight_trace import record_remote, remote_observer
-from .speech_integrity import tokens, check_speech_regions, write_json, source_hash
+from .speech_integrity import tokens, check_speech_regions, write_json, source_hash, same_spoken_tokens, same_unsubtitled_speech
 from .twitch_media import EditError, RATE, camera_box, ffmpeg, probe, wav
 
 GEMINI_MODEL = "gemini-3.8-flash"
@@ -1147,15 +1148,26 @@ class FishVoices:
         ), max_attempts=1)
 
 
+class DubVerificationError(EditError):
+    def __init__(self, message, recognized=None):
+        super().__init__(message)
+        self.recognized = recognized
+
+
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
     written = turn["russian"].split()
     actual = [word for segment in heard for word in segment.get("words", []) if tokens(word["word"])]
-    if not actual or tokens(" ".join(w["word"] for w in actual)) != tokens(turn["russian"]):
-        raise EditError("Распознанная русская озвучка расходится с текстом. Проверьте реплику или повторите синтез.")
+    recognized = " ".join(w["word"].strip() for w in actual)
+    matches = same_spoken_tokens(tokens(turn["russian"]), tokens(recognized))
+    if not matches and not build:
+        matches = same_unsubtitled_speech(turn["russian"], recognized)
+    if not actual or not matches:
+        raise DubVerificationError("Распознанная русская озвучка расходится с текстом. Проверьте реплику или повторите синтез.",
+                                   recognized=recognized)
     last_start = -1.
     for word in actual:
         if not (last_start <= word["start"] < min(word["end"], speech_length)) or word["start"] < 0:
-            raise EditError("ASR не смог подтвердить границы каждого русского слова.")
+            raise DubVerificationError("ASR не смог подтвердить границы каждого русского слова.", recognized=recognized)
         last_start = word["start"]
     if not build:
         return []
@@ -1174,6 +1186,26 @@ def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, bu
         cues.append({"start": turn["start"] + lo, "end": turn["start"] + hi, "text": chunk})
         cursor += count
     return cues
+
+
+@lru_cache(maxsize=1)
+def _dub_verifier(model_path: str):
+    from .transcriber import Transcriber
+
+    return Transcriber({"whisper": {**asr_settings(), "model_size": model_path, "language": "ru"}})
+
+
+def verified_dub_words(target, turn, duration, speech, build_captions):
+    heard = speech.read(target, "ru", vad_filter=False)
+    try:
+        return heard, captions_for_turn(turn, heard, duration, build=build_captions), None
+    except DubVerificationError:
+        path = os.environ.get("TWITCH_TTS_VERIFIER_PATH", "")
+        if not path or not (Path(path) / "model.bin").is_file():
+            raise
+        verifier = _dub_verifier(path)
+        alternative, _, _ = verifier.transcribe(str(target), vad_filter=False)
+        return alternative, captions_for_turn(turn, alternative, duration, build=build_captions), verifier.provenance("ru", False)
 
 
 def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: EditingModel,
@@ -1234,8 +1266,9 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 tmp.replace(target)
             if length <= limit + 0.015:
                 actual = probe(target, require_video=False).duration
-                heard = speech.read(target, "ru", vad_filter=False)
-                cues = captions_for_turn(result, heard, actual, build=build_captions)
+                heard, cues, alternate_asr = verified_dub_words(target, result, actual, speech, build_captions)
+                if alternate_asr:
+                    result["tts_verification_asr"] = alternate_asr
                 result["heard_words"] = [{"word": w["word"], "start": float(w["start"]),
                                           "end": min(float(w["end"]), actual)}
                                          for row in heard for w in row["words"] if tokens(w["word"])]
@@ -1243,7 +1276,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 result.update(voice_id=voice_id, tts_seconds=actual, tempo=tempo, tts_model=fish.model)
                 write_json(meta, {"turn": result, "wav_sha256": source_hash(target)})
                 return target, result, cues
-        raise EditError("Дубляж не помещается в одну из реплик. Сократите её или расширьте интервал.")
+        raise DubVerificationError("Дубляж не помещается в одну из реплик. Сократите её или расширьте интервал.")
     finally:
         trimmed.unlink(missing_ok=True)
         tmp.unlink(missing_ok=True)

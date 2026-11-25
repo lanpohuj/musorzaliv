@@ -13,6 +13,53 @@ from pipeline.twitch_workflow import Jobs
 
 
 class ManualAnnotationTests(unittest.TestCase):
+    def test_translation_repairs_only_missing_lines_and_reuses_parts(self):
+        from pipeline import manual_annotations as annotations, twitch_editor as editor
+
+        class Provider:
+            def __init__(self):
+                self.calls = []
+
+            def localize_manual_batch(self, indexed, story):
+                self.calls.append([row["text"] for row in indexed])
+                rows = [row for row in indexed if len(indexed) == 1 or row["index"] != 1]
+                return annotations.Localization(lines=[
+                    annotations.LocalizedLine(index=row["index"], russian="Точный перевод " + row["text"],
+                                              role="streamer", emotion="neutral") for row in rows]), {"input": 1, "output": 1}
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = Jobs(root/"jobs", root/"out").create("", "translation")
+            provider = Provider()
+            transcript = [dict(start=i, end=i+.9, text=word) for i, word in enumerate(("first", "middle", "last"))]
+            clip = {"manual_content": {"topic": "fixture"}}
+            with patch.object(editor, "analysis_config", return_value=("Fixture", "test", True)):
+                for _ in range(2):
+                    script = job._manual_translation("source-key", transcript, clip, lambda: provider, None)
+                    self.assertEqual([t.english for t in script.turns], ["first", "middle", "last"])
+                    self.assertEqual([t.start for t in script.turns], [0., 1., 2.])
+            self.assertEqual(provider.calls, [["first", "middle", "last"], ["middle"]])
+
+    def test_rejected_local_validation_is_not_an_ambiguous_river_response(self):
+        from pipeline import twitch_editor as editor
+        from pipeline.highlight_trace import SelectionTrace
+        from pipeline.twitch_river import RIVER_MODEL
+
+        def reject():
+            editor.record_remote("ai_dispatch", "started", projected_usd=.02)
+            editor.record_remote("ai_attempt", "response", input_tokens=100, output_tokens=40)
+            raise media.EditError("invalid received reply")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = Jobs(root/"jobs", root/"out").create("", "river")
+            trace = SelectionTrace(job.folder, "source", 10., "manual-script")
+            with patch.object(editor, "analysis_config", return_value=("River", RIVER_MODEL, True)):
+                with self.assertRaisesRegex(media.EditError, "invalid received reply"):
+                    job._cloud_cache(["manual-title-v2"], editor.OverlayTitles, reject, trace=trace)
+            self.assertIsNone(job.river_state.latest_uncommitted())
+            self.assertGreater(job.river_state._read()["spent"], 0)
+
     def test_local_asr_exposes_review_coordinates_without_contacting_providers(self):
         from pipeline import twitch_editor as editor
 

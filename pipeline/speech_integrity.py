@@ -27,6 +27,52 @@ def tokens(text):
     return re.findall(r"[^\W_]+", text.casefold().replace("ё", "е").replace("’", "'"), re.UNICODE)
 
 
+RUSSIAN_CARDINAL_TOKENS = dict(zip(
+    ("ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать "
+     "тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать двадцать "
+     "тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто сто").split(),
+    [str(n) for n in (*range(21), *range(30, 101, 10))], strict=True))
+RUSSIAN_CARDINAL_TOKENS.update(нуль="0", одна="1", одно="1", одну="1", две="2")
+
+
+def same_spoken_tokens(expected, actual):
+    """Accept known ASR notation differences that leave meaning and token counts intact."""
+    return len(expected) == len(actual) and all(
+        a == b or RUSSIAN_CARDINAL_TOKENS.get(a) == b or RUSSIAN_CARDINAL_TOKENS.get(b) == a
+        # The unstressed particle in this fixed concessive phrase sounds like «не».
+        or (a == "ни" and b == "не" and expected[i-1:i+2] == ["что", "ни", "сделай"])
+        for i, (a, b) in enumerate(zip(expected, actual, strict=True)))
+
+
+# Whisper often transcribes a spoken button or name using its on-screen spelling.
+SPOKEN_VIDEO_NAMES = {
+    ("гта",): "gta", ("рпг",): "rpg", ("игрек",): "y",
+    ("эл", "ти"): "lt", ("эл", "2"): "l2",
+    ("райди", "ми"): "rydeme", ("райд", "ми"): "rydeme",
+    ("ryde", "mi"): "rydeme", ("ryde", "me"): "rydeme",
+}
+
+
+def same_unsubtitled_speech(expected, actual):
+    """Compare equivalent readings without needing a one-to-one caption alignment."""
+    def normalized(text):
+        words = tokens(re.sub(r"№\s*(?=\d)", "номер ", text))
+        words = [RUSSIAN_CARDINAL_TOKENS.get(word, word) for word in words]
+        result = []
+        i = 0
+        while i < len(words):
+            pair = tuple(words[i:i+2])
+            if len(pair) == 2 and pair in SPOKEN_VIDEO_NAMES:
+                result.append(SPOKEN_VIDEO_NAMES[pair])
+                i += 2
+            else:
+                result.append(SPOKEN_VIDEO_NAMES.get((words[i],), words[i]))
+                i += 1
+        return result
+
+    return same_spoken_tokens(normalized(expected), normalized(actual))
+
+
 def transcript_warnings(transcript, start, end, has_audio):
     """Report local ASR uncertainty using the original video clock."""
     warnings = []

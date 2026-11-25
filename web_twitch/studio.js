@@ -1029,6 +1029,14 @@ function renderClips() {
       controls.prepend(element("p", {className: "muted", textContent: labels
         .map(([key, name]) => name + (stage[key] ? " ✓" : " —")).join(" · ")}));
       if (clip.manual_error) controls.prepend(element("p", {className: "notice error", textContent: clip.manual_error}));
+      if (original.tts_issues?.length) {
+        const issues = original.tts_issues.map(issue => element("li", {textContent:
+          formatTime(issue.source_s) + " · " + issue.message + " Текст: " + issue.expected
+          + (issue.recognized == null ? "" : " Распознано: " + (issue.recognized || "речь отсутствует"))}));
+        controls.prepend(element("details", {className: "panel"}, [
+          element("summary", {textContent: "Реплики для проверки · " + issues.length}), element("ul", {}, issues),
+        ]));
+      }
       const warnings = original.local_asr?.warnings || [];
       if (warnings.length && !clip.scripted && !hasPreview) {
         const list = element("ul", {className: "local-asr-warnings"}, warnings.map(warning =>

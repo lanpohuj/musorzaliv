@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from functools import lru_cache
@@ -145,10 +146,11 @@ class Job:
             rates = RIVER_RATES.get(model) if provider == "River" else None
 
             dispatched = False
+            responded = False
             uncertain_error = None
 
             def observe(stage, decision, **metrics):
-                nonlocal dispatched, uncertain_error
+                nonlocal dispatched, responded, uncertain_error
                 if rates and "input_tokens" in metrics and "output_tokens" in metrics:
                     metrics["estimated_usd"] = round(
                         (metrics["input_tokens"] * rates[0] + metrics["output_tokens"] * rates[1]) / 1_000_000, 8)
@@ -156,9 +158,11 @@ class Job:
                     if stage == "ai_dispatch":
                         self.river_state.event(cache_id, stage, decision, dict(details, operation=operation), metrics)
                         dispatched = True
+                        responded = False
                     elif stage == "ai_attempt" and dispatched:
                         self.river_state.event(cache_id, stage, decision, details, metrics)
                         dispatched = False
+                        responded = decision == "response"
                         if decision == "failed" and not metrics.get("safe_rejection"):
                             uncertain_error = metrics.get("error_type")
                     elif stage == "ai_response" and not metrics.get("will_retry"):
@@ -179,6 +183,9 @@ class Job:
                     pending = self.river_state.pending(cache_id)
                     if pending:
                         raise RiverUncertain(pending, uncertain_error) from error
+                if paid_analysis and responded and isinstance(error, media.EditError):
+                    # A received reply rejected by local validation is not a lost response.
+                    self.river_state.complete(cache_id)
                 raise
             finally:
                 remote_observer.reset(scope)
@@ -960,22 +967,29 @@ class Job:
     def _manual_translation(self, identity, transcript, clip, get_model, trace):
         turns = []
         story = clip["manual_content"]
+        story_key = editor.stable_id(story)
+
+        def translate(rows, stage):
+            indexed = [dict(index=i, **{k: row[k] for k in ("start", "end", "text")}) for i, row in enumerate(rows)]
+            result, _ = self._cloud_cache([stage, identity, indexed, story_key], manual_annotations.Localization,
+                                          lambda: get_model().localize_manual_batch(indexed, story), trace=trace)
+            counts = Counter(line.index for line in result.lines)
+            return {line.index: line for line in result.lines
+                    if 0 <= line.index < len(rows) and counts[line.index] == 1
+                    and re.search(r"[А-Яа-яЁё]", line.russian) and not re.search(r"[一-鿿]", line.russian)}
+
         for source_rows in manual_annotations.translation_groups(transcript):
-            indexed = [dict(index=i, **{k: row[k] for k in ("start", "end", "text")}) for i, row in enumerate(source_rows)]
-
-            def translate():
-                reply, usage = get_model().localize_manual_batch(indexed, story)
-                if sorted(row.index for row in reply.lines) != list(range(len(indexed))):
-                    raise media.EditError("В переводе пропущены или повторены исходные реплики.")
-                if any(not re.search(r"[А-Яа-яЁё]", row.russian) or re.search(r"[一-鿿]", row.russian)
-                       for row in reply.lines):
-                    raise media.EditError("Проверьте язык перевода реплики.")
-                return reply, usage
-
-            result, _ = self._cloud_cache(["manual-translation-v1", identity, indexed, editor.stable_id(story)],
-                                          manual_annotations.Localization, translate, trace=trace)
-            for line in sorted(result.lines, key=lambda row: row.index):
-                source = indexed[line.index]
+            accepted = translate(source_rows, "manual-translation-v1")
+            missing = [i for i in range(len(source_rows)) if i not in accepted]
+            if missing:
+                if trace:
+                    trace.record("manual_translation", "repair", missing=len(missing), total=len(source_rows))
+                repaired = translate([source_rows[i] for i in missing], "manual-translation-repair-v1")
+                if len(repaired) != len(missing):
+                    raise media.EditError("В переводе есть неполные реплики. Проверьте текст и времена исходника.")
+                accepted.update({i: repaired[j] for j, i in enumerate(missing)})
+            for i, source in enumerate(source_rows):
+                line = accepted[i]
                 turns.append(editor.Turn(start=source["start"], end=source["end"], english=source["text"],
                                          russian=line.russian, role=line.role, emotion=line.emotion))
         return editor.Script(turns=turns, cameras=[])
@@ -1254,6 +1268,8 @@ class Job:
                     return
             ad, ad_info = self._ad(data, clip)
             parts, cues, resolved = [], [], []
+            if trace:
+                clip.pop("tts_issues", None)
             split = media.frames(clip["ad_at"]) / media.FPS if ad else None
             if captions_enabled and not synthesize:
                 cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
@@ -1275,6 +1291,13 @@ class Job:
                                                              **({} if captions_enabled else {"build_captions": False}))
                 except RiverAnalysisStop:
                     raise
+                except editor.DubVerificationError as error:
+                    if not trace:
+                        raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
+                    clip.setdefault("tts_issues", []).append(dict(index=i, source_s=round(clip["start"]+turn["start"], 3),
+                        expected=turn["russian"], recognized=error.recognized, message=str(error)))
+                    self.update(clips=clips)
+                    continue
                 except media.EditError as error:
                     raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
                 parts.append({"start": spoken["start"], "end": spoken["end"], "path": path})
@@ -1284,6 +1307,8 @@ class Job:
                 spoken["output_audio_end"] = spoken["output_slot_start"] + spoken["tts_seconds"]
                 spoken["output_captions"] = [dict(c, start=c["start"]+shift, end=c["end"]+shift) for c in captions]
                 resolved.append(spoken)
+            if clip.get("tts_issues"):
+                raise media.EditError(f"«{clip['title']}»: проверьте реплики дубляжа ({len(clip['tts_issues'])}).")
             voice = work / "voice.wav" if parts else None
             if voice:
                 media.voice_track(parts, clip["end"] - clip["start"], voice)

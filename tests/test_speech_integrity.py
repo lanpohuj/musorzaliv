@@ -4,6 +4,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from pipeline import twitch_editor as editor, twitch_media as media
+from pipeline.speech_integrity import same_spoken_tokens, same_unsubtitled_speech
 from pipeline.twitch_workflow import Jobs
 
 
@@ -13,6 +14,58 @@ def line(at, text):
 
 
 class SpeechIntegrityTests(TestCase):
+    def test_numeric_asr_notation_is_accepted_without_accepting_a_different_amount(self):
+        words = [{"word": value, "start": i*.2, "end": (i+1)*.2}
+                 for i, value in enumerate(("заработай", "5", "тысяч", "и", "сохрани", "50", "тысяч"))]
+        turn = {"start": 2., "russian": "Заработай пять тысяч и сохрани пятьдесят тысяч."}
+        cues = editor.captions_for_turn(turn, [{"words": words}], 1.5)
+        self.assertEqual(" ".join(c["text"] for c in cues), turn["russian"])
+        self.assertAlmostEqual(cues[0]["start"], 2.)
+        self.assertAlmostEqual(cues[-1]["end"], 3.4)
+        words[1]["word"] = "50"
+        with self.assertRaises(media.EditError):
+            editor.captions_for_turn(turn, [{"words": words}], 1.5, build=False)
+
+    def test_spelling_variant_in_concessive_phrase_does_not_relax_negation(self):
+        self.assertTrue(same_spoken_tokens("что ни сделай три звезды".split(), "что не сделай 3 звезды".split()))
+        self.assertFalse(same_spoken_tokens("не делай этого".split(), "ни делай этого".split()))
+        self.assertFalse(same_spoken_tokens("не делай этого".split(), "делай этого".split()))
+
+    def test_failed_word_check_reports_recognized_text(self):
+        turn = {"start": 0., "russian": "Не открывай дверь"}
+        words = [{"word": "Открывай", "start": 0., "end": .4}, {"word": "дверь", "start": .4, "end": .7}]
+        with self.assertRaises(editor.DubVerificationError) as error:
+            editor.captions_for_turn(turn, [{"words": words}], 1., build=False)
+        self.assertEqual(error.exception.recognized, "Открывай дверь")
+
+    def test_game_button_and_chapter_orthography_preserve_meaning(self):
+        expected = "В ГТА ошибка номер десять. Не зажимай игрек или эл два в приложении Райди Ми."
+        actual = "В GTA ошибка №10. Не зажимай Y или L2 в приложении Ryde Mi."
+        self.assertTrue(same_unsubtitled_speech(expected, actual))
+        self.assertFalse(same_unsubtitled_speech(expected, actual.replace("L2", "LT")))
+        self.assertFalse(same_unsubtitled_speech(expected, actual.replace("№10", "№11")))
+        self.assertFalse(same_unsubtitled_speech(expected, actual.replace("Не ", "")))
+
+    def test_local_verifier_must_independently_confirm_all_words(self):
+        turn = {"start": 0., "russian": "Не открывай"}
+        speech = Mock()
+        verifier = Mock()
+        primary = [{"words": [{"word": "Открывай", "start": .1, "end": .5}]}]
+        recognized = [{"words": [{"word": "Не", "start": 0., "end": .1}, *primary[0]["words"]]}]
+        speech.read.return_value = primary
+        verifier.transcribe.return_value = (recognized, None, "ru")
+        verifier.provenance.return_value = {"model": "local-second-pass"}
+        with TemporaryDirectory() as tmp:
+            (Path(tmp)/"model.bin").touch()
+            with (patch.dict("os.environ", TWITCH_TTS_VERIFIER_PATH=tmp),
+                  patch.object(editor, "_dub_verifier", return_value=verifier)):
+                heard, _, provenance = editor.verified_dub_words(Path(tmp)/"audio.wav", turn, 1., speech, False)
+                self.assertEqual(heard, recognized)
+                self.assertEqual(provenance["model"], "local-second-pass")
+                verifier.transcribe.return_value = (primary, None, "ru")
+                with self.assertRaises(editor.DubVerificationError):
+                    editor.verified_dub_words(Path(tmp)/"audio.wav", turn, 1., speech, False)
+
     def test_missing_middle_is_rejected_before_saving_script(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
