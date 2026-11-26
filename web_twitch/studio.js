@@ -48,10 +48,19 @@ async function api(path, options = {}) {
     const data = await response.json().catch(() => ({}));
     const fallback = response.status >= 500 ? "Сервер Studio не смог выполнить запрос. Обновите состояние задачи и повторите."
       : response.status === 403 ? "Доступ к запросу истёк. Обновите страницу Studio." : "Запрос не выполнен.";
-    const detail = response.status === 403 ? fallback : (data.detail ? stringifyError(data.detail) : fallback);
+    const detail = response.status === 403 ? fallback
+      : data.source_error ? sourceFailure(data.source_error) : data.detail ? stringifyError(data.detail) : fallback;
     throw new Error(detail + " (HTTP " + response.status + ")");
   }
   return response;
+}
+
+function sourceFailure(error) {
+  const stage = {url: "Проверка ссылки", dependencies: "Проверка зависимостей", metadata: "Получение метаданных",
+    download: "Загрузка", merge: "Объединение дорожек", probe: "Проверка файла",
+    thumbnail: "Подготовка контрольного кадра", load: "Подготовка исходника"}[error.stage] || "Подготовка исходника";
+  return stage + " · " + error.message + " " + error.action + " Код: " + error.code
+    + (error.exit_code != null ? ", yt-dlp: " + error.exit_code : "") + " · Журнал: " + error.diagnostic_id;
 }
 
 const json = async (path, options) => (await api(path, options)).json();
@@ -157,7 +166,7 @@ function apply(job, keepDraft = false) {
   }
   const note = $("state-note");
   const reserve = job.analysis_remaining || {};
-  note.textContent = job.error || job.live_summary || (job.status === "review" && (reserve.candidates || reserve.windows)
+  note.textContent = (job.source_error ? sourceFailure(job.source_error) : job.error) || job.live_summary || (job.status === "review" && (reserve.candidates || reserve.windows)
     ? `В резерве ${reserve.candidates || 0} кандидатов и ${reserve.windows || 0} визуальных окон.` : "");
   if (["failed", "paused", "review"].includes(job.status) && job.analysis_stats)
     note.textContent = [note.textContent, analysisProgress(job.analysis_stats).replace(/^ · /, "")].filter(Boolean).join(" · ");
@@ -427,7 +436,8 @@ function renderActions() {
   }
   if (job.status === "failed") {
     if (job.operation !== "export" || job.manual_mode) add("Вернуться к настройкам", "back", "secondary");
-    add(job.operation === "analyze" ? "Продолжить анализ" : "Повторить этап", "retry", "primary");
+    if (job.source_error?.retryable !== false)
+      add(job.operation === "analyze" ? "Продолжить анализ" : "Повторить этап", "retry", "primary");
   }
   if (job.status === "done" || job.status === "failed" && job.manual_mode && job.files?.length) {
     panel.append(button("Открыть папку", () => perform(() => json(route("/open"), { method: "POST" })),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib.util import find_spec
 import json
 import math
 from pathlib import Path
@@ -10,7 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from .subtitles import format_ass_time
 from .overlay import title_event, title_style
@@ -34,6 +36,21 @@ class EditError(Exception):
     """An actionable error that can be displayed in the local UI."""
 
 
+class SourceError(EditError):
+    def __init__(self, code: str, stage: str, message: str, action: str, *, exit_code=None, retryable=True):
+        super().__init__(message)
+        self.code = code
+        self.stage = stage
+        self.action = action
+        self.exit_code = exit_code
+        self.retryable = retryable
+        self.diagnostic_id = uuid4().hex[:12]
+
+    def public(self) -> dict:
+        return dict(code=self.code, stage=self.stage, message=str(self), action=self.action,
+                    exit_code=self.exit_code, retryable=self.retryable, diagnostic_id=self.diagnostic_id)
+
+
 @dataclass(frozen=True)
 class Media:
     duration: float
@@ -43,6 +60,7 @@ class Media:
     video_codec: str = ""
     audio_codec: str = ""
     audio_duration: float | None = None
+    format_name: str = ""
 
 
 def executable(name: str) -> str:
@@ -97,7 +115,161 @@ def probe(path: Path, *, require_video: bool = True) -> Media:
     except (KeyError, ValueError, TypeError):
         audio_duration = None
     return Media(duration, width, height, bool(audio), video.get("codec_name", ""),
-                 audio.get("codec_name", ""), audio_duration)
+                 audio.get("codec_name", ""), audio_duration, data.get("format", {}).get("format_name", ""))
+
+
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+                 "youtu.be", "www.youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com"}
+
+
+def youtube_url(raw: str) -> str:
+    """Return a canonical URL for a single YouTube video, or an empty string for other hosts."""
+    cleaned = raw.strip().strip(" \t\r\n<>()[]{}\"'«»“”,.;!?")
+    error = SourceError("youtube_url", "url", "Нужна ссылка на конкретное видео YouTube.",
+                        "Скопируйте ссылку «Поделиться» и вставьте её целиком.", retryable=False)
+    try:
+        url = urlsplit(cleaned)
+    except ValueError:
+        raise error from None
+    if url.hostname not in YOUTUBE_HOSTS:
+        return ""
+    if any(character.isspace() for character in cleaned) or url.scheme not in {"http", "https"} or url.netloc.lower() != url.hostname:
+        raise error
+    if url.path.rstrip("/") == "/watch" and url.hostname not in {"youtu.be", "www.youtu.be"}:
+        ids = parse_qs(url.query, keep_blank_values=True).get("v", [])
+        video_id = ids[0] if len(ids) == 1 else ""
+    else:
+        prefix = "" if url.hostname in {"youtu.be", "www.youtu.be"} else "(?:shorts|live|embed|v)/"
+        match = re.fullmatch(r"/" + prefix + r"([A-Za-z0-9_-]{11})/?", url.path)
+        video_id = match.group(1) if match else ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        raise error
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def _youtube_command(url: str, output: Path) -> list[str]:
+    from .downloader import find_js_runtime
+
+    install = "Обновите зависимости Studio командой .venv-twitch/bin/python -m pip install -r requirements-twitch.txt."
+    if not find_spec("yt_dlp"):
+        raise SourceError("ytdlp_missing", "dependencies", "В Python-окружении Studio отсутствует yt-dlp.", install)
+    runtime = find_js_runtime()
+    if not runtime:
+        raise SourceError("youtube_js_missing", "dependencies", "Studio не нашла JavaScript-движок для YouTube.",
+                          "Установите Deno или Node.js 22+ и перезапустите Studio.")
+    if not find_spec("yt_dlp_ejs"):
+        raise SourceError("youtube_ejs_missing", "dependencies", "В Python-окружении Studio отсутствует yt-dlp-ejs.", install)
+    for name in ("ffmpeg", "ffprobe"):
+        if not shutil.which(executable(name)):
+            raise SourceError(f"{name}_missing", "dependencies", f"Studio не нашла {name}.",
+                              "Установите FFmpeg и перезапустите Studio.")
+    command = [
+        sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--continue", "--part",
+        "--no-progress", "--socket-timeout", "25", "--retries", "2", "--fragment-retries", "3",
+        "--extractor-retries", "1", "--abort-on-unavailable-fragments",
+        "--js-runtimes", runtime, "--ffmpeg-location", executable("ffmpeg"),
+        "-f", "bv[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv[height<=720]+ba/b[height<=720]/b",
+        "--merge-output-format", "mp4", "--remux-video", "mp4", "--embed-chapters",
+        "--max-filesize", "20G", "-o", str(output.with_suffix(".%(ext)s")),
+    ]
+    return [*command, "--", url]
+
+
+def _youtube_failure(stderr: str, returncode: int | None) -> SourceError:
+    # Match fixed phrases and retain the exit code. The subprocess text can contain signed URLs.
+    lines = stderr.lower().splitlines()
+    failure = "\n".join(line for line in lines if line.startswith("error:")) or "\n".join(lines)
+    local = "Проверьте доступность ролика в браузере или выберите разрешённый локальный файл."
+    if "http error 429" in failure or ("confirm you" in failure and "http error 429" in stderr.lower()):
+        code, stage, message, action = ("youtube_rate_limited", "metadata", "YouTube ограничил запросы (HTTP 429).",
+                                        "Подождите и повторите загрузку. " + local)
+    elif ("confirm you" in failure and "bot" in failure) or "login required" in failure:
+        code, stage, message, action = ("youtube_sign_in", "metadata", "YouTube требует подтвердить вход.",
+                                        "Откройте ролик в браузере. Для разрешённой записи можно выбрать локальный файл.")
+    elif any(token in failure for token in ("private video", "video is private", "video unavailable", "not available in your country",
+                                            "members-only", "sign in to confirm your age", "has been removed")):
+        code, stage, message, action = "youtube_unavailable", "metadata", "YouTube сообщает, что ролик недоступен.", local
+    elif any(token in failure for token in ("postprocessing", "[merger]", "unable to merge")):
+        code, stage, message, action = ("source_merge", "merge", "FFmpeg не смог объединить или сохранить дорожки.",
+                                        "Проверьте FFmpeg и свободное место, затем повторите этап.")
+    elif "http error 403" in failure:
+        code, stage, message, action = "youtube_forbidden", "download", "YouTube отказал в доступе (HTTP 403).", local
+    elif "format is not available" in failure or "no video formats found" in failure:
+        code, stage, message, action = ("youtube_format", "metadata", "YouTube не предоставил пригодный видеоформат.", local)
+    elif any(token in failure for token in ("timed out", "connection reset", "network is unreachable", "unable to download",
+                                            "connection refused", "temporary failure in name resolution")):
+        code, stage, message, action = ("source_network", "download", "Загрузка прервалась из-за сетевого сбоя.",
+                                        "Проверьте соединение и повторите этап. Доступные части загрузки сохранены.")
+    else:
+        code, stage, message, action = ("source_download_failed", "download", "yt-dlp завершил загрузку с ошибкой.",
+                                        "Повторите этап. Если ошибка сохранится, сохраните идентификатор диагностики.")
+    return SourceError(code, stage, message, action, exit_code=returncode)
+
+
+def _validate_youtube_file(path: Path) -> None:
+    try:
+        info = probe(path)
+        if (not info.audio_codec or not info.video_codec or not info.width or not info.height
+                or "mp4" not in info.format_name.split(",")):
+            raise EditError("MP4 streams missing")
+        ffmpeg("-ss", str(max(0, info.duration - .5)), "-xerror", "-i", str(path), "-map", "0:v:0",
+               "-map", "0:a:0", "-t", "0.25", "-f", "null", "-", timeout=30)
+    except EditError:
+        raise SourceError("source_invalid", "probe", "Файл YouTube повреждён или не содержит читаемых видео и звука.",
+                          "Повторите загрузку или выберите исправный локальный файл.") from None
+
+
+def fetch_youtube(url: str, folder: Path) -> Path:
+    url = youtube_url(url)
+    if not url:
+        raise SourceError("youtube_url", "url", "Нужна ссылка на конкретное видео YouTube.",
+                          "Скопируйте ссылку «Поделиться».", retryable=False)
+    source = folder / "source.mp4"
+    if source.is_file():
+        try:
+            _validate_youtube_file(source)
+            return source
+        except SourceError:
+            pass
+    stage = folder / (".youtube-" + url.rsplit("=", 1)[1])
+    stage.mkdir(exist_ok=True, mode=0o700)
+    staged = stage / source.name
+    if shutil.disk_usage(stage).free < 1024**3:
+        raise SourceError("source_disk", "download", "Свободного места меньше 1 ГиБ.",
+                          "Освободите место на диске и повторите этап.")
+    command = _youtube_command(url, staged)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=8*3600)
+    except subprocess.TimeoutExpired:
+        raise _youtube_failure("connection timed out", None) from None
+    except FileNotFoundError:
+        raise SourceError("ytdlp_missing", "dependencies", "Не удалось запустить yt-dlp в окружении Studio.",
+                          "Переустановите зависимости Studio и повторите этап.") from None
+    if result.returncode:
+        raise _youtube_failure(result.stderr, result.returncode)
+    if not staged.is_file():
+        raise SourceError("source_missing", "download", "yt-dlp не сохранил итоговый MP4.",
+                          "Проверьте доступность формата и размер записи. Studio принимает файлы до 20 ГиБ.",
+                          exit_code=0)
+    try:
+        if staged.stat().st_size > MAX_UPLOAD:
+            raise SourceError("source_too_large", "probe", "Размер видео превышает 20 ГиБ.",
+                              "Подготовьте локальную копию меньшего размера.")
+        _validate_youtube_file(staged)
+    except SourceError:
+        staged.unlink()
+        raise
+    if source.exists():
+        # Keep the previous bytes available for diagnosis even if this retry repaired them.
+        source.replace(stage / f"replaced-{uuid4().hex[:12]}.mp4")
+    staged.replace(source)
+    return source
+
+
+def fetch_source(folder: Path, *, youtube: str = "", vod: str = "") -> Path:
+    if youtube:
+        return fetch_youtube(youtube, folder)
+    return fetch_vod(vod, folder)
 
 
 def twitch_id(url: str) -> str:

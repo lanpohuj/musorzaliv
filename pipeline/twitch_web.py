@@ -6,6 +6,7 @@ import argparse
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from hashlib import sha256
+import logging
 import mimetypes
 import os
 from pathlib import Path
@@ -291,7 +292,12 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
 
     @app.exception_handler(media.EditError)
     async def edit_error(_: Request, error: media.EditError):
-        return JSONResponse({"detail": str(error)}, status_code=400)
+        details = {"detail": str(error)}
+        if isinstance(error, media.SourceError):
+            details["source_error"] = error.public()
+            logging.getLogger(__name__).warning("source %s stage=%s code=%s", error.diagnostic_id,
+                                                error.stage, error.code)
+        return JSONResponse(details, status_code=400)
 
     def authorized(request: Request):
         if not secrets.compare_digest(token, request.headers.get("x-twitch-token", "")):
@@ -426,12 +432,13 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
 
     @app.post("/api/jobs", dependencies=write)
     def new_job(options: NewJob):
-        channel = channel_name(options.url)
+        url = media.youtube_url(options.url) or options.url.strip()
+        channel = channel_name(url)
         if channel:
             if not editor.analysis_config()[2]:
                 raise media.EditError("Для анализа эфира настройте провайдера.")
             return live.start(channel, overlay_mode=options.overlay_mode, dubbing=options.dubbing)
-        job = manager.create(options.url.strip(), Path(options.label).name,
+        job = manager.create(url, Path(options.label).name,
                              overlay_mode=options.overlay_mode, dubbing=options.dubbing)
         return manager.start(job, "load") if options.url.strip() else job.read()
 

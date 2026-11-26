@@ -92,7 +92,7 @@ class OverlayTests(unittest.TestCase):
                     self.assertEqual(any(",Subtitle," in line for line in ass.splitlines() if line.startswith("Dialogue:")), captions)
                     self.assertEqual(any(",HookTitle," in line for line in ass.splitlines() if line.startswith("Dialogue:")), title)
 
-    def test_youtube_uses_existing_downloader_and_keeps_job_settings(self):
+    def test_youtube_uses_studio_downloader_and_keeps_job_settings(self):
         from unittest.mock import patch
         from pipeline.twitch_workflow import Jobs
         with tempfile.TemporaryDirectory() as tmp:
@@ -100,15 +100,14 @@ class OverlayTests(unittest.TestCase):
             url = "https://www.youtube.com/watch?v=r3oAEokOT5w"
             job = Jobs(root / "jobs", root / "out").create(url, "Example", overlay_mode="title_only", dubbing=False)
 
-            def download(link, folder, *, embed_chapters):
+            def download(link, folder):
                 self.assertEqual(link, url)
-                self.assertTrue(embed_chapters)
-                path = Path(folder) / "fixture.mp4"
+                path = Path(folder) / "source.mp4"
                 path.write_bytes(b"fixture")
-                return [str(path)]
+                return path
 
             info = twitch_media.Media(5, 320, 180, True)
-            with (patch("pipeline.downloader.download_youtube_video", side_effect=download),
+            with (patch.object(twitch_media, "fetch_youtube", side_effect=download),
                   patch.object(twitch_media, "probe", return_value=info), patch.object(twitch_media, "still")):
                 job.prepare_source()
             self.assertEqual(job.read()["status"], "source_ready")

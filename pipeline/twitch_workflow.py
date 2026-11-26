@@ -89,25 +89,24 @@ class Job:
 
     def prepare_source(self) -> None:
         state = self.read()
-        self.progress("Загрузка записи Twitch…" if state["vod"] else "Проверка файла…", 0, 1)
-        if state.get("youtube_url"):
-            from .downloader import download_youtube_video
-            with TemporaryDirectory(dir=self.folder, prefix="youtube-") as directory:
-                paths = download_youtube_video(state["youtube_url"], directory, embed_chapters=True)
-                if len(paths) != 1:
-                    raise media.EditError("YouTube не вернул один видеофайл.")
-                downloaded = Path(paths[0])
-                path = self.folder / ("source" + downloaded.suffix)
-                downloaded.replace(path)
-        elif state["vod"]:
-            path = media.fetch_vod(state["vod"], self.folder)
+        youtube = state.get("youtube_url")
+        vod = state["vod"]
+        if youtube or vod:
+            self.progress("Подготовка исходника YouTube…" if youtube else "Загрузка записи Twitch…", 0, 3)
+            path = media.fetch_source(self.folder, youtube=youtube or "", vod=vod)
         else:
             if not state.get("source"):
                 raise media.EditError("Выберите локальный видеофайл.")
             path = self.source
+        self.progress("Проверка видеодорожек и длительности…", 1, 3)
         info = media.probe(path)
         still = self.folder / "source.jpg"
-        media.still(path, min(info.duration / 2, 15), still)
+        self.progress("Подготовка контрольного кадра…", 2, 3)
+        try:
+            media.still(path, min(info.duration / 2, 15), still)
+        except media.EditError:
+            raise media.SourceError("source_thumbnail", "thumbnail", "FFmpeg не смог извлечь контрольный кадр.",
+                                    "Повторите этап. Проверенный исходник сохранён.") from None
         self.update(source=path.name, source_info=asdict(info), estimate=editor.estimate(info.duration, twitch_vod=bool(state["vod"])),
                     status="source_ready", progress=None)
 
@@ -1672,11 +1671,7 @@ class Jobs:
         return job
 
     def create(self, url: str, label: str, *, overlay_mode=DEFAULT_MODE, dubbing=None) -> Job:
-        from urllib.parse import urlsplit
-        parsed = urlsplit(url)
-        youtube = url if parsed.scheme == "https" and parsed.hostname in {
-            "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"
-        } else ""
+        youtube = media.youtube_url(url)
         vod = media.twitch_id(url) if url and not youtube else ""
         if youtube and dubbing is None:
             dubbing = False
@@ -1743,6 +1738,8 @@ class Jobs:
             elif action == "retry":
                 if status not in {"failed", "paused"} or state.get("operation") not in BUSY:
                     raise media.EditError("Нет прерванного этапа.")
+                if (state.get("source_error") or {}).get("retryable") is False:
+                    raise media.EditError("Создайте задачу с исправленной ссылкой.")
                 action = state["operation"]
             elif action not in NEXT or status not in NEXT[action]:
                 raise media.EditError("Этот этап сейчас недоступен.")
@@ -1768,6 +1765,7 @@ class Jobs:
                 changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
             new_state = job.update(**(changes or {}), status=BUSY[action], operation=action,
                                    previous=status if status != "failed" else state.get("previous"), error=None,
+                                   source_error=None,
                                    progress={"message": "Этап в очереди…", "done": 0, "total": 1})
             if action == "analyze" and self.analysis_worker is not None:
                 self.analysis_jobs[job.id] = job
@@ -1786,11 +1784,26 @@ class Jobs:
             job.update(status="paused", error=None, progress=None)
         except RiverUncertain as error:
             job.update(status="failed", error=str(error), progress=None, river_uncertain=error.pending)
+        except media.SourceError as error:
+            Jobs._source_failure(job, error)
         except media.EditError as error:
             job.update(status="failed", error=str(error), progress=None)
         except Exception as error:
             # Trace locations help diagnose local errors without logging credentials or provider bodies.
+            if action == "load":
+                failure = media.SourceError("source_unexpected", "load", "Не удалось подготовить исходное видео.",
+                                            "Повторите этап. Если ошибка сохранится, сохраните идентификатор диагностики.")
+                LOG.error("source %s %s\n%s", failure.diagnostic_id, type(error).__name__,
+                          "".join(traceback.format_tb(error.__traceback__)))
+                Jobs._source_failure(job, failure)
+                return
             LOG.error("%s: %s\n%s", action, type(error).__name__,
                       "".join(traceback.format_tb(error.__traceback__)))
             job.update(status="failed", error=f"Ошибка этапа ({type(error).__name__}). "
                        "Успешные результаты сохранены. Повторите этап.", progress=None)
+
+    @staticmethod
+    def _source_failure(job: Job, error: media.SourceError) -> None:
+        LOG.warning("source %s job=%s stage=%s code=%s exit=%s", error.diagnostic_id, job.id,
+                    error.stage, error.code, error.exit_code)
+        job.update(status="failed", error=str(error), source_error=error.public(), progress=None)
