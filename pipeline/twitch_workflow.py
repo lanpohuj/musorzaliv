@@ -19,7 +19,7 @@ import traceback
 from uuid import uuid4
 
 from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, title_result
-from . import analysis_plan, story_analysis, editorial_preferences as pref, manual_annotations
+from . import analysis_plan, full_story, story_analysis, editorial_preferences as pref, manual_annotations
 from .highlight_trace import SelectionTrace, remote_observer
 from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain
 from .speech_integrity import attach_source_spans, source_hash, tokens, transcript_warnings
@@ -201,6 +201,10 @@ class Job:
         return self.folder / "analysis.pause"
 
     def analyze(self, *, source_transcript: list | None = None) -> None:
+        if self.read().get("analysis_mode") == "stories":
+            from .full_story_run import run
+            run(self)
+            return
         source = self.source
         state = self.read()
         quality = state.get("analysis_quality", analysis_plan.DEFAULT_QUALITY)
@@ -836,9 +840,17 @@ class Job:
             log(item, "deduplication", "rejected", "same verified payoff", score=item["score"],
                 duplicate_of=kept["candidate_id"])
 
-        selected = editor.deduplicate(refined, on_duplicate=duplicate)
+        eligible = []
+        for item in refined:
+            if item["score"] < 55:
+                story_verdicts.setdefault(item["candidate_id"], {})["reason"] = "Развязка найдена, но итоговая оценка ниже 55/100."
+                completed[item["candidate_id"]]["rejection"] = "editorial_score"
+                log(item, "editorial_score", "rejected", "score below recommendation threshold", score=item["score"])
+            else:
+                eligible.append(item)
+        selected = editor.deduplicate(eligible, on_duplicate=duplicate)
         trace.record("stage_summary", "editorial", reviewed=reviewed, editorial_rejected=reviewed-len(refined),
-                     verified_before_deduplication=len(refined), duplicate_verified=len(refined)-len(selected),
+                     verified_before_deduplication=len(eligible), duplicate_verified=len(eligible)-len(selected),
                      distinct_verified_episodes=len(selected))
         library = story_analysis.candidate_library(
             pool, completed, selected,
@@ -1046,7 +1058,8 @@ class Job:
                     speech_warnings=warnings, speech_reviewed=False)
         if manual_trace is not None:
             clip["translation_reviewed"] = True
-        clip["ad_at"] = media.choose_ad_point(clip)
+        if not clip.get("story_id"):
+            clip["ad_at"] = media.choose_ad_point(clip)
         return True
 
     def script(self) -> None:
@@ -1237,10 +1250,18 @@ class Job:
             fingerprint = source_hash(self.source)
             provenance = clip.get("asr")
             clip["preview_source_sha256"] = fingerprint
+            saved = clip.get("overlay_title") or {}
+            needs_title = title_enabled and (
+                saved.get("bounds") != [clip["start"], clip["end"]] or clip.get("regenerate_title")
+                or (saved.get("origin") != "manual" and saved.get("text", "").casefold() in used_titles))
+            from_story_map = bool(clip.get("story_id") and data.get("analysis_mode") == "stories")
+            needs_ad_check = bool(from_story_map and data.get("ad") and clip.get("ad_enabled", True))
             if not dubbing:
-                provenance = speech.provenance(source_language, False) if data["source_info"]["audio"] else None
+                needs_speech = bool(data["source_info"]["audio"] and (
+                    captions_enabled or needs_title or needs_ad_check or (title_enabled and not from_story_map)))
+                provenance = speech.provenance(source_language, False) if needs_speech else None
                 clip["original_asr"] = provenance
-                if data["source_info"]["audio"] and (captions_enabled or title_enabled):
+                if needs_speech:
                     key = editor.stable_id([fingerprint, provenance, clip["start"], clip["end"]])
                     path = work / f"original-{key}.json"
                     transcript = editor.read_json(path)
@@ -1254,9 +1275,6 @@ class Job:
             if title_enabled:
                 if trace and not clip.get("manual_content"):
                     self._manual_content(clip, speech, data["source_info"]["audio"], get_model, trace)
-                saved = clip.get("overlay_title") or {}
-                needs_title = (saved.get("bounds") != [clip["start"], clip["end"]] or clip.get("regenerate_title")
-                               or (saved.get("origin") != "manual" and saved.get("text", "").casefold() in used_titles))
                 if needs_title and model is None and editor.analysis_config()[2]:
                     model = editor.create_editor()
                 clip["overlay_title"] = self._overlay_title(clip, model, transcript, work, used_titles, trace=trace)
@@ -1278,6 +1296,8 @@ class Job:
             if trace:
                 clip.pop("tts_issues", None)
             split = media.frames(clip["ad_at"]) / media.FPS if ad else None
+            if needs_ad_check and not dubbing and any(row["start"] < split < row["end"] for row in transcript):
+                raise media.EditError(f"Реклама в клипе «{clip['title']}» прерывает исходную реплику.")
             if captions_enabled and not synthesize:
                 cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
             for i, turn in enumerate(clip["turns"] if synthesize else []):
@@ -1685,12 +1705,13 @@ class Jobs:
                                        **({"dubbing": dubbing} if dubbing is not None else {})})
         return job
 
-    def rescan(self, original: Job) -> dict:
+    def rescan(self, original: Job, *, mode=None) -> dict:
         with self.lock:
             state = original.read()
             if state.get("manual_mode") or state["status"] not in {"review", "scripted", "preview", "done"} or original.id in self.uploading:
                 raise media.EditError("Дождитесь завершения текущего этапа.")
-            child = self.create("", state["label"] + " · новый отбор",
+            suffix = " · сюжетная карта" if mode == "stories" else " · новый отбор"
+            child = self.create("", (state["label"] + suffix)[:180],
                                 overlay_mode=state.get("overlay_mode", "subtitles_only"), dubbing=state.get("dubbing"))
             try:
                 names = [original.source]
@@ -1702,6 +1723,9 @@ class Jobs:
                     names.append(original.folder / "viewer-moments-v2.json")
                 names.extend(original.folder.glob("ai-*.json"))
                 names.extend(original.folder.glob("asr-*.json"))
+                if mode == "stories":
+                    names.extend(original.folder.glob("timeline-*.json"))
+                    names.extend(original.folder.glob("story-evidence-*.json"))
                 for path in names:
                     (child.folder / path.name).hardlink_to(path)
                 child.update(source=original.source.name, source_info=state["source_info"],
@@ -1710,7 +1734,8 @@ class Jobs:
                              source_language_auto=bool(state.get("youtube_url") or state.get("source_language_auto")),
                              editorial_genre=state.get("editorial_genre"),
                              **{k: state[k] for k in ("live_origin", "live_signals") if k in state})
-                return self.start(child, "analyze")
+                changes = dict(analysis_mode=mode, story_visual=False) if mode else {}
+                return self.start(child, "analyze", changes=changes)
             except Exception:
                 shutil.rmtree(child.folder)
                 raise

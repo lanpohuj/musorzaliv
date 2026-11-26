@@ -82,6 +82,12 @@
             <h2>Запись</h2>
             <img id="source-image" alt="Кадр исходной записи">
             <p class="muted" id="source-details"></p>
+            <label for="analysis-mode">Режим монтажа</label>
+            <select id="analysis-mode">
+              <option value="highlights">Короткие хайлайты</option>
+              <option value="stories">Полная смысловая нарезка</option>
+            </select>
+            <label id="story-visual-option" hidden><input type="checkbox" id="story-visual"> Проверить спорные части через River</label>
             <label for="analysis-quality">Глубина поиска</label>
             <select id="analysis-quality">
               <option value="fast">Быстро</option>

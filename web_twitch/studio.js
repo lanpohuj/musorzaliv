@@ -137,12 +137,15 @@ function apply(job, keepDraft = false) {
   if (!same) {
     state.baseOrder = false;
     state.savedOnly = false;
+    state.storyBest = false;
   }
   if (!same || !keepDraft) state.draft = structuredClone(job.clips || []);
   if (!same || !keepDraft) {
     $("overlay-mode").value = job.overlay_mode || "subtitles_only";
     $("dubbing").checked = job.dubbing !== false;
     $("analysis-quality").value = job.analysis_quality || "standard";
+    $("analysis-mode").value = job.analysis_mode || "highlights";
+    $("story-visual").checked = Boolean(job.story_visual);
     $("analysis-genre").value = job.editorial_genre || (job.vod ? "gameplay" : "other");
   }
   state.id = job.id;
@@ -152,7 +155,8 @@ function apply(job, keepDraft = false) {
   localStorage.setItem("twitch-job", job.id);
   $("start").hidden = true;
   $("project").hidden = false;
-  $("phase").textContent = phases[job.status] || job.status;
+  $("phase").textContent = job.status === "analyzing" && job.analysis_mode === "stories"
+    ? "Построение сюжетной карты" : phases[job.status] || job.status;
   $("title").textContent = job.label;
   const progress = job.progress;
   $("progress").hidden = !progress;
@@ -169,7 +173,9 @@ function apply(job, keepDraft = false) {
   note.textContent = (job.source_error ? sourceFailure(job.source_error) : job.error) || job.live_summary || (job.status === "review" && (reserve.candidates || reserve.windows)
     ? `В резерве ${reserve.candidates || 0} кандидатов и ${reserve.windows || 0} визуальных окон.` : "");
   if (["failed", "paused", "review"].includes(job.status) && job.analysis_stats)
-    note.textContent = [note.textContent, analysisProgress(job.analysis_stats).replace(/^ · /, "")].filter(Boolean).join(" · ");
+    note.textContent = [note.textContent, analysisProgress(job.story_map
+      ? {...job.analysis_stats, story_parts: job.story_map.parts.length} : job.analysis_stats).replace(/^ · /, "")]
+      .filter(Boolean).join(" · ");
   note.hidden = !note.textContent;
   const setup = $("setup");
   setup.hidden = !job.source_info || active.has(job.status) || job.status === "done" || job.status === "failed";
@@ -179,6 +185,9 @@ function apply(job, keepDraft = false) {
     $("source-details").textContent = formatTime(info.duration) + " · " + info.width + "×" + info.height
       + (info.audio ? "" : " · без исходного звука");
     $("analysis-quality").disabled = job.status !== "source_ready";
+    const choosingMode = job.status === "source_ready" && !job.manual_mode;
+    $("analysis-mode").hidden = !choosingMode;
+    document.querySelector('label[for="analysis-mode"]').hidden = !choosingMode;
     $("analysis-genre").hidden = job.status !== "source_ready";
     document.querySelector('label[for="analysis-genre"]').hidden = job.status !== "source_ready";
     renderEstimates();
@@ -234,6 +243,17 @@ async function perform(operation) {
 function analysisNote() {
   const job = state.job;
   const quality = $("analysis-quality").value;
+  if ($("analysis-mode").value === "stories" && (job.status === "source_ready" || job.story_map)) {
+    if (!$("story-visual").checked) return "Карта всей записи по локальной речи, главам и монтажным границам. Запросов River: 0.";
+    const budget = job.story_budget;
+    const reviews = budget?.reviews[quality];
+    const estimated = reviews && budget.estimated_per_review ? reviews * budget.estimated_per_review : null;
+    return "После локальной карты River проверит до " + (budget?.reviews[quality] ?? "нескольких")
+      + " спорных границ и частей. Будут отправлены кадры и реплики этих интервалов. "
+      + (estimated != null ? "Ориентир без повторов ≈ $" + estimated.toFixed(3) + ". " : "")
+      + (budget ? "Ограничение оценочных расходов задачи $" + budget.usd.toFixed(2) + ". " : "")
+      + "Фактическая стоимость зависит от токенов. Повторы и расходы видны в журнале.";
+  }
   const estimate = job.analysis_estimates?.[quality];
   if (!estimate) return "";
   const costs = estimate.estimated_usd == null ? "Тариф модели уточняйте у провайдера."
@@ -242,6 +262,9 @@ function analysisNote() {
 }
 
 function renderEstimates() {
+  const localStoryChoice = state.job?.status === "source_ready" && $("analysis-mode").value === "stories";
+  $("story-visual-option").hidden = !localStoryChoice;
+  $("story-visual").disabled = !state.job?.story_visual_available;
   $("estimate").textContent = state.job && ["source_ready", "review", "paused"].includes(state.job.status) ? analysisNote() : "";
 }
 
@@ -269,9 +292,10 @@ function renderDubbing() {
 function analysisProgress(stats) {
   if (!Number.isFinite(stats?.elapsed_seconds)) return "";
   const cost = stats.priced_responses ? " · River ≈ $" + stats.estimated_usd.toFixed(3) : "";
+  const counts = Number.isFinite(stats.story_parts) ? " · частей на карте " + stats.story_parts
+    : " · уникальных событий " + (stats.unique_candidates || 0) + " · проверено глубоко " + (stats.deep_checked || 0);
   return " · " + formatTime(stats.elapsed_seconds)
-    + " · уникальных событий " + (stats.unique_candidates || 0)
-    + " · проверено глубоко " + (stats.deep_checked || 0)
+    + counts
     + " · запросы River " + (stats.river_requests || 0)
     + " · повторы " + ((stats.transport_retries || 0) + (stats.schema_retries || 0))
     + " · таймауты " + (stats.timeouts || 0)
@@ -324,6 +348,8 @@ function action(name, confirmed = false, riverConfirmation = null) {
       river_confirmation: riverConfirmation,
       confirm_manual_cost: confirmed,
       analysis_quality: $("analysis-quality").value,
+      analysis_mode: $("analysis-mode").value,
+      story_visual: $("story-visual").checked,
       editorial_genre: $("analysis-genre").value,
       overlay_mode: $("overlay-mode").value,
       dubbing: $("dubbing").checked,
@@ -404,9 +430,12 @@ function renderActions() {
     else add("Остановить анализ", "pause", "secondary");
   }
   if (job.status === "paused") add("Продолжить анализ", "retry", "primary");
+  if (["paused", "failed"].includes(job.status) && job.operation === "analyze" && job.story_map)
+    add("Продолжить с сохранённой картой", "story-local", "secondary");
   if (job.status === "review" && (job.analysis_remaining?.candidates || job.analysis_remaining?.windows))
     add("Проверить резерв", "more", "secondary");
-  if (job.status === "source_ready" && !job.manual_mode) add("Найти моменты", "analyze", "primary");
+  if (job.status === "source_ready" && !job.manual_mode)
+    add($("analysis-mode").value === "stories" ? "Построить сюжетную карту" : "Найти моменты", "analyze", "primary");
   if (!job.manual_mode && job.source_info && ["source_ready", "review", "scripted", "preview", "done"].includes(job.status))
     manualActions(panel);
   if (job.manual_mode && job.status === "review" && job.clips.some(clip => clip.selected && !clip.local_asr?.warnings))
@@ -429,7 +458,12 @@ function renderActions() {
   if (!job.manual_mode && ["review", "scripted", "preview", "done"].includes(job.status))
     panel.append(button("Повторить поиск в новой задаче", () =>
       confirmAnalysis("Запустить повторный поиск", () => perform(async () =>
-        apply(await json(route("/rescan"), {method: "POST"})))), "secondary"));
+        apply(await json(route("/rescan"), {method: "POST"}))),
+        "Запустится прежний поиск хайлайтов. Смета на основе длительности исходника и настроек провайдера. "
+        + (job.estimate?.usd != null ? "Ориентир первого прохода $" + job.estimate.usd : "")), "secondary"));
+  if (!job.manual_mode && !job.story_map && ["review", "scripted", "preview", "done"].includes(job.status))
+    panel.append(button("Построить сюжетную карту в новой задаче", () =>
+      perform(async () => apply(await json(route("/rescan?mode=stories"), {method: "POST"}))), "secondary"));
   if (job.status === "created") {
     if (job.source) add("Проверить исходник", "load", "primary");
     else panel.append(button("Выбрать исходное видео", () => $("local").click(), "primary"));
@@ -633,7 +667,8 @@ async function refreshEditorial() {
   if (!state.id) return;
   const next = await json(route());
   if (next.id !== state.id) return;
-  Object.assign(state.job, {feedback: next.feedback, personalization: next.personalization});
+  Object.assign(state.job, {feedback: next.feedback, personalization: next.personalization,
+    story_personal_order: next.story_personal_order, story_boundary_preference: next.story_boundary_preference});
   renderClips();
 }
 
@@ -762,6 +797,92 @@ function candidateLibrary() {
       () => curate("restore", {ids: [row.candidate_id]})));
     item.append(feedbackControls(row, true));
     if (item.open && panel.open) source.load();
+    panel.append(item);
+  }
+  return panel;
+}
+
+function storyTimeline(storyMap) {
+  const editable = ["review", "scripted", "preview", "done"].includes(state.job.status);
+  const queued = new Set(state.draft.map(clip => clip.story_id));
+  const time = value => Number(value.toFixed(3)) + " с";
+  const categories = {recommended: "Рекомендован AI", potential: "Возможный сюжет",
+    transition: "Переход", advertising: "Реклама", intro: "Заставка", repeat: "Повтор",
+    filler: "Неинформативно", uncertain: "Требует просмотра"};
+  const decisions = {approved: "Одобрено вами", rejected: "Отклонено вами"};
+  function edit(action, row, payload = {}) {
+    return perform(async () => {
+      await json(route("/story-map"), {method: "POST", json: {
+        action, revision: storyMap.revision, story_id: row?.story_id, ...payload,
+      }});
+      apply(await json(route()));
+    });
+  }
+  let best = storyMap.parts.filter(row => row.category === "recommended" && row.decision !== "rejected")
+    .sort((a, b) => b.score-a.score || a.start-b.start);
+  best = orderedEpisodes(best.map(row => ({...row, candidate_id: row.story_id})), state.job.story_personal_order);
+  const panel = element("section", {className: "panel"}, [
+    element("h3", {textContent: "Сюжетная карта"}),
+    element("div", {className: "controls-row"}, [
+      button("Все сюжетные части · " + storyMap.parts.length, () => { state.storyBest = false; renderClips(); },
+        state.storyBest ? "secondary" : "primary"),
+      button("Лучшие по мнению AI · " + best.length, () => { state.storyBest = true; renderClips(); },
+        state.storyBest ? "primary" : "secondary"),
+    ]),
+    element("p", {className: "muted", textContent: "Вся шкала · " + time(storyMap.duration) + " · River: "
+      + (storyMap.statistics?.river_requests ?? 0) + " запросов в этом запуске"
+      + (storyMap.statistics?.estimated_usd != null ? " · ≈ $" + storyMap.statistics.estimated_usd.toFixed(3) : "")}),
+  ]);
+  if (storyMap.notice) panel.append(element("p", {textContent: storyMap.notice}));
+  const [earlier, later] = state.job.story_boundary_preference || [0, 0];
+  if (!state.baseOrder && (earlier || later)) panel.append(element("p", {className: "muted", textContent:
+    "По вашим правкам других источников при просмотре проверьте до " + earlier + " с перед началом и до "
+      + later + " с после конца. Границы карты сохранены."}));
+  if (state.storyBest && !best.length) panel.append(element("p", {textContent:
+    "Подтверждённых рекомендаций AI пока нет. Все части доступны для просмотра и выбора."}));
+  if (editable && !state.storyBest) {
+    let start = 0, end = Math.min(storyMap.duration, 45);
+    panel.append(element("div", {className: "controls-row"}, [
+      input("Начало, сек.", start, value => { start = value; }, {min: 0, max: storyMap.duration, step: .001}),
+      input("Конец, сек.", end, value => { end = value; }, {min: 0, max: storyMap.duration, step: .001}),
+      button("Восстановить фрагмент на карте", () => edit("recover", null, {start, end})),
+    ]));
+  }
+  for (const row of state.storyBest ? best : storyMap.parts) {
+    const item = element("details", {className: "panel"}, [
+      element("summary", {textContent: time(row.start) + " – " + time(row.end) + " · " + row.title
+        + " · " + categories[row.category] + (row.score != null ? " · " + row.score + "/100" : "")
+        + (row.decision ? " · " + decisions[row.decision] : "")}),
+    ]);
+    const player = sourcePlayback(row.start, () => row.end);
+    player.player.addEventListener("timeupdate", () => {
+      if (player.time() >= row.end) player.player.pause();
+    });
+    item.addEventListener("toggle", () => item.open ? player.load() : player.player.pause());
+    item.append(player.player, button("Посмотреть", () => { player.seek(row.start); player.player.play().catch(() => {}); }));
+    for (const [label, value] of [["Длительность", time(row.duration)], ["Описание", row.story_summary],
+      ["Границы", row.boundary_reason], ["Рекомендация", row.recommendation_reason], ["Исключение", row.duration_explanation],
+      ["Хук", row.hook_time == null ? "" : time(row.hook_time)], ["Начало", row.setup], ["Развитие", row.development],
+      ["Развязка", row.payoff], ["Финал", row.ending], ["Предыдущая часть", row.connection_to_previous],
+      ["Следующая часть", row.connection_to_next], ["Темы по речи", (row.topics || []).join(", ")],
+      ["Рекламная пауза", row.recommended_ad_point == null
+        ? "Выберите вручную или отключите вставку." : time(row.recommended_ad_point) + " на исходной шкале"]]) {
+      if (value) item.append(element("p", {textContent: label + " · " + value}));
+    }
+    if (editable) {
+      let start = row.start, end = row.end, at = (row.start+row.end)/2;
+      const controls = element("div", {className: "controls-row"}, [
+        button("Одобрить", () => edit("approve", row)), button("Отклонить", () => edit("reject", row)),
+        input("Начало, сек.", start, value => { start = value; }, {min: 0, max: storyMap.duration, step: .001}),
+        input("Конец, сек.", end, value => { end = value; }, {min: 0, max: storyMap.duration, step: .001}),
+        button("Изменить границы", () => edit("bounds", row, {start, end})),
+        input("Точка разделения, сек.", at, value => { at = value; }, {min: row.start, max: row.end, step: .001}),
+        button("Разделить на две", () => edit("split", row, {at})),
+      ]);
+      if (row.connection_to_next) controls.append(button("Объединить со следующей", () => edit("merge", row)));
+      if (!queued.has(row.story_id)) controls.append(button("Добавить в экспорт", () => edit("queue", row), "primary"));
+      item.append(controls);
+    }
     panel.append(item);
   }
   return panel;
@@ -1036,7 +1157,7 @@ function appearancePanel() {
 function renderClips() {
   const root = $("clips");
   const interrupted = ["paused", "failed"].includes(state.job.status)
-    && ((state.job.operation === "analyze" && state.job.candidate_library?.length) || state.job.manual_mode);
+    && ((state.job.operation === "analyze" && (state.job.candidate_library?.length || state.job.story_map)) || state.job.manual_mode);
   root.hidden = !editPhases.has(state.job.status) && !interrupted;
   if (root.hidden) return;
   const comparison = button(state.baseOrder ? "Персональный порядок" : "Сравнить с базовым порядком", () => {
@@ -1055,9 +1176,15 @@ function renderClips() {
     textContent: state.baseOrder ? "Базовый порядок для этой подборки."
       : personalization.changed ? "Порядок учитывает оценки на других видео (" + personalization.evidence_sources + ")."
       : "Для этой подборки получилось то же расположение, что и в базовом порядке."}));
-  const sections = [appearancePanel(), controls, sourceEditor(), ...(state.job.manual_mode ? [] : [candidateLibrary()]),
+  const library = state.job.story_map ? storyTimeline(state.job.story_map) : candidateLibrary();
+  const sections = [appearancePanel(), controls, sourceEditor(), ...(state.job.manual_mode ? [] : [library]),
     element("h3", {textContent: "Подборка для экспорта"})];
   if (!state.draft.length) {
+    if (state.job.story_map) {
+      root.replaceChildren(...sections, element("div", {className: "panel muted", textContent:
+        "Выберите сюжетную часть и добавьте её в экспорт."}));
+      return;
+    }
     const {covered_windows, candidates, finalists} = state.job;
     const counts = Number.isInteger(finalists)
       ? `Первичный поиск дал ${candidates ?? 0} кандидатов из ${covered_windows ?? 0} окон. Подробно проверено ${finalists}.`
@@ -1391,3 +1518,5 @@ for (const id of ["overlay-mode", "dubbing"]) {
   });
 }
 $("analysis-quality").addEventListener("change", renderEstimates);
+$("analysis-mode").addEventListener("change", () => { renderEstimates(); renderActions(); });
+$("story-visual").addEventListener("change", renderEstimates);

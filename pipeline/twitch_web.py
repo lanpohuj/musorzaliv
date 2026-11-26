@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from hashlib import sha256
 import logging
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
 
 from .overlay import DEFAULT_MODE, OverlayMode, clean_title, layers
-from . import analysis_plan, manual_annotations
+from . import analysis_plan, full_story, manual_annotations
 from . import editorial_preferences as pref
 from .speech_integrity import source_hash
 from .story_analysis import MAX_STORY_SECONDS, library_from_trace
@@ -96,11 +97,13 @@ class ClipEdit(BaseModel):
 
 class Action(BaseModel):
     analysis_quality: analysis_plan.Quality | None = None
+    analysis_mode: full_story.Mode | None = None
+    story_visual: bool = False
     editorial_genre: pref.Genre | None = None
     overlay_mode: OverlayMode | None = None
     title_settings: TitleSettings | None = None
     dubbing: bool | None = None
-    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle"]
+    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "story-local"]
     voices: Voices | None = None
     confirm_manual_cost: bool = False
     river_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -132,6 +135,15 @@ class Curation(BaseModel):
     start: FiniteFloat | None = None
     end: FiniteFloat | None = None
     title: str = Field(default="", max_length=110)
+
+
+class StoryCuration(BaseModel):
+    action: Literal["approve", "reject", "bounds", "split", "merge", "recover", "queue"]
+    revision: int = Field(ge=0)
+    story_id: str | None = Field(None, pattern=r"^[a-f0-9]{20}$")
+    start: FiniteFloat | None = None
+    end: FiniteFloat | None = None
+    at: FiniteFloat | None = None
 
 
 class FeedbackEdit(BaseModel):
@@ -170,8 +182,9 @@ def record_feedback_changes(profile, job, state, clips):
 
 def curated_clip(state, start, end, title, proposal=None):
     maximum = state["source_info"]["duration"]
-    if start is None or end is None or not 0 <= start < end <= maximum + .001 or not 1 <= end-start <= MAX_STORY_SECONDS:
-        raise media.EditError(f"Выберите фрагмент исходника длительностью от 1 до {MAX_STORY_SECONDS} с.")
+    limit = maximum if state.get("analysis_mode") == "stories" else MAX_STORY_SECONDS
+    if start is None or end is None or not 0 <= start < end <= maximum + .001 or not 1 <= end-start <= limit:
+        raise media.EditError(f"Выберите фрагмент исходника длительностью от 1 до {limit:g} с.")
     start, end = round(start, 3), round(min(end, maximum), 3)
     clip = dict(proposal or {})
     clip.update(id=secrets.token_hex(10), start=start, end=end, title=title.strip()[:110] or "Ручной фрагмент",
@@ -191,13 +204,15 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
     result = []
     for original in originals:
         edit = by_id[original["id"]]
-        lo, hi = (edit.start, edit.end) if original.get("annotation_event_id") else (round(edit.start, 3), round(edit.end, 3))
+        preserve_bounds = original.get("annotation_event_id") or original.get("story_id")
+        lo, hi = (edit.start, edit.end) if preserve_bounds else (round(edit.start, 3), round(edit.end, 3))
         source_end = state.get("source_info", {}).get("duration")
         minimum = 0 if source_end is not None else original["reference_start"]
         maximum = source_end if source_end is not None else original["reference_end"]
-        if not (minimum <= lo < hi <= maximum + .001 and 1 <= hi-lo <= MAX_STORY_SECONDS):
+        limit = maximum if state.get("analysis_mode") == "stories" else MAX_STORY_SECONDS
+        if not (minimum <= lo < hi <= maximum + .001 and 1 <= hi-lo <= limit):
             raise media.EditError(f"Границы клипа «{original['title']}» должны быть внутри исходника. "
-                                  f"Допустимая длительность: 1–{MAX_STORY_SECONDS} с.")
+                                  f"Допустимая длительность: 1–{limit:g} с.")
         hi = min(hi, maximum)
         changed = (lo, hi) != (original["start"], original["end"])
         box = media.camera_box(edit.camera_box or []) if edit.camera_mode == "manual" else None
@@ -443,10 +458,10 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         return manager.start(job, "load") if options.url.strip() else job.read()
 
     @app.post("/api/jobs/{job_id}/rescan", dependencies=write)
-    def rescan(job_id: str):
-        if not editor.analysis_config()[2]:
+    def rescan(job_id: str, mode: full_story.Mode | None = None):
+        if mode != "stories" and not editor.analysis_config()[2]:
             raise media.EditError("Для анализа настройте провайдера.")
-        return manager.rescan(manager.get(job_id))
+        return manager.rescan(manager.get(job_id), mode=mode)
 
     @app.post("/api/jobs/{job_id}/stop-live", dependencies=write)
     def stop_live(job_id: str):
@@ -470,9 +485,19 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 name: analysis_plan.analysis_estimate(duration, name, provider, model, len(editor.window_ranges(duration)))
                 for name in analysis_plan.PROFILES
             }
-        state["pause_requested"] = state["status"] == "analyzing" and manager.get(job_id).pause_marker.exists()
+            state.setdefault("analysis_mode", full_story.default_mode(state))
+            from .twitch_river import BOARD_COLUMNS, BOARD_ROWS, RIVER_RATES
+            from .river_analysis_state import positive_env
+            rates = RIVER_RATES.get(model) if provider == "River" else None
+            state["story_visual_available"] = bool(rates and editor.analysis_config()[2])
+            boards = math.ceil(135 / (BOARD_COLUMNS*BOARD_ROWS))
+            state["story_budget"] = dict(
+                reviews={name: full_story.review_limit(duration, name) for name in analysis_plan.PROFILES},
+                usd=positive_env("TWITCH_RIVER_JOB_BUDGET_USD", 2.),
+                estimated_per_review=((boards*1600+6000)*rates[0] + 8192*rates[1])/1_000_000 if rates else None)
+        state["pause_requested"] = state["status"] == "analyzing" and job.pause_marker.exists()
         state["fish_price"] = fish_price()
-        if state.get("source_info") and state.get("source") and job.source.is_file() and (state.get("candidate_library") or state.get("clips")):
+        if state.get("source_info") and state.get("source") and job.source.is_file() and (state.get("candidate_library") or state.get("clips") or state.get("story_map")):
             source = state.get("editorial_source") or source_hash(job.source)
             settings = profile.settings()
             genre = pref.genre_for(state)
@@ -487,6 +512,13 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                                             changed=(personalized != [pref.episode_key(row) for row in state["clips"]]
                                                      or candidates != [pref.episode_key(row) for row in library]),
                                             evidence_sources=len({r.source_id for r, _ in model.rated}))
+            if state.get("story_map"):
+                recommended = [dict(row, candidate_id=row["story_id"], kind="story",
+                                    evidence=row["payoff"], reason=row["recommendation_reason"])
+                               for row in state["story_map"]["parts"] if row["category"] == "recommended"]
+                recommended.sort(key=lambda row: (-row["score"], row["start"]))
+                state["story_personal_order"] = [row["story_id"] for row in model.rank(recommended, genre)]
+                state["story_boundary_preference"] = model.context_padding(genre, "story") if settings.enabled else (0, 0)
         return JSONResponse(state, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/jobs/{job_id}/highlights")
@@ -749,6 +781,75 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             return job.update(clips=clips, status=status, curated_replacements=sorted(suppressed),
                               error=state.get("error") if interrupted else None)
 
+    @app.post("/api/jobs/{job_id}/story-map", dependencies=write)
+    def edit_story_map(job_id: str, request: StoryCuration):
+        from .full_story_run import evidence_path
+
+        job = manager.get(job_id)
+        with manager.lock:
+            state = job.read()
+            current = state.get("story_map")
+            if (not current or state["status"] not in {"review", "scripted", "preview", "done"}
+                    or state.get("manual_mode") or job_id in manager.uploading):
+                raise media.EditError("Карта доступна для правки после анализа.")
+            if current["revision"] != request.revision:
+                raise media.EditError("Другие правки уже сохранены. Обновите карту.")
+            evidence = editor.read_json(evidence_path(job.folder, current))
+            if evidence is None:
+                raise media.EditError("Локальные данные карты недоступны.")
+            parts = {row["story_id"]: row for row in current["parts"]}
+            clips = list(state["clips"])
+
+            def as_clip(row):
+                proposal = dict(row, candidate_id=row["story_id"], peak=row.get("payoff_time") or (row["start"]+row["end"])/2,
+                                kind="story", reason=row["recommendation_reason"], evidence=row["payoff"])
+                clip = curated_clip(state, row["start"], row["end"], row["title"], proposal)
+                clip.update(start=row["start"], end=row["end"])
+                point = row["recommended_ad_point"]
+                if point is not None:
+                    clip["ad_at"] = round(point-row["start"], 6)
+                else:
+                    clip["ad_enabled"] = False
+                return clip
+
+            if request.action == "queue":
+                row = parts.get(request.story_id)
+                if row is None:
+                    raise media.EditError("Часть уже изменилась. Обновите карту.")
+                if not any(clip.get("story_id") == request.story_id for clip in clips):
+                    clips.append(as_clip(row))
+                    return job.update(clips=clips, status="review")
+                return state
+            updated = full_story.edit(current, evidence, request.action, request.story_id, start=request.start,
+                                      end=request.end, at=request.at)
+            new_parts = {row["story_id"]: row for row in updated["parts"]}
+            events = []
+            for sid, before in parts.items():
+                after = new_parts.get(sid)
+                if after is None:
+                    continue
+                changes = {}
+                if before["decision"] != after["decision"]:
+                    changes["vote"] = "like" if after["decision"] == "approved" else "dislike"
+                    changes["reasons"] = []
+                if (before["start"], before["end"]) != (after["start"], after["end"]):
+                    changes["edited_bounds"] = (after["start"], after["end"])
+                if changes:
+                    events.append((pref.capture(current["source_id"], state, as_clip(before)), changes))
+            for index, clip in enumerate(clips):
+                sid = clip.get("story_id")
+                if not sid:
+                    continue
+                part = new_parts.get(sid)
+                if part is None:
+                    clips[index] = {**clip, "story_id": None, "selected": False}
+                elif (parts[sid]["start"], parts[sid]["end"]) != (part["start"], part["end"]):
+                    clips[index] = {**as_clip(part), "id": clip["id"], "selected": clip["selected"]}
+                elif request.action == "reject" and request.story_id == sid:
+                    clips[index] = {**clip, "selected": False}
+            profile.merge_all(events)
+            return job.update(story_map=updated, clips=clips, status="review" if clips != state["clips"] else state["status"])
+
     @app.post("/api/jobs/{job_id}/action", dependencies=write)
     def act(job_id: str, options: Action):
         job = manager.get(job_id)
@@ -759,6 +860,11 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 return dict(state, pause_requested=job.pause_marker.exists())
             if action == "pause":
                 return manager.pause_analysis(job)
+            if action == "story-local":
+                if state["status"] not in {"paused", "failed"} or state.get("operation") != "analyze" or not state.get("story_map"):
+                    raise media.EditError("Сохранённая сюжетная карта пока недоступна.")
+                story = dict(state["story_map"], notice="Карта сохранена без завершения визуальной проверки.")
+                return job.update(status="review", story_visual=False, story_map=story, progress=None, error=None)
             if action == "back":
                 if (state["status"] != "failed" or (state.get("operation") == "export" and not state.get("manual_mode"))
                         or job_id in manager.uploading):
@@ -766,6 +872,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 return job.update(status=state["previous"], error=None)
             changes = {}
             if action == "analyze":
+                mode = options.analysis_mode or state.get("analysis_mode") or full_story.default_mode(state)
+                changes.update(analysis_mode=mode, story_visual=mode == "stories" and options.story_visual)
                 if options.analysis_quality:
                     changes["analysis_quality"] = options.analysis_quality
                 if options.editorial_genre:
@@ -786,8 +894,16 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
 
             if action in {"analyze", "more"} or (
                     action == "retry" and state.get("operation") == "analyze"):
-                provider, _, ready = editor.analysis_config()
-                if not ready:
+                provider, model, ready = editor.analysis_config()
+                mode = changes.get("analysis_mode", state.get("analysis_mode", "highlights"))
+                visual = changes.get("story_visual", state.get("story_visual", False))
+                if mode == "stories" and visual:
+                    from .twitch_river import RIVER_RATES
+                    if not (ready and provider == "River" and model in RIVER_RATES):
+                        raise media.EditError("Выберите локальную карту или настройте River с известным тарифом.")
+                    if action == "analyze" and not options.confirm_manual_cost:
+                        raise media.EditError("Подтвердите смету визуальной проверки River.")
+                if mode != "stories" and not ready:
                     key = "RIVER_API_KEY" if provider == "River" else "GEMINI_API_KEY"
                     raise media.EditError(f"Задайте {key} и перезапустите приложение.")
             dubbing = changes.get("dubbing", state.get("dubbing", True))
