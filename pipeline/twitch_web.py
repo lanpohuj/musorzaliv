@@ -9,6 +9,8 @@ from hashlib import sha256
 import mimetypes
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore
 import secrets
 import shutil
 import subprocess
@@ -17,13 +19,13 @@ import webbrowser
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, FiniteFloat
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
 
-from .overlay import DEFAULT_MODE, OverlayMode, clean_title
+from .overlay import DEFAULT_MODE, OverlayMode, clean_title, layers
 from . import analysis_plan, manual_annotations
 from . import editorial_preferences as pref
 from .speech_integrity import source_hash
@@ -31,6 +33,7 @@ from .story_analysis import MAX_STORY_SECONDS, library_from_trace
 from . import twitch_editor as editor
 from . import twitch_media as media
 from .twitch_workflow import BUSY, CLIP_ID, Jobs, ROOT
+from .studio_appearance import Appearance, PRESETS, effective
 
 STATIC = ROOT / "web_twitch"
 FILENAME = {
@@ -96,11 +99,29 @@ class Action(BaseModel):
     overlay_mode: OverlayMode | None = None
     title_settings: TitleSettings | None = None
     dubbing: bool | None = None
-    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr"]
+    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle"]
     voices: Voices | None = None
     confirm_manual_cost: bool = False
     river_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     clips: list[ClipEdit] | None = None
+
+
+class AppearanceEdit(BaseModel):
+    appearance: Appearance | None = None
+    clip_id: str | None = Field(None, pattern=r"^[0-9a-f]{20}$")
+    title: str | None = Field(None, max_length=90)
+    all_clips: bool = False
+
+
+class AppearanceFrame(BaseModel):
+    appearance: Appearance
+    title: str | None = Field(None, max_length=90)
+    position: Literal[0, 25, 50, 75, 100] = 0
+
+
+class SavedAppearance(BaseModel):
+    name: str = Field(min_length=1, max_length=70)
+    appearance: Appearance
 
 
 class Curation(BaseModel):
@@ -254,6 +275,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     profile = pref.Preferences(pref.profile_path(manager.root))
     live = LiveSessions(manager)
     token = secrets.token_urlsafe(24)
+    frame_slots = BoundedSemaphore(2)
+    preset_file = manager.root / "appearance-presets.json"
 
     @asynccontextmanager
     async def lifespan(_):
@@ -427,6 +450,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     def read_job(job_id: str):
         job = manager.get(job_id)
         state = job.read()
+        if state["status"] == "preview" and any(effective(state, c) for c in state["clips"]):
+            state["appearance_stale"] = not job.ready_to_export(state)
         if state["status"] in {"review", "scripted", "preview", "done"}:
             state["candidate_library"] = stored_library(job, state)
         if state["status"] == "source_ready":
@@ -812,6 +837,89 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 fish.close()
                 temporary.unlink(missing_ok=True)
         return FileResponse(target, media_type="audio/wav")
+
+    @app.get("/api/appearance/presets")
+    def appearance_presets():
+        return {**PRESETS, **(editor.read_json(preset_file) or {})}
+
+    @app.put("/api/appearance/presets", dependencies=write)
+    def save_appearance_preset(options: SavedAppearance):
+        name = options.name.strip()
+        if not name or name in {*PRESETS, "Custom"}:
+            raise media.EditError("Укажите другое имя для своего пресета.")
+        with manager.lock:
+            manager.root.mkdir(parents=True, exist_ok=True)
+            presets = editor.read_json(preset_file) or {}
+            presets[name] = options.appearance.model_dump()
+            editor.write_json(preset_file, presets)
+        return {**PRESETS, **presets}
+
+    @app.put("/api/jobs/{job_id}/appearance", dependencies=write)
+    def save_appearance(job_id: str, options: AppearanceEdit):
+        with manager.lock:
+            job = manager.get(job_id)
+            state = job.read()
+            if not state.get("source_info") or state["status"] in set(BUSY.values()) | {"watching"}:
+                raise media.EditError("Дождитесь завершения текущего этапа.")
+            clips = state["clips"]
+            target = next((c for c in clips if c["id"] == options.clip_id), None)
+            if options.clip_id and target is None:
+                raise HTTPException(404)
+            if options.title is not None and target is None:
+                raise media.EditError("Редактирование текста доступно для отдельного клипа.")
+            original = {**state, "clips": [dict(clip) for clip in clips]} if options.title is not None else None
+            # Certify old prepared media before changing the legacy title identity.
+            for clip in [target] if target else clips:
+                job.prepared_media(state, clip, migrate=True)
+            values = options.appearance.model_dump() if options.appearance else None
+            if target is not None:
+                target["appearance"] = values
+                if options.title is not None:
+                    previous = target.get("overlay_title") or {}
+                    title = clean_title(options.title)
+                    if title != previous.get("text", ""):
+                        target["overlay_title"] = {**previous, "text": title, "origin": "manual",
+                                                   "bounds": [target["start"], target["end"]]}
+                        target.pop("regenerate_title", None)
+            else:
+                state["appearance"] = values
+                if options.all_clips:
+                    for clip in clips:
+                        clip.pop("appearance", None)
+            if original:
+                record_feedback_changes(profile, job, original, clips)
+            return job.update(clips=clips, appearance=state.get("appearance"))
+
+    @app.post("/api/jobs/{job_id}/appearance/{clip_id}/frame", dependencies=write)
+    def appearance_frame(job_id: str, clip_id: str, options: AppearanceFrame):
+        job = manager.get(job_id)
+        state = job.read()
+        clip = next((c for c in state["clips"] if c["id"] == clip_id), None)
+        if clip is None or not CLIP_ID.fullmatch(clip_id):
+            raise HTTPException(404)
+        if not state.get("source_info") or not state.get("source") or not job.source.is_file():
+            raise media.EditError("Исходное видео недоступно.")
+        captions, title_enabled = layers(state.get("overlay_mode", "subtitles_only"))
+        cached = job.prepared_media(state, clip) if state.get("source") else None
+        prepared = cached[0] if cached else {}
+        timed = job.prepared_caption_words(clip, prepared) if captions and prepared else []
+        draft_title = options.title if options.title is not None else (clip.get("overlay_title") or {}).get("text", "")
+        ad, info = job._ad(state, clip)
+        duration = (media.frames(clip["end"]-clip["start"]) + (media.frames(info.duration) if info else 0))/media.FPS
+        if not frame_slots.acquire(blocking=False):
+            raise HTTPException(429, "Кадр уже обновляется. Повторите через секунду.")
+        try:
+            with TemporaryDirectory(dir=job.folder, prefix="appearance-") as directory:
+                work = Path(directory)
+                frame = work/"frame.png"
+                media.render(job.source, clip, state["source_info"]["audio"], work, frame, preview=True,
+                             ad=ad, ad_info=info, cues=prepared.get("cues", []) if captions else [],
+                             title=clean_title(draft_title) if title_enabled else "",
+                             appearance=options.appearance.model_dump(), timed_words=timed,
+                             frame_at=duration*options.position/100)
+                return Response(frame.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
+        finally:
+            frame_slots.release()
 
     @app.get("/api/jobs/{job_id}/source.jpg")
     def source_image(job_id: str):

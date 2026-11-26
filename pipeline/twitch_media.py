@@ -13,14 +13,15 @@ import sys
 from urllib.parse import urlsplit
 
 from .subtitles import format_ass_time
-from .overlay import title_band, title_event, title_style
+from .overlay import title_event, title_style
+from .studio_appearance import Appearance, FONT_FILES, ass_color, safe_area, title_lines
 
 ASR_AUDIO_FILTER = "highpass=f=85,dynaudnorm"
 ASR_SAMPLE_RATE = 16000
 FPS = 30
 RATE = 48000
 SAMPLES_PER_FRAME = RATE // FPS
-LAYOUT_VERSION = 5
+LAYOUT_VERSION = 6
 CAPTION_BAND = 24
 CAPTION_FONT = Path(__file__).resolve().parents[1] / "assets/fonts/DelaGothicOne-Regular.ttf"
 LOCAL_CAPTION_FONT = CAPTION_FONT.with_name("ObelixPro.ttf")
@@ -255,11 +256,17 @@ def _ass_escape(text: str) -> str:
 
 def write_ass(path: Path, cues: list[dict], split: float | None = None, ad_length: float = 0, *,
               positions: list[tuple[float, float, int]] | None = None, title="", title_settings=None,
-              duration=float("inf")) -> None:
+              duration=float("inf"), appearance=None, title_positions=(), timed_words=()) -> None:
     if LOCAL_CAPTION_FONT.is_file():
         font, size, scale_x, scale_y, angle, outline = "Obelix Pro", 64, 100, 89, 0, 5
     else:
         font, size, scale_x, scale_y, angle, outline = "Dela Gothic One", 79, 88, 100, 1.5, 7
+    captions = appearance["captions"] if appearance else None
+    safe = safe_area(appearance) if appearance else None
+    if captions:
+        font, size, scale_x, scale_y, angle, outline = captions["font"], captions["size"], 100, 100, 0, captions["border"]
+    primary = ass_color(captions["color"]) if captions else "&H001ADCFF"
+    border = ass_color(captions["border_color"]) if captions else "&H00000000"
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -270,27 +277,87 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
 {title_style(title_settings, "Dela Gothic One")}
-Style: Subtitle,{font},{size},&H001ADCFF,&H001ADCFF,&H00000000,&H99000000,0,0,0,0,{scale_x},{scale_y},0,{angle},1,{outline},2,5,110,110,0,1
+Style: Subtitle,{font},{size},{primary},{primary},{border},&H99000000,0,0,0,0,{scale_x},{scale_y},0,{angle},1,{outline},2,5,110,110,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
-    event = title_event(title, split if split is not None else duration, format_ass_time, title_settings)
-    if event:
-        lines.append(event)
+    if appearance:
+        lines.extend(_styled_title_events(title, appearance["title"], duration+ad_length, title_positions,
+                                          split, ad_length, safe))
+    else:
+        event = title_event(title, split if split is not None else duration, format_ass_time, title_settings)
+        if event:
+            lines.append(event)
+    if captions and timed_words:
+        cues = []
+        groups = []
+        for word in timed_words:
+            if (not groups or len(groups[-1]) == captions["words"]
+                    or word["start"] - groups[-1][-1]["end"] > .5
+                    or split is not None and groups[-1][0]["start"] < split <= word["start"]):
+                groups.append([])
+            groups[-1].append(word)
+        for group in groups:
+            for i, word in enumerate(group):
+                rendered = [_ass_escape(w["text"].upper()) for w in group]
+                rendered[i] = rf"{{\c{ass_color(captions['active'])}&}}" + rendered[i] + rf"{{\c{primary}&}}"
+                end = group[i+1]["start"] if i+1 < len(group) else word["end"]
+                cues.append(dict(start=word["start"], end=end, formatted=" ".join(rendered)))
     for cue in cues:
-        text = _ass_escape(cue["text"].upper())
+        text = cue["formatted"] if "formatted" in cue else _ass_escape(cue["text"].upper())
         for begin, finish, y in positions or [(0, float("inf"), 1490)]:
             start, end = max(begin, cue["start"]), min(finish, cue["end"])
             chunks = [(start, end)]
             if split is not None:
                 chunks = [(start, min(end, split)), (max(start, split) + ad_length, end + ad_length)]
             for lo, hi in chunks:
-                if hi - lo >= 0.025:
+                if hi > lo and hi - lo >= 0.009:
+                    y_out = max(safe[2], min(safe[3], captions["y"])) if captions else y
+                    fade = r"{\fad(45,45)}" if captions and captions["animated"] and "formatted" not in cue else ""
+                    if captions and captions["animated"] and "formatted" in cue:
+                        fade = r"{\t(0,70,\fscx104\fscy104)}"
+                    x = 490 if captions else 540
                     lines.append(f"Dialogue: 0,{format_ass_time(lo)},{format_ass_time(hi)},"
-                                 rf"Subtitle,,0,0,0,,{{\pos(540,{y})}}{text}")
+                                 rf"Subtitle,,0,0,0,,{{\pos({x},{y_out})}}{fade}{text}")
     path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _styled_title_events(title, style, duration, positions, split, ad_length, safe):
+    if not title or style["timing"] == "hidden":
+        return []
+    start = style["start"] if style["timing"] == "range" else 0
+    end = duration if style["timing"] == "full" else min(style["end"], duration)
+    left, right, top, bottom = safe
+    width = min(right-left, style["width"])
+    size, rows = title_lines(title, {**style, "width": width})
+    step = size * style["line_spacing"]
+    x = round(max(left + width/2, min(right - width/2, style["x"])))
+    chunks = []
+    for lo, hi, seam in positions or [(0, duration-ad_length, None)]:
+        if split is None or hi <= split:
+            chunks.append((lo, hi, seam))
+        elif lo >= split:
+            chunks.append((lo+ad_length, hi+ad_length, seam))
+        else:
+            chunks.extend([(lo, split, seam), (split+ad_length, hi+ad_length, seam)])
+    if split is not None:
+        chunks.append((split, split+ad_length, None))
+    events = []
+    for lo, hi, seam in chunks:
+        lo, hi = max(lo, start), min(hi, end)
+        if hi <= lo:
+            continue
+        y = round(seam - len(rows)*step/2) if seam is not None and style["placement"] == "seam" else style["y"]
+        y = max(top, min(y, round(bottom - len(rows)*step)))
+        fade = r"\fad(120,120)" if style["animated"] and hi-lo >= .35 else ""
+        for i, row in enumerate(rows):
+            tags = (rf"{{\an8\q2\pos({x},{round(y+i*step)})\fn{style['font']}\fs{size}"
+                    rf"\bord{style['border']}\c{ass_color(style['color'])}&\3c{ass_color(style['border_color'])}&{fade}}}")
+            events.append(f"Dialogue: 1,{format_ass_time(lo)},{format_ass_time(hi)},HookTitle,,0,0,0,,"
+                          + tags + _ass_escape(row))
+    return events
 
 
 def voice_track(parts: list[dict], total: float, target: Path) -> None:
@@ -353,16 +420,20 @@ def build_ducking_volume_expr(intervals: list[tuple[float, float]], base_vol: fl
     return expr
 
 
-def _fit_stream(graph: list[str], source: str, output: str, width: int, height: int, *, reserve=0) -> None:
+def _fit_stream(graph: list[str], source: str, output: str, width: int, height: int, video) -> None:
     small_w, small_h = max(2, width // 8 * 2), max(2, height // 8 * 2)
+    sharp_w = max(2, round(width*video["zoom"]/2)*2)
+    sharp_h = max(2, round(height*video["height"]/1920/2)*2)
+    center = round(video["center_y"]*height/1920)
+    blur = f",boxblur={video['blur']}:2" if video["blur"] else ""
     graph.extend([
         f"[{source}]split=2[{output}soft][{output}sharp]",
         f"[{output}soft]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,"
-        f"crop={small_w}:{small_h},boxblur=10:2,eq=brightness=-0.16:saturation=0.8,"
+        f"crop={small_w}:{small_h}{blur},eq=brightness={video['background']}:saturation=0.8,"
         f"scale={width}:{height},setsar=1[{output}background]",
-        f"[{output}sharp]scale={width}:{height-reserve}:force_original_aspect_ratio=decrease:"
+        f"[{output}sharp]scale={sharp_w}:{sharp_h}:force_original_aspect_ratio=decrease:"
         f"force_divisible_by=2,setsar=1[{output}foreground]",
-        f"[{output}background][{output}foreground]overlay=(W-w)/2:{reserve}+(H-{reserve}-h)/2[{output}]",
+        f"[{output}background][{output}foreground]overlay=(W-w)/2:'max(0,min(H-h,{center}-h/2))'[{output}]",
     ])
 
 
@@ -390,11 +461,14 @@ def _gameplay_crop(source: Media, camera: tuple[int, int, int, int],
 
 
 def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
-            source: Media, *, reserve=0) -> list[tuple[float, float, int]]:
+            source: Media, video, seam_height, *, sample_frame=None) -> tuple[list, list]:
     parts = camera_layout(clip, total)
     positions = []
-    band = CAPTION_BAND * height // 1920
+    title_positions = []
+    band = max(2, round(seam_height * height / 1920 / 2)*2)
     base = "[0:v]setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop=1"
+    if sample_frame is not None:
+        base += f",trim=start_frame={sample_frame}:end_frame={sample_frame+1},setpts=PTS-STARTPTS"
     if len(parts) > 1:
         graph.append(base + f",split={len(parts)}" + "".join(f"[p{i}]" for i in range(len(parts))))
     else:
@@ -403,41 +477,47 @@ def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
         section = f"[p{i}]trim=start_frame={lo}:end_frame={hi},setpts=PTS-STARTPTS"
         if box is None:
             graph.append(section + f"[gameinput{i}]")
-            _fit_stream(graph, f"gameinput{i}", f"v{i}", width, height, reserve=reserve)
+            _fit_stream(graph, f"gameinput{i}", f"v{i}", width, height, video)
             positions.append((lo / FPS, hi / FPS, 1490))
+            title_positions.append((lo/FPS, hi/FPS, None))
             continue
         camera = _camera_crop(source, box)
         # Fit the webcam to the full width. Limit very tall cameras by cropping vertically.
-        camera_height = round(width * camera[1] / camera[0] / 2) * 2
-        top = max(2, min(camera_height, int(height * .45) // 2 * 2))
+        top = round((height-band)*video["webcam"]/100/2)*2
         bottom = height - top - band
         gameplay = _gameplay_crop(source, camera, width / bottom)
         if not gameplay[0] or not gameplay[1]:
             raise EditError("Выделите только область вебки, чтобы оставить место для игрового кадра.")
         camera_crop = ":".join(map(str, camera))
         game_crop = ":".join(map(str, gameplay))
-        positions.append((lo / FPS, hi / FPS, round((top + band / 2) * 1920 / height)))
+        camera_top = video["webcam_position"] == "top"
+        seam = round(((top if camera_top else bottom) + band/2)*1920/height)
+        positions.append((lo / FPS, hi / FPS, seam))
+        title_positions.append((lo/FPS, hi/FPS, seam))
+        panels = f"[cam{i}][band{i}][game{i}]" if camera_top else f"[game{i}][band{i}][cam{i}]"
         graph.extend([
             section + f",split=2[cs{i}][gs{i}]",
-            f"[cs{i}]crop={camera_crop},scale={width}:-2:flags=lanczos,crop={width}:{top},setsar=1[cam{i}]",
+            f"[cs{i}]crop={camera_crop},scale={width}:{top}:flags=lanczos:force_original_aspect_ratio=increase:"
+            f"force_divisible_by=2,crop={width}:{top},setsar=1[cam{i}]",
             f"[gs{i}]crop={game_crop},split=2[clean{i}][soft{i}]",
             f"[clean{i}]scale={width}:{bottom}:flags=lanczos:force_original_aspect_ratio=increase:"
             f"force_divisible_by=2,crop={width}:{bottom},setsar=1[game{i}]",
             f"[soft{i}]scale=54:32,boxblur=7:1,eq=brightness=-0.08,"
             f"scale={width}:{band},setsar=1[band{i}]",
-            f"[cam{i}][band{i}][game{i}]vstack=inputs=3[v{i}]",
+            f"{panels}vstack=inputs=3[v{i}]",
         ])
     if len(parts) == 1:
         graph.append("[v0]null[base]")
     else:
         graph.append("".join(f"[v{i}]" for i in range(len(parts))) +
                      f"concat=n={len(parts)}:v=1:a=0[base]")
-    return positions
+    return positions, title_positions
 
 
 def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target: Path,
            *, voice: Path | None = None, cues: list[dict] | None = None, ad: Path | None = None,
-           ad_info: Media | None = None, preview: bool = False, title="", title_settings=None, preserve_frame=False) -> float:
+           ad_info: Media | None = None, preview: bool = False, title="", title_settings=None, preserve_frame=False,
+           appearance=None, timed_words=(), frame_at=None) -> float:
     work.mkdir(parents=True, exist_ok=True)
     size = (540, 960) if preview else (1080, 1920)
     width, height = size
@@ -454,16 +534,45 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     if ad and (split is None or not 0 < split < total or not ad_frames):
         raise EditError("Укажите точку рекламной паузы внутри клипа.")
     graph: list[str] = []
-    reserve = round(title_band(title_settings) * height / 1920 / 2) * 2 if title else 0
-    positions = _layout(graph, dict(clip, camera_mode="off") if preserve_frame else clip,
-                        total, width, height, probe(source), reserve=reserve if preserve_frame else 0)
-    if reserve and not preserve_frame:
-        body = height - reserve
-        # Scale uniformly to keep the entire composed picture below the title.
-        body_width = round(width * body / height / 2) * 2
-        graph[-1] = graph[-1].removesuffix("[base]") + "[layout]"
-        graph.append(f"[layout]scale={body_width}:{body},pad={width}:{height}:(ow-iw)/2:{reserve},setsar=1[base]")
-        positions = [(lo, hi, round(reserve * 1920 / height + y * body / height)) for lo, hi, y in positions]
+    video = (appearance or Appearance().model_dump())["video"]
+    styling = appearance["title"] if appearance else None
+    seam_height = CAPTION_BAND
+    if title and styling and styling["placement"] == "seam" and styling["timing"] != "hidden":
+        font_size, rows = title_lines(title, styling)
+        seam_height = round(len(rows)*font_size*styling["line_spacing"] + 24)
+    positions, title_positions = _layout(graph, clip, total, width, height, probe(source), video, seam_height)
+
+    def add_overlay(input_label):
+        if not (cues or title or timed_words):
+            return input_label
+        fonts = work / "caption-fonts"
+        fonts.mkdir(exist_ok=True)
+        shutil.copyfile(CAPTION_FONT, fonts / CAPTION_FONT.name)
+        if LOCAL_CAPTION_FONT.is_file():
+            shutil.copyfile(LOCAL_CAPTION_FONT, fonts / LOCAL_CAPTION_FONT.name)
+        if appearance:
+            for family in {appearance["title"]["font"], appearance["captions"]["font"]}:
+                name = FONT_FILES.get(family)
+                if name and (CAPTION_FONT.parent/name).is_file():
+                    shutil.copyfile(CAPTION_FONT.parent/name, fonts/name)
+        write_ass(work / "captions.ass", cues or [], split / FPS if split is not None else None, ad_frames / FPS,
+                  positions=positions, title=title, title_settings=title_settings, duration=seconds,
+                  appearance=appearance, title_positions=title_positions, timed_words=timed_words)
+        graph.append(f"[{input_label}]ass=captions.ass:fontsdir=caption-fonts[out]")
+        return "out"
+
+    if frame_at is not None and split is None:
+        point = min(total-1, max(0, frames(frame_at)))
+        camera = next(box for lo, hi, box in camera_layout(clip, total) if lo <= point < hi)
+        graph.clear()
+        one_clip = dict(clip, camera_mode="manual" if camera else "off", camera_box=camera)
+        _layout(graph, one_clip, 1, width, height, probe(source), video, seam_height, sample_frame=point)
+        graph.append(f"[base]setpts=PTS+{point}/{FPS}/TB[clock]")
+        rendered = add_overlay("clock")
+        ffmpeg(*inputs, "-filter_complex_threads", "2", "-filter_complex", ";".join(graph),
+               "-map", f"[{rendered}]", "-frames:v", "1", "-update", "1", str(target), cwd=work)
+        return seconds
+
     sound = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
     span = total * SAMPLES_PER_FRAME
     source_audio = "[0:a]asetpts=PTS-STARTPTS," if source_has_audio else "anullsrc=r=48000:cl=stereo,"
@@ -504,18 +613,15 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
             "[a0][a1][a2]concat=n=3:v=0:a=1[aedit]",
         ])
         v, a = "edit", "aedit"
-    if cues or title:
-        fonts = work / "caption-fonts"
-        fonts.mkdir(exist_ok=True)
-        shutil.copyfile(CAPTION_FONT, fonts / CAPTION_FONT.name)
-        if LOCAL_CAPTION_FONT.is_file():
-            shutil.copyfile(LOCAL_CAPTION_FONT, fonts / LOCAL_CAPTION_FONT.name)
-        write_ass(work / "captions.ass", cues or [], split / FPS if split is not None else None, ad_frames / FPS,
-                  positions=positions, title=title, title_settings=title_settings, duration=seconds)
-        graph.append(f"[{v}]ass=captions.ass:fontsdir=caption-fonts[out]")
-        v = "out"
+    v = add_overlay(v)
     graph.append(f"[{a}]apad,atrim=end_sample={(total+ad_frames)*SAMPLES_PER_FRAME}[outaudio]")
     duration = seconds + ad_frames / FPS
+    if frame_at is not None:
+        point = min(total+ad_frames-1, max(0, frames(frame_at)))
+        graph.extend([f"[{v}]trim=start_frame={point},setpts=PTS-STARTPTS[still]", "[outaudio]anullsink"])
+        ffmpeg(*inputs, "-filter_complex_threads", "2", "-filter_complex", ";".join(graph),
+               "-map", "[still]", "-frames:v", "1", "-update", "1", str(target), cwd=work)
+        return duration
     tmp = target.with_name(target.stem + ".partial.mp4")
     target.parent.mkdir(parents=True, exist_ok=True)
     try:

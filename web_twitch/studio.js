@@ -135,8 +135,6 @@ function apply(job, keepDraft = false) {
     $("dubbing").checked = job.dubbing !== false;
     $("analysis-quality").value = job.analysis_quality || "standard";
     $("analysis-genre").value = job.editorial_genre || (job.vod ? "gameplay" : "other");
-    loadTitleSettings(job.title_settings);
-    $("title-style").hidden = $("overlay-mode").value === "subtitles_only";
   }
   state.id = job.id;
   state.job = job;
@@ -189,30 +187,6 @@ function apply(job, keepDraft = false) {
   if (job.status === "done") {
     $("folder").textContent = job.output;
     $("files").replaceChildren(...job.files.map((file) => element("li", { textContent: file })));
-  }
-}
-
-const titleStyleInputs = {
-  font_family: ["title-font", "Dela Gothic One"], font_size: ["title-size", 62], top_margin: ["title-top", 210], outline_width: ["title-outline", 7],
-  duration: ["title-duration", 4], font_color: ["title-color", "&H00FFFFFF"],
-  outline_color: ["title-border", "&H00000000"], animation: ["title-animation", true],
-};
-function assColor(rgb) {
-  return "&H00" + rgb.slice(1).match(/../g).reverse().join("").toUpperCase();
-}
-function titleSettings() {
-  return Object.fromEntries(Object.entries(titleStyleInputs).map(([key, [id]]) => {
-    const el = $(id);
-    return [key, el.type === "checkbox" ? el.checked : el.type === "color" ? assColor(el.value) : el.tagName === "SELECT" ? el.value : el.valueAsNumber];
-  }));
-}
-function loadTitleSettings(settings) {
-  for (const [key, [id, fallback]] of Object.entries(titleStyleInputs)) {
-    const el = $(id);
-    const value = settings?.[key] ?? fallback;
-    if (el.type === "checkbox") el.checked = value;
-    else if (el.type === "color") el.value = "#" + value.slice(4).match(/../g).reverse().join("");
-    else el.value = value;
   }
 }
 
@@ -344,7 +318,6 @@ function action(name, confirmed = false, riverConfirmation = null) {
       editorial_genre: $("analysis-genre").value,
       overlay_mode: $("overlay-mode").value,
       dubbing: $("dubbing").checked,
-      title_settings: titleSettings(),
       voices: $("dubbing").checked && ["analyze", "script", "preview"].includes(name) ? getVoices() : null,
       clips: ["script", "preview"].includes(name) ? editedClips() : null,
     } });
@@ -441,7 +414,9 @@ function renderActions() {
       if ($("dubbing").checked) add("Проверить перевод", "script", "secondary");
     }
   }
-  if (job.status === "preview" && !job.previewDirty) add("Экспортировать клипы", "export", "primary");
+  if (["done", "preview", "scripted"].includes(job.status) && job.clips.some(clip => clip.preview_key))
+    add("Пересобрать оформление локально", "restyle", "secondary");
+  if (job.status === "preview" && !job.previewDirty && !job.appearance_stale) add("Экспортировать клипы", "export", "primary");
   if (!job.manual_mode && ["review", "scripted", "preview", "done"].includes(job.status))
     panel.append(button("Повторить поиск в новой задаче", () =>
       confirmAnalysis("Запустить повторный поиск", () => perform(async () =>
@@ -863,89 +838,189 @@ function referencePlayer(clip, panel) {
   return { wrap, tools, player, time: source.time, seek: source.seek };
 }
 
-function titleComposition(clip, reference) {
-  const canvas = element("canvas", {width: 540, height: 960, className: "title-composition",
-    ariaLabel: "Кадр с черновым оформлением заголовка"});
-  const details = element("details", {className: "title-composition-panel"}, [
-    element("summary", {textContent: "Настроить заголовок на кадре"}),
-    canvas, element("small", {className: "muted", textContent: "Перетащите заголовок вверх или вниз. Итоговый вид проверяется в предпросмотре."}),
-  ]);
-  const controls = element("div", {className: "controls-row"});
-  const fields = new Map();
-  for (const [id, label] of [["title-font", "Шрифт"], ["title-size", "Размер"], ["title-top", "Отступ сверху"],
-      ["title-outline", "Обводка"], ["title-color", "Текст"], ["title-border", "Цвет обводки"]]) {
-    const field = $(id).cloneNode(true);
-    field.removeAttribute("id");
-    field.addEventListener("input", () => {
-      if (field.value === "") return;
-      $(id).value = field.value;
-      $(id).dispatchEvent(new Event("input"));
-    });
-    fields.set(id, field);
-    controls.append(element("label", {}, [label, field]));
-  }
-  details.append(controls);
-  const context = canvas.getContext("2d");
+const appearanceFonts = ["Dela Gothic One", "Montserrat ExtraBold", "Obelix Pro", "DejaVu Sans", "Arial", "Helvetica"];
+const appearanceFields = {
+  video: [
+    ["safe_area", "Безопасные поля", [["universal", "Общие"], ["tiktok", "TikTok"], ["shorts", "YouTube Shorts"]]],
+    ["center_y", "Центр видео по вертикали", 240, 1680], ["zoom", "Масштаб", .5, 1.8, .05],
+    ["height", "Макс. высота видео", 300, 1920], ["blur", "Размытие", 0, 24],
+    ["background", "Яркость фона", -.65, .15, .01], ["webcam", "Высота вебки, %", 25, 60],
+    ["webcam_position", "Вебка", [["top", "Сверху"], ["bottom", "Снизу"]]],
+  ],
+  title: [
+    ["font", "Шрифт", appearanceFonts.map(font => [font, font])], ["size", "Размер", 24, 110],
+    ["color", "Цвет текста", "color"], ["border_color", "Цвет обводки", "color"],
+    ["border", "Обводка", 0, 14], ["x", "Центр по горизонтали", 200, 880], ["y", "Отступ сверху", 200, 1520],
+    ["width", "Ширина блока", 340, 900], ["line_spacing", "Межстрочный интервал", 1, 1.5, .01],
+    ["rows", "Макс. строк", 1, 3],
+    ["placement", "Расположение", [["seam", "Между панелями или сверху"], ["top", "Сверху"], ["manual", "Ручная позиция"]]],
+    ["timing", "Показ", [["full", "Весь ролик"], ["first", "Первые N секунд"], ["range", "Диапазон"], ["hidden", "Скрыть"]]],
+    ["start", "Начало, с", 0, 3600, .1], ["end", "Конец / первые N, с", .1, 3600, .1],
+    ["uppercase", "Крупные буквы", "checkbox"], ["animated", "Анимация", "checkbox"],
+  ],
+  captions: [
+    ["font", "Шрифт", appearanceFonts.map(font => [font, font])], ["size", "Размер", 24, 110],
+    ["color", "Цвет текста", "color"], ["active", "Активное слово", "color"],
+    ["border_color", "Цвет обводки", "color"], ["border", "Обводка", 0, 14],
+    ["y", "Положение по вертикали", 260, 1520], ["words", "Слов на экране", 1, 10],
+    ["animated", "Анимация", "checkbox"],
+  ],
+};
 
-  function draw() {
-    if (!details.open || !context) return;
-    const [width, height] = [canvas.width, canvas.height];
-    const size = Math.min(76, Math.max(26, $("title-size").valueAsNumber || 62));
-    const margin = Math.min(450, Math.max(140, $("title-top").valueAsNumber || 210));
-    const title = (clip.titleDraft ?? clip.overlay_title?.text ?? "").trim();
-    const band = title ? (margin+5*size+20)/2 : 0;
-    context.fillStyle = "#171820";
-    context.fillRect(0, 0, width, height);
-    const player = reference.player;
-    if (player.readyState >= 2 && player.videoWidth && player.videoHeight) {
-      const ratio = Math.min(width/player.videoWidth, (height-band)/player.videoHeight);
-      const [w, h] = [player.videoWidth*ratio, player.videoHeight*ratio];
-      context.drawImage(player, (width-w)/2, band+(height-band-h)/2, w, h);
+function appearancePanel() {
+  const panel = element("details", {className: "panel appearance-panel", id: "appearance-editor",
+    open: Boolean($("appearance-editor")?.open)}, [
+    element("summary", {textContent: "Оформление видео"}),
+  ]);
+  if (!state.job.clips?.length) return panel;
+  const jobId = state.id;
+  const base = route("/appearance");
+  const notice = element("p", {className: "muted", ariaLive: "polite"});
+  const body = element("div", {className: "appearance-body"});
+  panel.append(notice, body);
+  let loaded = false;
+  async function setup() {
+    if (!panel.open || loaded) return;
+    loaded = true;
+    let presets = await json("/appearance/presets");
+    if (!panel.isConnected || jobId !== state.id) return;
+    const clips = state.job.clips;
+    let selected = clips.find(c => c.id === state.appearanceClip) || clips[0];
+    const storedStyle = () => {
+      const source = selected.appearance || state.job.appearance || {};
+      return Object.fromEntries(Object.entries(presets["TikTok Yellow Bold"]).map(([group, defaults]) =>
+        [group, {...defaults, ...(source[group] || {})}]));
+    };
+    let values = storedStyle();
+    let point = 0, timer = null, pending = null, objectUrl = null;
+    let text = element("input", {type: "text", maxLength: 90, value: selected.overlay_title?.text || ""});
+    const img = element("img", {className: "appearance-frame", alt: "Контрольный кадр FFmpeg"});
+    const fields = element("div", {className: "appearance-fields"});
+    const presetBox = element("div");
+    function schedule(delay = 280) {
+      clearTimeout(timer);
+      pending?.abort();
+      timer = setTimeout(async () => {
+        if (!panel.isConnected || !panel.open) return;
+        const job = new AbortController();
+        pending = job;
+        notice.textContent = "Обновляю кадр…";
+        try {
+          const response = await api(base + "/" + selected.id + "/frame", {method: "POST", signal: job.signal,
+            json: {appearance: values, title: text.value, position: point}});
+          const blob = await response.blob();
+          if (!panel.isConnected || job.signal.aborted) return;
+          if (objectUrl) URL.revokeObjectURL(objectUrl);
+          objectUrl = URL.createObjectURL(blob);
+          img.src = objectUrl;
+          notice.textContent = "Контрольный кадр · " + point + "%";
+        } catch (error) {
+          if (!job.signal.aborted) notice.textContent = error.message;
+        }
+      }, delay);
     }
-    if (!title) return;
-    context.font = "bold " + size/2 + "px " + JSON.stringify($("title-font").value) + ", sans-serif";
-    context.textAlign = "center";
-    context.textBaseline = "top";
-    context.strokeStyle = $("title-border").value;
-    context.fillStyle = $("title-color").value;
-    context.lineWidth = Math.max(0, $("title-outline").valueAsNumber || 0);
-    context.lineJoin = "round";
-    const rows = [];
-    for (const word of title.split(/\s+/)) {
-      const previous = rows.at(-1);
-      if (previous && context.measureText(previous + " " + word).width <= width-140) {
-        rows[rows.length-1] = previous + " " + word;
-      } else rows.push(word);
+    function renderingControls() {
+      const labels = {video: "Композиция", title: "Заголовок", captions: "Речевые субтитры"};
+      fields.replaceChildren(...Object.entries(appearanceFields).map(([group, definitions]) => {
+        const section = element("details", {open: group !== "captions"}, [element("summary", {textContent: labels[group]})]);
+        const row = element("div", {className: "controls-row"});
+        if (group === "video") {
+          row.append(...[["Видео по центру", 960], ["Сместить выше", 790], ["Сместить ниже", 1130]]
+            .map(([label, y]) => button(label, () => { values.video.center_y = y; renderingControls(); schedule(); })));
+        }
+        for (const [key, label, kind, max, step] of definitions) {
+          const current = values[group][key];
+          const selectField = Array.isArray(kind);
+          const type = selectField ? null : typeof kind === "number" ? "number" : kind;
+          const field = selectField ? element("select", {}, kind.map(([value, label]) =>
+            element("option", {value, textContent: label}))) : element("input", {type});
+          if (type === "number") Object.assign(field, {min: kind, max, step: step || 1});
+          if (type === "checkbox") field.checked = current;
+          else field.value = current;
+          field.addEventListener(selectField ? "change" : "input", () => {
+            if (!field.checkValidity() || type === "number" && field.value === "") return;
+            values[group][key] = type === "number" ? field.valueAsNumber : type === "checkbox" ? field.checked : field.value;
+            schedule();
+          });
+          row.append(element("label", {}, [label, field]));
+        }
+        section.append(row);
+        return section;
+      }));
     }
-    rows.forEach((row, index) => {
-      const y = margin/2+index*size*.6;
-      if (context.lineWidth > 0) context.strokeText(row, width/2-10, y, width-140);
-      context.fillText(row, width/2-10, y, width-140);
+    function presetsUI() {
+      presetBox.replaceChildren(select("Пресет", [["Custom", "Custom"], ...Object.keys(presets).map(name => [name, name])],
+        "Custom", name => {
+          if (presets[name]) values = structuredClone(presets[name]);
+          renderingControls();
+          schedule(0);
+        }));
+    }
+    function save(scope) {
+      return perform(async () => {
+        pending?.abort();
+        const jsonBody = scope === "all" ? {appearance: values, all_clips: true}
+          : scope === "inherit" ? {clip_id: selected.id}
+          : {appearance: values, clip_id: selected.id, title: text.value};
+        await json(base, {method: "PUT", json: jsonBody});
+        const latest = await json(route());
+        const updated = latest.clips.find(clip => clip.id === selected.id);
+        const draft = state.draft.find(clip => clip.id === selected.id);
+        if (scope === "clip" && draft && updated) {
+          draft.overlay_title = updated.overlay_title;
+          delete draft.titleDraft;
+          draft.regenerate_title = false;
+        }
+        latest.previewDirty = true;
+        apply(latest, true);
+      });
+    }
+    const presetName = element("input", {type: "text", maxLength: 70, placeholder: "Название пресета"});
+    const options = element("div", {}, [
+      select("Клип для контроля", clips.map((clip, i) => [clip.id, (i+1) + " · " + clip.title]), selected.id, id => {
+        selected = clips.find(c => c.id === id);
+        state.appearanceClip = id;
+        text.value = selected.overlay_title?.text || "";
+        values = storedStyle();
+        presetsUI();
+        renderingControls();
+        schedule(0);
+      }),
+      element("label", {}, ["Текст заголовка", text]), presetBox, fields,
+      element("div", {className: "controls-row"}, [
+        button("Применить ко всем клипам", () => save("all")),
+        button("Сохранить для этого клипа", () => save("clip")),
+        button("Использовать оформление задачи", () => save("inherit")),
+      ]),
+      element("div", {className: "controls-row"}, [element("label", {}, ["Свой пресет", presetName]),
+        button("Сохранить пресет", () => perform(async () => {
+          presets = await json("/appearance/presets", {method: "PUT", json: {name: presetName.value, appearance: values}});
+          presetsUI();
+          notice.textContent = "Пресет сохранён";
+        }))]),
+    ]);
+    text.addEventListener("input", () => schedule());
+    const preview = element("div", {className: "appearance-preview"}, [
+      element("div", {className: "controls-row"}, [0, 25, 50, 75, 100].map(value =>
+        button(value + "%", () => { point = value; schedule(0); }))), img,
+    ]);
+    body.append(options, preview);
+    presetsUI();
+    renderingControls();
+    schedule(0);
+    panel.addEventListener("toggle", () => {
+      if (panel.open) schedule(0);
+      else {
+        pending?.abort();
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        objectUrl = null;
+      }
     });
   }
-  const move = event => {
-    const bounds = canvas.getBoundingClientRect();
-    $("title-top").value = Math.round(Math.min(450, Math.max(140, (event.clientY-bounds.top)*1920/bounds.height)));
-    $("title-top").dispatchEvent(new Event("input"));
-  };
-  canvas.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || !(clip.titleDraft ?? clip.overlay_title?.text ?? "").trim()) return;
-    const bounds = canvas.getBoundingClientRect();
-    if ((event.clientY-bounds.top)*1920/bounds.height > 450+5*76) return;
-    canvas.setPointerCapture(event.pointerId);
-    move(event);
-  });
-  canvas.addEventListener("pointermove", event => {
-    if (canvas.hasPointerCapture(event.pointerId)) move(event);
-  });
-  for (const event of ["timeupdate", "seeked", "loadeddata"]) reference.player.addEventListener(event, draw);
-  const refresh = () => {
-    fields.forEach((field, id) => { if (field.value !== $(id).value) field.value = $(id).value; });
-    draw();
-  };
-  details.addEventListener("toggle", refresh);
-  details.addEventListener("title-style", refresh);
-  return { details, draw };
+  const initialize = () => setup().catch(error => { loaded = false; notice.textContent = error.message; });
+  panel.addEventListener("toggle", initialize);
+  if (panel.open) queueMicrotask(initialize);
+  return panel;
 }
 
 function renderClips() {
@@ -970,7 +1045,7 @@ function renderClips() {
     textContent: state.baseOrder ? "Базовый порядок для этой подборки."
       : personalization.changed ? "Порядок учитывает оценки на других видео (" + personalization.evidence_sources + ")."
       : "Для этой подборки получилось то же расположение, что и в базовом порядке."}));
-  const sections = [controls, sourceEditor(), ...(state.job.manual_mode ? [] : [candidateLibrary()]),
+  const sections = [appearancePanel(), controls, sourceEditor(), ...(state.job.manual_mode ? [] : [candidateLibrary()]),
     element("h3", {textContent: "Подборка для экспорта"})];
   if (!state.draft.length) {
     const {covered_windows, candidates, finalists} = state.job;
@@ -1052,14 +1127,12 @@ function renderClips() {
       }
     }
     if ($("overlay-mode").value !== "subtitles_only") {
-      const composition = state.job.manual_mode ? titleComposition(clip, reference) : null;
       const title = element("input", { type: "text", maxlength: 90, value: clip.titleDraft ?? clip.overlay_title?.text ?? "",
         placeholder: "AI подготовит заголовок при сборке" });
       title.addEventListener("input", () => {
         clip.titleDraft = title.value;
         clip.regenerate_title = false;
         dirty();
-        composition?.draw();
       });
       controls.append(element("label", {}, ["Заголовок в кадре", title]));
       if (clip.overlay_title?.variants?.length) {
@@ -1068,8 +1141,7 @@ function renderClips() {
             if (value) {
               title.value = clip.titleDraft = value;
               clip.regenerate_title = false;
-              composition?.draw();
-            }
+                  }
           }));
         controls.append(element("small", {className: "muted", textContent: clip.overlay_title.reason}));
       }
@@ -1082,7 +1154,6 @@ function renderClips() {
       regenerate.dataset.titleRegenerate = "";
       regenerate.disabled = !clip.selected;
       controls.append(regenerate);
-      if (composition) controls.append(composition.details);
     }
     if (Number.isFinite(clip.hook_time)) controls.prepend(element("small", {className: "muted",
       textContent: "Хук на " + (clip.hook_time - original.start).toFixed(1) + " с · развязка на "
@@ -1299,25 +1370,14 @@ setInterval(async () => {
   }
 }, 1250);
 
-for (const id of ["overlay-mode", "dubbing", ...Object.values(titleStyleInputs).map(([id]) => id)]) {
+for (const id of ["overlay-mode", "dubbing"]) {
   $(id).addEventListener("change", () => {
     dirty();
     if (id === "dubbing") {
       if (!$("dubbing").checked) { $("audio").pause(); $("catalog").hidden = true; }
       renderDubbing();
     }
-    if (id === "overlay-mode") {
-      $("title-style").hidden = $("overlay-mode").value === "subtitles_only";
-    }
     if (state.job && ["overlay-mode", "dubbing"].includes(id)) renderClips();
   });
 }
-for (const [id] of Object.values(titleStyleInputs)) {
-  $(id).addEventListener("input", () => {
-    for (const panel of document.querySelectorAll(".title-composition-panel[open]"))
-      panel.dispatchEvent(new Event("title-style"));
-    dirty();
-  });
-}
-
 $("analysis-quality").addEventListener("change", renderEstimates);

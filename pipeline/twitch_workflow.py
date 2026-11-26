@@ -25,6 +25,7 @@ from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUn
 from .speech_integrity import attach_source_spans, source_hash, tokens, transcript_warnings
 from . import twitch_editor as editor
 from . import twitch_media as media
+from .studio_appearance import GROUPED_NUMBER, effective
 
 ROOT = Path(__file__).resolve().parents[1]
 JOB_ROOT = ROOT / "temp" / "twitch"
@@ -38,6 +39,7 @@ BUSY = {
     "manual-asr": "transcribing",
     "script": "translating",
     "preview": "preparing",
+    "restyle": "preparing",
     "export": "exporting",
 }
 NEXT = {
@@ -46,6 +48,7 @@ NEXT = {
     "manual-asr": {"review"},
     "script": {"review", "scripted", "preview"},
     "preview": {"review", "scripted", "preview"},
+    "restyle": {"review", "scripted", "preview", "done"},
     "export": {"preview"},
 }
 LOG = logging.getLogger(__name__)
@@ -1207,6 +1210,11 @@ class Job:
         def render_one(clip):
             nonlocal model, fish
             self._ad(data, clip)
+            if self.reuse_appearance(data, clip):
+                if clip.get("overlay_title"):
+                    used_titles.add(clip["overlay_title"]["text"].casefold())
+                self.update(clips=clips)
+                return
             previous_end = 0.
             for turn in clip["turns"] if dubbing else []:
                 if turn["role"] not in ("streamer", "guest"):
@@ -1312,12 +1320,14 @@ class Job:
             voice = work / "voice.wav" if parts else None
             if voice:
                 media.voice_track(parts, clip["end"] - clip["start"], voice)
+            timed = self.caption_words(resolved, transcript) if captions_enabled else []
             duration = media.render(self.source, clip, data["source_info"]["audio"], work, target,
                                     voice=voice, cues=cues, ad=ad, ad_info=ad_info, preview=True,
                                     title=title, title_settings=data.get("title_settings"),
-                                    preserve_frame=mode == "title_only")
+                                    preserve_frame=mode == "title_only", **self.appearance_args(data, clip, timed))
             measurements = media.measure_dub_sync(target, voice, resolved) if voice else []
             editor.write_json(work / "prepared.json", {"key": identity, "voice": bool(voice),
+                                                       "media_key": self.media_identity(data, clip), "timed_words": timed,
                                                        "cues": cues, "duration": duration, "timeline": resolved,
                                                        "title": title, "overlay_mode": mode,
                                                        "source_start": clip["start"], "asr": provenance, "source_sha256": fingerprint,
@@ -1355,16 +1365,115 @@ class Job:
             raise media.EditError("Некоторые предпросмотры требуют проверки. Готовые клипы сохранены.")
 
     @staticmethod
-    def preview_identity(data: dict, clip: dict) -> str:
+    def media_parameters(data, clip):
         fields = ("preview_source_sha256", "original_asr", "source_sha256", "asr", "script_key", "dub_original", "start", "end", "turns", "camera_mode", "camera_box", "cameras", "ad_at", "ad_enabled")
-        return editor.stable_id([editor.EDITOR_VERSION, editor.DUB_VERSION, media.LAYOUT_VERSION,
-                                 media.LOCAL_CAPTION_FONT.is_file(), editor.analysis_config()[:2],
-                                 data.get("voices"), data.get("ad"), editor.asr_settings(),
-                                 data.get("dubbing", True), data.get("overlay_mode", "subtitles_only"),
-                                 data.get("title_settings"),
-                                 clip.get("overlay_title") if layers(data.get("overlay_mode", "subtitles_only"))[1] else None,
-                                 os.environ.get("TWITCH_FISH_MODEL", editor.FISH_MODEL),
-                                 {field: clip.get(field) for field in fields}])
+        return [editor.analysis_config()[:2], data.get("voices"), data.get("ad"), editor.asr_settings(),
+                data.get("dubbing", True), data.get("overlay_mode", "subtitles_only"),
+                os.environ.get("TWITCH_FISH_MODEL", editor.FISH_MODEL), {field: clip.get(field) for field in fields}]
+
+    @classmethod
+    def media_identity(cls, data, clip):
+        return editor.stable_id([editor.EDITOR_VERSION, editor.DUB_VERSION, cls.media_parameters(data, clip)])
+
+    @classmethod
+    def preview_identity(cls, data, clip, *, version=media.LAYOUT_VERSION):
+        params = cls.media_parameters(data, clip)
+        key = [editor.EDITOR_VERSION, editor.DUB_VERSION, version, media.LOCAL_CAPTION_FONT.is_file(),
+               *params[:6], data.get("title_settings"),
+               clip.get("overlay_title") if layers(params[5])[1] else None, *params[6:]]
+        if version >= 6:
+            key.append(effective(data, clip))
+            if effective(data, clip) and GROUPED_NUMBER.search((clip.get("overlay_title") or {}).get("text", "")):
+                key.append("keep-number-groups")
+        return editor.stable_id(key)
+
+    @staticmethod
+    def caption_words(timeline, transcript=()):
+        if timeline:
+            return [dict(text=w["word"], start=t["start"]+w["start"], end=t["start"]+w["end"])
+                    for t in timeline for w in t.get("heard_words", [])]
+        return [dict(text=w["word"], start=w["start"], end=w["end"])
+                for row in transcript for w in row.get("words", [])]
+
+    def prepared_caption_words(self, clip, prepared):
+        if prepared.get("timed_words") or prepared.get("timeline"):
+            return prepared.get("timed_words") or self.caption_words(prepared["timeline"])
+        work = self.folder / clip["id"]
+        name = clip.get("transcript_file") if clip.get("dub_original") else None
+        if not name and clip.get("original_asr") is not None:
+            key = editor.stable_id([prepared["source_sha256"], clip["original_asr"], clip["start"], clip["end"]])
+            name = f"original-{key}.json"
+        return self.caption_words([], editor.read_json(work/name) or []) if name else []
+
+    @staticmethod
+    def appearance_args(data, clip, timed_words):
+        appearance = effective(data, clip)
+        return {"appearance": appearance, "timed_words": timed_words} if appearance else {}
+
+    def prepared_media(self, data, clip, *, migrate=False):
+        work = self.folder / clip["id"]
+        file = work / "prepared.json"
+        prepared = editor.read_json(file)
+        if not prepared or prepared["source_sha256"] != source_hash(self.source):
+            return None
+        key = self.media_identity(data, clip)
+        if prepared.get("media_key") is None and any(
+                prepared["key"] == self.preview_identity(data, clip, version=v) for v in (5, media.LAYOUT_VERSION)):
+            prepared["media_key"] = key
+            if migrate:
+                editor.write_json(file, prepared)
+        if prepared.get("media_key") != key:
+            return None
+        voice = work / "voice.wav" if prepared["voice"] else None
+        if voice and (not voice.is_file() or prepared.get("voice_sha256") != source_hash(voice)):
+            return None
+        return prepared, voice
+
+    def reuse_appearance(self, data, clip):
+        if not data.get("source"):
+            return False
+        cached = self.prepared_media(data, clip)
+        if not cached:
+            return False
+        prepared, voice = cached
+        mode = data.get("overlay_mode", "subtitles_only")
+        captions, show_title = layers(mode)
+        title = (clip.get("overlay_title") or {}).get("text", "") if show_title else ""
+        appearance = effective(data, clip)
+        hidden = appearance and appearance["title"]["timing"] == "hidden"
+        if (show_title and not title and not hidden) or clip.get("regenerate_title"):
+            return False
+        work = self.folder / clip["id"]
+        target = work / "preview.mp4"
+        key = self.preview_identity(data, clip)
+        if prepared["key"] == key and clip.get("preview_key") == key and target.is_file():
+            return True
+        ad, info = self._ad(data, clip)
+        timed = self.prepared_caption_words(clip, prepared) if captions else []
+        duration = media.render(self.source, clip, data["source_info"]["audio"], work, target,
+                                voice=voice, cues=prepared["cues"], ad=ad, ad_info=info, preview=True,
+                                title=title, title_settings=data.get("title_settings"),
+                                preserve_frame=mode == "title_only", **self.appearance_args(data, clip, timed))
+        prepared.update(key=key, duration=duration, title=title, timed_words=timed,
+                        preview_measurements=media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else [])
+        editor.write_json(work / "prepared.json", prepared)
+        clip.update(preview_key=key, rendered_duration=duration)
+        if "manual_stage" in clip:
+            clip["manual_stage"].update(preview=True, sync=bool(voice))
+        clip.pop("manual_error", None)
+        return True
+
+    def restyle(self):
+        data = self.read()
+        clips = [clip for clip in data["clips"] if clip["selected"]]
+        if not clips or not all(self.prepared_media(data, clip) for clip in clips):
+            raise media.EditError("Для выбранных клипов нужны готовые дорожки. Сначала соберите предпросмотр.")
+        for index, clip in enumerate(clips):
+            self.progress("Обновление оформления", index, len(clips))
+            if not self.reuse_appearance(data, clip):
+                raise media.EditError("Закончите подготовку заголовка перед обновлением оформления.")
+            self.update(clips=data["clips"])
+        self.update(status="preview", progress=None)
 
     def ready_to_export(self, data: dict) -> bool:
         return all(clip.get("preview_key") == self.preview_identity(data, clip)
@@ -1377,12 +1486,12 @@ class Job:
         font_variant = "-obelix" if media.LOCAL_CAPTION_FONT.is_file() else ""
         staging = self.output.with_name(f".{self.output.name}.layout-{media.LAYOUT_VERSION}{font_variant}.partial")
         staging.mkdir(parents=True, exist_ok=True)
-        manual = data.get("manual_mode", False)
-        if manual:
+        incremental = bool(data.get("manual_mode") or any(effective(data, clip) for clip in clips))
+        if incremental:
             self.output.mkdir(parents=True, exist_ok=True)
         files = []
-        manifest = editor.read_json(self.output / "manifest.json") if manual else None
-        if manual and manifest is None:
+        manifest = editor.read_json(self.output / "manifest.json") if incremental else None
+        if incremental and manifest is None:
             manifest = {"source_sha256": source_hash(self.source), "clips": {}}
         positions = {clip["id"]: i for i, clip in enumerate(data["clips"], 1)}
 
@@ -1390,6 +1499,7 @@ class Job:
             manifest["clips"][clip["id"]] = dict(file=filename, event_id=clip.get("annotation_event_id"),
                                                 source_start=clip["start"], source_end=clip["end"],
                                                 duration=prepared["duration"], title=clip.get("overlay_title"),
+                                                appearance=effective(data, clip),
                                                 overlay_mode=data.get("overlay_mode"), dubbing=data.get("dubbing"),
                                                 sync_report=Path(filename).with_suffix(".sync.json").name)
             manifest["clips"] = dict(sorted(manifest["clips"].items(), key=lambda item: positions.get(item[0], len(positions)+1)))
@@ -1416,21 +1526,22 @@ class Job:
             evidence = editor.read_json(report)
             if output.is_file() and evidence and evidence.get("key") == prepared["key"] and evidence.get("mp4_sha256") == source_hash(output):
                 media.verify_export(output, (1080, 1920), prepared["duration"])
-                if manual:
+                if incremental:
                     if output == target:
                         target.replace(existing)
                         report.replace(existing.with_suffix(".sync.json"))
                     save_export(clip, filename, prepared)
                 return
-            if output == existing and not manual:
+            if output == existing and not incremental:
                 raise media.EditError("Существующий экспорт отличается от предпросмотра. Создайте новую задачу.")
-            if manual:
+            if incremental:
                 output = target
                 report = target.with_suffix(".sync.json")
             media.render(self.source, clip, data["source_info"]["audio"], work, target,
                          voice=voice, cues=prepared["cues"], ad=ad, ad_info=ad_info,
                          title=prepared.get("title", ""), title_settings=data.get("title_settings"),
-                         preserve_frame=prepared.get("overlay_mode") == "title_only")
+                         preserve_frame=prepared.get("overlay_mode") == "title_only",
+                         **self.appearance_args(data, clip, prepared.get("timed_words", [])))
             measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []
             editor.write_json(report, {"key": prepared["key"], "mp4_sha256": source_hash(output),
                                        "source_start": clip["start"], "source_end": clip["end"],
@@ -1440,7 +1551,7 @@ class Job:
                                        "live_origin": data.get("live_origin"), "measurements": measurements,
                                        "overlay_mode": prepared.get("overlay_mode"),
                                        "overlay_title": clip.get("overlay_title")})
-            if manual:
+            if incremental:
                 target.replace(existing)
                 report.replace(existing.with_suffix(".sync.json"))
                 save_export(clip, filename, prepared)
@@ -1448,7 +1559,7 @@ class Job:
         failures = []
         for n, clip in enumerate(clips, 1):
             self.progress(f"Экспорт 1080×1920 · {n} из {len(clips)}", n - 1, len(clips))
-            if manual:
+            if incremental:
                 previous = manifest["clips"].get(clip["id"])
                 filename = previous["file"] if previous else f"{positions[clip['id']]:02d}-{clip['id'][:8]}.mp4"
             else:
@@ -1457,7 +1568,7 @@ class Job:
             try:
                 render_one(clip, filename)
             except media.EditError as error:
-                if not manual:
+                if not incremental:
                     raise
                 failures.append(clip["title"])
                 clip["manual_error"] = str(error)
@@ -1469,12 +1580,12 @@ class Job:
         if self.output.is_dir():
             if any(not (self.output / f).is_file() for f in files):
                 raise media.EditError("Итоговая папка была изменена. Верните сохранённые файлы или создайте новую задачу.")
-            if not manual or not any(staging.iterdir()):
+            if not incremental or not any(staging.iterdir()):
                 staging.rmdir()
         else:
             staging.rename(self.output)
         self.update(status="done", files=files, output=str(self.output), progress=None,
-                    **({"manual_failures": []} if manual else {}))
+                    **({"manual_failures": []} if incremental else {}))
 
 
 class Jobs:
@@ -1669,7 +1780,7 @@ class Jobs:
     def _run(job: Job, action: str) -> None:
         try:
             operations = {"load": job.prepare_source, "analyze": job.analyze, "manual-asr": job.manual_asr, "script": job.script,
-                          "preview": job.preview, "export": job.export}
+                          "preview": job.preview, "restyle": job.restyle, "export": job.export}
             operations[action]()
         except AnalysisPaused:
             job.update(status="paused", error=None, progress=None)

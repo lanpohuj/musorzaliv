@@ -1,0 +1,182 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from PIL import Image
+from pipeline import twitch_media as media
+
+
+class StudioAppearanceTests(unittest.TestCase):
+    def test_sharp_source_stays_centered_with_title_in_real_mp4(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=c=red:size=640x360:rate=30:duration=1",
+                         "-c:v", "libx264", str(source))
+            clip = dict(start=0, end=1, camera_mode="off")
+            target = root/"preview.mp4"
+            media.render(source, clip, False, root, target, preview=True, title="ПРОВЕРКА",
+                         title_settings={"animation": False}, preserve_frame=True)
+            frame = root/"frame.png"
+            media.ffmpeg("-i", str(target), "-frames:v", "1", "-update", "1", str(frame))
+            with Image.open(frame) as im:
+                rgb = im.convert("RGB")
+                sharp = [y for y in range(rgb.height) if rgb.getpixel((55, y))[0] > 235]
+            self.assertAlmostEqual((sharp[0]+sharp[-1])/2, 479.5, delta=2)
+            self.assertAlmostEqual(len(sharp), 304, delta=3)
+
+    def test_yellow_title_first_and_last_real_frames_at_requested_lengths(self):
+        from pipeline.studio_appearance import PRESETS
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=c=gray:size=320x180:rate=30:duration=137",
+                         "-preset", "ultrafast", "-c:v", "libx264", str(source))
+            for duration in (30, 60, 90, 137):
+                for position in (0, duration):
+                    with self.subTest(duration=duration, at=position):
+                        frame = root/"frame.png"
+                        media.render(source, dict(start=0, end=duration, camera_mode="off"), False,
+                                     root, frame, preview=True, title="КОНТРОЛЬНЫЙ ЗАГОЛОВОК",
+                                     appearance=PRESETS["TikTok Yellow Bold"], frame_at=position)
+                        with Image.open(frame) as image:
+                            yellow = sum(r > 185 and g > 130 and b < 65 for r, g, b in image.convert("RGB").getdata())
+                        self.assertGreater(yellow, 200)
+                        ass = (root/"captions.ass").read_text()
+                        self.assertIn(media.format_ass_time(duration)+",HookTitle,", ass)
+                        self.assertFalse(any(line.startswith("Dialogue:") and ",Subtitle," in line
+                                             for line in ass.splitlines()))
+
+    def test_webcam_proportions_seam_and_preview_match_export(self):
+        from pipeline.studio_appearance import Appearance, Video
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=640x360:rate=30:duration=1",
+                         "-vf", "drawbox=x=0:y=0:w=160:h=180:color=red:t=fill", "-c:v", "libx264", str(source))
+            clip = dict(start=0, end=1, camera_mode="manual", camera_box=[0, 0, .25, .5])
+            meshes = []
+            for percent in (30, 50):
+                appearance = Appearance(video=Video(webcam=percent)).model_dump()
+                sample = root/"sample.png"
+                common = {"appearance": appearance, "title": "МОМЕНТ"}
+                media.render(source, clip, False, root, sample, frame_at=.5, preview=True, **common)
+                export, frame = root/f"output-{percent}.mp4", root/"out-frame.png"
+                media.render(source, clip, False, root, export, **common)
+                media.ffmpeg("-ss", "0.5", "-i", str(export), "-vf", "scale=540:960",
+                             "-frames:v", "1", "-update", "1", str(frame))
+                with Image.open(sample) as first, Image.open(frame) as second:
+                    regions = []
+                    for image in (first, second):
+                        im = image.convert("RGB")
+                        top_panel = [y for y in range(950) if im.getpixel((25, y))[0] > 220]
+                        labels = [y for y in range(960) if any(r > 185 and g > 130 and b < 70
+                                  for r,g,b in [im.getpixel((x,y)) for x in range(80,450,3)])]
+                        self.assertTrue(labels)
+                        self.assertGreater(min(labels), max(top_panel))
+                        self.assertGreater(im.getpixel((450, 850))[2], 210)
+                        regions.append((max(top_panel), min(labels)))
+                    for preview, actual in zip(*regions):
+                        self.assertAlmostEqual(preview, actual, delta=3)
+                    meshes.append(regions[0][0])
+            self.assertGreater(meshes[1]-meshes[0], 150)
+
+    def test_range_and_ad_keep_independent_speech_word_timing(self):
+        from pipeline.studio_appearance import Appearance, Captions, Title
+        with TemporaryDirectory() as directory:
+            path = Path(directory)/"captions.ass"
+            style = Appearance(title=Title(timing="range", start=1.25, end=5.25),
+                               captions=Captions(words=2, active="#22FF77", y=1310)).model_dump()
+            media.write_ass(path, [], split=2, ad_length=1.5, duration=5, title="50 000",
+                            appearance=style, timed_words=[
+                                dict(start=.2,end=.6,text="первое"), dict(start=.65,end=1.2,text="второе"),
+                                dict(start=3.8,end=4.98,text="последнее")])
+            content = path.read_text()
+            self.assertIn("0:00:01.25,0:00:02.00,HookTitle", content)
+            self.assertIn("0:00:02.00,0:00:03.50,HookTitle", content)
+            self.assertIn("0:00:03.50,0:00:05.25,HookTitle", content)
+            self.assertIn("0:00:05.30,0:00:06.48,Subtitle", content)
+            self.assertIn("50\u00a0000", content)
+            self.assertIn(r"\pos(490,1310)", content)
+            self.assertIn(r"\c&H0077FF22&", content)
+            style["title"]["timing"] = "hidden"
+            media.write_ass(path, [], title="СКРЫТО", duration=5, appearance=style)
+            self.assertNotIn("Dialogue:", path.read_text())
+
+    def test_prepared_metadata_migrates_and_http_changes_render_without_providers(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from pipeline import twitch_editor as editor
+        from pipeline.speech_integrity import source_hash
+        from pipeline.twitch_web import create_app
+        from pipeline.twitch_workflow import Jobs
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            jobs = Jobs(root/"jobs", root/"exports")
+            job = jobs.create("", "Fixture", overlay_mode="title_only", dubbing=False)
+            source = job.folder/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=c=red:size=640x360:rate=30:duration=1",
+                         "-c:v", "libx264", str(source))
+            digest = source_hash(source)
+            clip = dict(id="a"*20, start=0, end=1, selected=True, camera_mode="off", turns=[], title="Сюжет",
+                        preview_source_sha256=digest,
+                        overlay_title=dict(text="СЮЖЕТ", bounds=[0,1], origin="ai"))
+            state = job.update(status="done", source=source.name, source_info={"audio":False,"duration":1},
+                               clips=[clip], manual_mode=True)
+            clip["preview_key"] = job.preview_identity(state, clip, version=5)
+            work = job.folder/clip["id"]
+            work.mkdir()
+            editor.write_json(work/"prepared.json", dict(key=clip["preview_key"], source_sha256=digest, voice=False,
+                              cues=[], timeline=[], overlay_mode="title_only", title="СЮЖЕТ", duration=1, asr=None))
+            job.update(clips=[clip])
+            with (patch.object(editor,"create_editor", side_effect=AssertionError("River called")),
+                  patch.object(editor,"FishVoices", side_effect=AssertionError("Fish called")),
+                  patch.object(editor,"LocalSpeech", side_effect=AssertionError("Whisper called"))):
+                api = TestClient(create_app(jobs), base_url="http://localhost")
+                headers = {"x-twitch-token": api.get("/api/status").json()["token"]}
+                preset = api.get("/api/appearance/presets").json()["TikTok Yellow Bold"]
+                base = f"/api/jobs/{job.id}/appearance"
+                saved = api.put("/api/appearance/presets", headers=headers,
+                                json={"name":"Тестовый", "appearance":preset})
+                self.assertEqual(saved.status_code, 200)
+                self.assertIn("Тестовый", api.get("/api/appearance/presets").json())
+                updated = api.put(base, headers=headers, json={"all_clips":True,"appearance":preset})
+                self.assertEqual(updated.status_code, 200)
+                clip_style = {**preset,"video":{**preset["video"],"center_y":803},"title":{**preset["title"],"size":76}}
+                updated = api.put(base, headers=headers, json={"clip_id":clip["id"],"appearance":clip_style,"title":"МОЙ ТИТР"})
+                self.assertEqual(updated.status_code, 200)
+                self.assertFalse(job.ready_to_export(job.read()))
+                sample = api.post(base+"/"+clip["id"]+"/frame", headers=headers,
+                                  json={"appearance":clip_style,"position":100})
+                self.assertEqual(sample.status_code, 200)
+                self.assertEqual(sample.headers["content-type"], "image/png")
+                job.restyle()
+                job.export()
+                self.assertEqual(job.read()["status"], "done")
+                manifest = editor.read_json(job.output/"manifest.json")
+                actual = manifest["clips"][clip["id"]]
+                self.assertEqual(actual["appearance"], clip_style)
+                self.assertEqual(actual["title"]["text"], "МОЙ ТИТР")
+                self.assertEqual((actual["source_start"], actual["source_end"]), (0, 1))
+
+    def test_caption_active_word_uses_its_own_color_until_end_of_speech(self):
+        from pipeline.studio_appearance import Appearance, Captions
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=c=gray:size=320x180:rate=30:duration=1",
+                         "-c:v", "libx264", str(source))
+            appearance = Appearance(captions=Captions(color="#FFFFFF", active="#22FF55", words=2, y=1350)).model_dump()
+            def green_center(at):
+                frame = root/"at.png"
+                media.render(source, dict(start=0,end=1,camera_mode="off"), False, root, frame,
+                             appearance=appearance, preview=True, frame_at=at,
+                             timed_words=[{"text":"ОДИН","start":.05,"end":.40},
+                                          {"text":"ДВА","start":.45,"end":.98}])
+                with Image.open(frame) as im:
+                    rgb = im.convert("RGB")
+                    xs = [x for y in range(600,750) for x in range(120,380)
+                          if (lambda p: p[1] > 180 and p[0] < 90 and p[2] < 130)(rgb.getpixel((x,y)))]
+                    self.assertGreater(len(xs), 35)
+                    return sum(xs)/len(xs)
+            self.assertLess(green_center(.25), green_center(.96))
