@@ -80,9 +80,9 @@
 
 Для локальной проверки рендера использован редакторский текст и голос macOS Milena вместо платного сервиса на тестовой копии. Проверочный отрывок **748,660–758,980 с** содержит намерение снять отдельное видео, неразлучность, невозможность избавиться от персонажа и все сто часов игры. На исходном видео студийный конвейер вывел `preview` → `done`. MP4 **1080×1920, H.264/AAC, 30 fps, 10,333333 с**, FFmpeg декодировал обе дорожки без ошибок. Проверка фактического звука подтвердила обе смысловые части с отрицанием и число. По 24 голосовым якорям максимальное измеренное смещение 0 мс в разрешении измерения, минимальная корреляция 0,9994. Повтор использовал кеш локального исходного голоса без нового синтеза.
 
-Полный 60-секундный локальный тест дошёл до блока 25,860 с клипа. Проверочный Whisper передал произношение имени как «Луся». Система пометила именно этот блок и сохранила уже обработанные дорожки. Полный MP4 не был объявлен проверенным. Этот результат не устанавливает, как звучит Fish Audio. В основной задаче вывод с русской дорожкой остаётся заблокирован на этапе сверки. В контрольном прогоне запросов Fish Audio **0**.
+Первый полный локальный тест дошёл до блока 25,860 с клипа. Проверочный Whisper передал имя как «Луся». Studio остановила этот клип и сохранила уже обработанные дорожки. Затем в тестовом синтезаторе уточнено ударение имени и замедлен только этот речевой блок. Весь клип **714,220–774,380 с** с редакторским русским текстом прошёл `preview` → `done`. Подтверждены 9 реплик и 139 голосовых якорей. Максимальное измеренное смещение при проверке финального MP4 — 0 мс в разрешении метода, минимальная корреляция 0,5662. Все блоки уместились без ускорения после синтеза. FFmpeg декодировал обе дорожки, `ffprobe` подтвердил **1080×1920, H.264/AAC, 30 fps, 60,166667 с**. Это подтверждение с локальным голосом Milena. В основной задаче River-черновик с двумя спорными блоками и неопределёнными голосами остаётся на сверке. Запросов Fish Audio **0**.
 
-Локальные материалы в `temp/translation-qa`: `before-job.json`, `before-asr.json`, `source.wav`, `voice-diagnostic.log`, `river-initial.json`, `river-result.json`, `reference.json`, `verified-excerpt.mp4`, `excerpt-probe.json`, `excerpt-sync.json`. `before-job.json` относится к прежней ошибке, `river-*.json` — к разрешённому контрольному переводу.
+Локальные материалы в `temp/translation-qa`: `before-job.json`, `before-asr.json`, `source.wav`, `voice-diagnostic.log`, `river-initial.json`, `river-result.json`, `reference.json`, `verified-excerpt.mp4`, `excerpt-probe.json`, `excerpt-sync.json`, `verified-full.mp4`, `full-probe.json`, `full-export-measurements.json`. `before-job.json` относится к прежней ошибке, `river-*.json` — к разрешённому контрольному переводу.
 
 Полный набор: **204 теста за 123,128 с**. Проверка синтаксиса JavaScript и `git diff --check` прошли.
 
@@ -92,8 +92,8 @@
 HF_HUB_OFFLINE=1 .venv-twitch/bin/python -m unittest discover -s tests -v
 node --check web_twitch/studio.js
 git diff --check
-ffprobe -v error -show_streams -show_format temp/translation-qa/verified-excerpt.mp4
-ffmpeg -v error -i temp/translation-qa/verified-excerpt.mp4 -map 0:v -map 0:a -f null -
+ffprobe -v error -show_streams -show_format temp/translation-qa/verified-full.mp4
+ffmpeg -v error -i temp/translation-qa/verified-full.mp4 -map 0:v -map 0:a -f null -
 ```
 
 Откат кода возможен через `git revert`. Исходные файлы и архив состояния задачи для диагностики сохранены.
