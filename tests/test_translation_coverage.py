@@ -236,3 +236,27 @@ class TranslationCoverageTests(unittest.TestCase):
                                                "Из RDR два, ты с ней не разлучен."))
         self.assertFalse(same_unsubtitled_speech("Из РДР 2, ты с ней неразлучен.",
                                                 "Из RDR два, ты с ней разлучен."))
+
+    def test_sparse_audit_includes_already_verified_immediate_neighbors(self):
+        source = [
+            dict(start=0., end=1., text="They thought it would work."),
+            dict(start=1., end=2., text="And it just has."),
+            dict(start=2., end=3., text="Not. Here's why."),
+        ]
+        blocks = tc.source_blocks("clip", source)
+        russian = ["Они думали, это сработает.", "А получилось…", "Не получилось. И вот почему."]
+        for i, block in enumerate(blocks):
+            block.update(translated_text=russian[i], adapted_text=russian[i], speaker="streamer",
+                         emotion="neutral", adaptation_done=True,
+                         coverage_status="suspected" if i == 1 else "equivalent")
+
+        def provider(stage, batch, context, schema):
+            self.assertEqual(stage, "audit")
+            self.assertEqual([row["id"] for row in batch], [blocks[1]["id"]])
+            adjacent = context["neighbors_by_id"][blocks[1]["id"]]
+            self.assertEqual(adjacent["previous"], source[0]["text"])
+            self.assertEqual(adjacent["following"], source[2]["text"])
+            self.assertEqual(adjacent["following_russian"], russian[2])
+            return schema(lines=[tc.Verdict(id=blocks[1]["id"], status="equivalent", source_quote="", reason="")])
+
+        tc.process(tc.source_blocks("clip", source), blocks, provider)

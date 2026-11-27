@@ -308,18 +308,26 @@ def process(blocks, previous, call, *, before="", after=""):
             return True
         return False
 
+    def context_for(batch, targets, *, with_russian=False):
+        context = neighboring(blocks, batch, before, after, with_russian=with_russian)
+        if len(targets) != len(batch):
+            context["neighbors_by_id"] = {
+                block["id"]: neighboring(blocks, [block], before, after, with_russian=with_russian)
+                for block in targets
+            }
+        return context
+
     def audit(rows, context, stage):
         return request(stage, [texts(b) for b in rows], context, AuditBatch)
 
     for batch in batches(blocks):
-        context = neighboring(blocks, batch, before, after)
         pending = [b for b in batch if b["coverage_status"] not in {"equivalent", "human_verified"}]
         for b in pending:
             if not b["adapted_text"] and usable_text(b["translated_text"]):
                 b.update(adapted_text=b["translated_text"], coverage_status="suspected")
         missing = [b for b in pending if not b["translated_text"] and not b.get("manual_text")]
         if missing:
-            full = request("full", [original(b) for b in missing], context, FullBatch)
+            full = request("full", [original(b) for b in missing], context_for(batch, missing), FullBatch)
             for b in missing:
                 if not apply_full(b, full.get(b["id"])) and not b.get("missing_repair_attempted"):
                     b["missing_repair_attempted"] = True
@@ -332,7 +340,7 @@ def process(blocks, previous, call, *, before="", after=""):
         # Adaptation is optional. It cannot erase the original full translation.
         new = [b for b in available if not b.get("manual_text") and not b.get("adaptation_done")]
         if new:
-            adapted = request("adapt", [texts(b) for b in new], context, AdaptedBatch)
+            adapted = request("adapt", [texts(b) for b in new], context_for(batch, new), AdaptedBatch)
             for b in new:
                 line = adapted.get(b["id"])
                 if line and usable_text(line.text):
@@ -343,7 +351,7 @@ def process(blocks, previous, call, *, before="", after=""):
                      and usable_text(b["adapted_text"])]
         if not available:
             continue
-        context = neighboring(blocks, batch, before, after, with_russian=True)
+        context = context_for(batch, available, with_russian=True)
         verdicts = audit(available, context, "audit")
         for b in available:
             verdict = verdicts.get(b["id"])
