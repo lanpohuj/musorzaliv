@@ -94,6 +94,49 @@ class TranslationCoverageTests(unittest.TestCase):
         self.assertEqual(clip["translation_suspicions"], 0)
         self.assertEqual(len(clip["turns"]), len(source)-1)
 
+    def test_interrupted_targeted_repair_resumes_the_same_request(self):
+        from pipeline.river_analysis_state import RiverAnalysisStop
+
+        source = [dict(start=0., end=5., text="You cannot get rid of her.")]
+        wrong = "От неё можно избавиться."
+        correct = "От неё нельзя избавиться."
+        for interrupted in ("missing-repair", "audit-full", "semantic-repair", "audit-repair"):
+            with self.subTest(interrupted=interrupted):
+                blocks = tc.source_blocks("clip", source)
+                attempts = []
+
+                def provider(stage, rows, context, schema):
+                    row = rows[0]
+                    if stage == interrupted:
+                        attempts.append((rows, context))
+                        if len(attempts) == 1:
+                            raise RiverAnalysisStop("operator confirmation required")
+                    if stage == "full" and interrupted == "missing-repair":
+                        return schema(lines=[])
+                    if stage in {"full", "missing-repair", "semantic-repair"}:
+                        text = wrong if stage == "full" else correct
+                        return schema(lines=[tc.FullLine(id=row["id"], text=text,
+                                                         speaker="streamer", emotion="neutral")])
+                    if stage == "adapt":
+                        text = "Ты можешь от неё избавиться." if interrupted != "missing-repair" else correct
+                        return schema(lines=[tc.TextLine(id=row["id"], text=text)])
+                    equivalent = row["russian"] == correct
+                    return schema(lines=[tc.Verdict(id=row["id"], status="equivalent" if equivalent else "changed",
+                                                   source_quote="cannot get rid", reason="Утрачено отрицание")])
+
+                with self.assertRaises(RiverAnalysisStop):
+                    tc.process(blocks, [], provider)
+                clip = dict(start=0., end=5.)
+                tc.publish(clip, blocks)
+                self.assertFalse(clip["scripted"])
+                resumed = tc.source_blocks("clip", source)
+                tc.process(resumed, clip["translation_blocks"], provider)
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(attempts[0], attempts[1])
+                tc.publish(clip, resumed)
+                self.assertTrue(clip["scripted"])
+                self.assertEqual(clip["turns"][0]["russian"], correct)
+
     def test_two_sentences_can_share_one_russian_turn_and_nearby_context(self):
         source = [
             dict(start=1., end=2., text="I am stuck,"),

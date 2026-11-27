@@ -1,5 +1,6 @@
 """Indexed translation evidence for Studio. All times are clip-relative."""
 from collections import Counter
+from contextlib import contextmanager
 import math
 
 from pydantic import BaseModel, Field
@@ -300,6 +301,20 @@ def neighboring(all_blocks, batch, before, after, *, with_russian=False):
     return context
 
 
+@contextmanager
+def resumable_batch(batch):
+    # Keep request rows and neighboring text stable until all calls in the
+    # batch return. Completed responses already live in the stage cache.
+    snapshot = [dict(block) for block in batch]
+    try:
+        yield
+    except RiverAnalysisStop:
+        for block, original in zip(batch, snapshot):
+            block.clear()
+            block.update(original)
+        raise
+
+
 def process(blocks, previous, call, *, before="", after=""):
     """Use exact IDs for completeness and bounded repairs; semantic findings remain reviewable evidence."""
     previous = {b["id"]: b for b in previous}
@@ -350,54 +365,56 @@ def process(blocks, previous, call, *, before="", after=""):
         return request(stage, [texts(b) for b in rows], context, AuditBatch)
 
     for batch in batches(blocks):
-        pending = [b for b in batch if b["coverage_status"] not in {"equivalent", "human_verified"}]
-        for b in pending:
-            if not b["adapted_text"] and usable_text(b["translated_text"]):
-                b.update(adapted_text=b["translated_text"], coverage_status=PENDING_REVIEW)
-        missing = [b for b in pending if not b["translated_text"] and not b.get("manual_text")]
-        if missing:
-            full = request("full", [original(b) for b in missing], context_for(batch, missing), FullBatch)
-            for b in missing:
-                if not apply_full(b, full.get(b["id"])) and not b.get("missing_repair_attempted"):
-                    b["missing_repair_attempted"] = True
-                    nearby = neighboring(blocks, [b], before, after)
-                    recovered = request("missing-repair", [original(b)], nearby, FullBatch)
-                    apply_full(b, recovered.get(b["id"]))
-        available = [b for b in pending if usable_text(b["adapted_text"])]
-        if not available:
-            continue
-        # Adaptation is optional. It cannot erase the original full translation.
-        new = [b for b in available if not b.get("manual_text") and not b.get("adaptation_done")]
-        if new:
-            adapted = request("adapt", [texts(b) for b in new], context_for(batch, new), AdaptedBatch)
-            for b in new:
-                line = adapted.get(b["id"])
-                if line and usable_text(line.text):
-                    b["adapted_text"] = line.text.strip()
-                b["adaptation_done"] = True
+        with resumable_batch(batch):
+            pending = [b for b in batch if b["coverage_status"] not in {"equivalent", "human_verified"}]
+            for b in pending:
+                if not b["adapted_text"] and usable_text(b["translated_text"]):
+                    b.update(adapted_text=b["translated_text"], coverage_status=PENDING_REVIEW)
+            missing = [b for b in pending if not b["translated_text"] and not b.get("manual_text")]
+            if missing:
+                full = request("full", [original(b) for b in missing], context_for(batch, missing), FullBatch)
+                for b in missing:
+                    if not apply_full(b, full.get(b["id"])) and not b.get("missing_repair_attempted"):
+                        b["missing_repair_attempted"] = True
+                        nearby = neighboring(blocks, [b], before, after)
+                        recovered = request("missing-repair", [original(b)], nearby, FullBatch)
+                        apply_full(b, recovered.get(b["id"]))
+            available = [b for b in pending if usable_text(b["adapted_text"])]
+            if not available:
+                continue
+            # Adaptation is optional. It cannot erase the original full translation.
+            new = [b for b in available if not b.get("manual_text") and not b.get("adaptation_done")]
+            if new:
+                adapted = request("adapt", [texts(b) for b in new], context_for(batch, new), AdaptedBatch)
+                for b in new:
+                    line = adapted.get(b["id"])
+                    if line and usable_text(line.text):
+                        b["adapted_text"] = line.text.strip()
+                    b["adaptation_done"] = True
     for batch in batches(blocks):
-        available = [b for b in batch if b["coverage_status"] not in {"equivalent", "human_verified"}
-                     and usable_text(b["adapted_text"])]
-        if not available:
-            continue
-        context = context_for(batch, available, with_russian=True)
-        verdicts = audit(available, context, "audit")
-        for b in available:
-            verdict = verdicts.get(b["id"])
-            assessment = coverage(b, verdict)
-            if assessment["coverage_status"] == "suspected" and not b.get("manual_text"):
-                nearby = neighboring(blocks, [b], before, after, with_russian=True)
-                if b["adapted_text"] != b["translated_text"]:
-                    b["rejected_adaptation"] = b["adapted_text"]
-                    b["adapted_text"] = b["translated_text"]
-                    verdict = audit([b], nearby, "audit-full").get(b["id"])
-                    assessment = coverage(b, verdict)
-                if (assessment.get("structural") or verdict and verdict.status == "changed" and assessment["grounded"]) and not b.get("repair_attempted"):
-                    b["repair_attempted"] = True
-                    target = [dict(texts(b), finding=assessment["reason"], quote=assessment["source_quote"])]
-                    repaired = request("semantic-repair", target, nearby, FullBatch)
-                    original_translation = b["translated_text"]
-                    if apply_full(b, repaired.get(b["id"])):
-                        b["first_translation"] = original_translation
-                        assessment = coverage(b, audit([b], nearby, "audit-repair").get(b["id"]))
-            b.update(assessment)
+        with resumable_batch(batch):
+            available = [b for b in batch if b["coverage_status"] not in {"equivalent", "human_verified"}
+                         and usable_text(b["adapted_text"])]
+            if not available:
+                continue
+            context = context_for(batch, available, with_russian=True)
+            verdicts = audit(available, context, "audit")
+            for b in available:
+                verdict = verdicts.get(b["id"])
+                assessment = coverage(b, verdict)
+                if assessment["coverage_status"] == "suspected" and not b.get("manual_text"):
+                    nearby = neighboring(blocks, [b], before, after, with_russian=True)
+                    if b["adapted_text"] != b["translated_text"]:
+                        b["rejected_adaptation"] = b["adapted_text"]
+                        b["adapted_text"] = b["translated_text"]
+                        verdict = audit([b], nearby, "audit-full").get(b["id"])
+                        assessment = coverage(b, verdict)
+                    if (assessment.get("structural") or verdict and verdict.status == "changed" and assessment["grounded"]) and not b.get("repair_attempted"):
+                        b["repair_attempted"] = True
+                        target = [dict(texts(b), finding=assessment["reason"], quote=assessment["source_quote"])]
+                        repaired = request("semantic-repair", target, nearby, FullBatch)
+                        original_translation = b["translated_text"]
+                        if apply_full(b, repaired.get(b["id"])):
+                            b["first_translation"] = original_translation
+                            assessment = coverage(b, audit([b], nearby, "audit-repair").get(b["id"]))
+                b.update(assessment)
