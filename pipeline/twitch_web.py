@@ -28,7 +28,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
 
 from .overlay import DEFAULT_MODE, OverlayMode, clean_title, layers
-from . import analysis_plan, full_story, manual_annotations
+from . import analysis_plan, full_story, manual_annotations, narrative
 from . import editorial_preferences as pref
 from .speech_integrity import source_hash
 from .story_analysis import MAX_STORY_SECONDS, library_from_trace
@@ -98,6 +98,7 @@ class ClipEdit(BaseModel):
 class Action(BaseModel):
     analysis_quality: analysis_plan.Quality | None = None
     analysis_mode: full_story.Mode | None = None
+    narrative_genre: narrative.Genre = "auto"
     story_visual: bool = False
     editorial_genre: pref.Genre | None = None
     overlay_mode: OverlayMode | None = None
@@ -138,12 +139,13 @@ class Curation(BaseModel):
 
 
 class StoryCuration(BaseModel):
-    action: Literal["approve", "reject", "bounds", "split", "merge", "recover", "queue"]
+    action: Literal["approve", "reject", "bounds", "split", "merge", "merge_previous", "extend", "recover", "queue"]
     revision: int = Field(ge=0)
     story_id: str | None = Field(None, pattern=r"^[a-f0-9]{20}$")
     start: FiniteFloat | None = None
     end: FiniteFloat | None = None
     at: FiniteFloat | None = None
+    confirm_unverified: bool = False
 
 
 class FeedbackEdit(BaseModel):
@@ -458,10 +460,10 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         return manager.start(job, "load") if options.url.strip() else job.read()
 
     @app.post("/api/jobs/{job_id}/rescan", dependencies=write)
-    def rescan(job_id: str, mode: full_story.Mode | None = None):
+    def rescan(job_id: str, mode: full_story.Mode | None = None, genre: narrative.Genre | None = None):
         if mode != "stories" and not editor.analysis_config()[2]:
             raise media.EditError("Для анализа настройте провайдера.")
-        return manager.rescan(manager.get(job_id), mode=mode)
+        return manager.rescan(manager.get(job_id), mode=mode, narrative_genre=genre)
 
     @app.post("/api/jobs/{job_id}/stop-live", dependencies=write)
     def stop_live(job_id: str):
@@ -490,7 +492,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             from .river_analysis_state import positive_env
             rates = RIVER_RATES.get(model) if provider == "River" else None
             state["story_visual_available"] = bool(rates and editor.analysis_config()[2])
-            boards = math.ceil(135 / (BOARD_COLUMNS*BOARD_ROWS))
+            boards = math.ceil(179 / (BOARD_COLUMNS*BOARD_ROWS))
             state["story_budget"] = dict(
                 reviews={name: full_story.review_limit(duration, name) for name in analysis_plan.PROFILES},
                 usd=positive_env("TWITCH_RIVER_JOB_BUDGET_USD", 2.),
@@ -816,20 +818,46 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 row = parts.get(request.story_id)
                 if row is None:
                     raise media.EditError("Часть уже изменилась. Обновите карту.")
+                if (row.get("narrative", {}).get("status") == "NEEDS_REVIEW" and row.get("decision") != "approved"
+                        and not request.confirm_unverified):
+                    raise media.EditError("История требует проверки. Одобрите границы или подтвердите добавление черновика.")
                 if not any(clip.get("story_id") == request.story_id for clip in clips):
                     clips.append(as_clip(row))
                     return job.update(clips=clips, status="review")
                 return state
-            updated = full_story.edit(current, evidence, request.action, request.story_id, start=request.start,
-                                      end=request.end, at=request.at)
+            operation, sid = request.action, request.story_id
+            start, end, at = request.start, request.end, request.at
+            if operation == "merge_previous":
+                keys = list(parts)
+                if sid not in parts or keys.index(sid) == 0:
+                    raise media.EditError("Нет предыдущей части для объединения.")
+                operation, sid = "merge", keys[keys.index(sid)-1]
+            elif operation == "extend":
+                row = parts.get(sid)
+                extension = (row or {}).get("narrative", {}).get("extend_to")
+                if extension is None or extension <= row["end"]:
+                    raise media.EditError("Для этой части нет подтверждённого времени продолжения.")
+                operation, start, end = "recover", row["start"], extension
+                # Consume a nearly empty remainder as part of the same editor-approved move.
+                following = next((part for part in parts.values() if part["start"] < end < part["end"]), None)
+                if following and following["end"]-end < full_story.MIN_PART:
+                    end = following["end"]
+            updated = full_story.edit(current, evidence, operation, sid, start=start, end=end, at=at)
+            updated = narrative.update_edited(updated, current, evidence)
             new_parts = {row["story_id"]: row for row in updated["parts"]}
             events = []
             for sid, before in parts.items():
                 after = new_parts.get(sid)
                 if after is None:
+                    if operation in {"merge", "recover"}:
+                        merged = next((r for r in updated["parts"] if r["start"] <= before["start"]
+                                       and before["end"] <= r["end"]), None)
+                        if merged:
+                            events.append((pref.capture(current["source_id"], state, as_clip(before)),
+                                           {"edited_bounds": (merged["start"], merged["end"])}))
                     continue
                 changes = {}
-                if before["decision"] != after["decision"]:
+                if after["decision"] and before["decision"] != after["decision"]:
                     changes["vote"] = "like" if after["decision"] == "approved" else "dislike"
                     changes["reasons"] = []
                 if (before["start"], before["end"]) != (after["start"], after["end"]):
@@ -874,6 +902,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if action == "analyze":
                 mode = options.analysis_mode or state.get("analysis_mode") or full_story.default_mode(state)
                 changes.update(analysis_mode=mode, story_visual=mode == "stories" and options.story_visual)
+                if mode == "stories":
+                    changes["narrative_genre"] = options.narrative_genre
                 if options.analysis_quality:
                     changes["analysis_quality"] = options.analysis_quality
                 if options.editorial_genre:

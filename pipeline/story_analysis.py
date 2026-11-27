@@ -195,7 +195,7 @@ def scene_changes(source, duration, check_pause):
     return points
 
 
-def owned_dialogue(windows, get_rows):
+def owned_dialogue(windows, get_rows, *, with_words=False):
     rows = []
     lower = 0.
     for i, (lo, hi) in enumerate(windows):
@@ -203,7 +203,11 @@ def owned_dialogue(windows, get_rows):
         for line in get_rows(lo, hi) or []:
             start, end = lo+line["start"], lo+line["end"]
             if lower <= (start+end)/2 < upper:
-                rows.append(dict(start=round(start, 3), end=round(end, 3), text=line["text"]))
+                result = dict(start=round(start, 3), end=round(end, 3), text=line["text"])
+                if with_words:
+                    result["words"] = [dict(start=round(lo+word["start"], 3), end=round(lo+word["end"], 3))
+                                       for word in line.get("words", []) if word["end"] > word["start"]]
+                rows.append(result)
         lower = upper
     return rows
 

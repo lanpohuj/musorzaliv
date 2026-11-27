@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from . import analysis_plan, full_story, story_analysis, twitch_editor as editor, twitch_media as media
+from . import analysis_plan, full_story, narrative, story_analysis, twitch_editor as editor, twitch_media as media
 from .highlight_trace import SelectionTrace
 from .river_analysis_state import RiverAnalysisStop, positive_env
 from .speech_integrity import source_hash
@@ -18,21 +18,27 @@ def evidence_path(folder, map_data):
 
 
 def _evidence(job, signature, info, progress, check):
-    key = editor.stable_id([full_story.VERSION, signature])
+    key = editor.stable_id(["narrative-evidence-v1", signature])
     path = job.folder / f"story-evidence-{key}.json"
     saved = editor.read_json(path)
     if saved is not None:
         return path, saved
-    old = editor.read_json(job.folder / f"timeline-{editor.stable_id([signature, 'story-map-v1'])}.json")
-    if old is not None:
-        editor.write_json(path, old)
-        return path, old
     source = job.source
     windows = editor.window_ranges(info["duration"])
     speech = editor.LocalSpeech()
 
     def from_cache(lo, hi):
         return editor.read_json(job.folder / f"asr-{editor.stable_id([editor.EDITOR_VERSION, signature, lo, hi])}.json")
+
+    old_key = editor.stable_id([full_story.VERSION, signature])
+    old = editor.read_json(job.folder / f"story-evidence-{old_key}.json")
+    if old is None:
+        old = editor.read_json(job.folder / f"timeline-{editor.stable_id([signature, 'story-map-v1'])}.json")
+    if old is not None:
+        aligned = story_analysis.owned_dialogue(windows, from_cache, with_words=True) if info["audio"] else []
+        old["words"] = [word for row in aligned for word in row["words"]]
+        editor.write_json(path, old)
+        return path, old
 
     if info["audio"]:
         for i, (lo, hi) in enumerate(windows):
@@ -41,7 +47,7 @@ def _evidence(job, signature, info, progress, check):
             if rows is None:
                 rows = speech.from_video(source, job.folder, True, start=lo, end=hi, language="en" if job.read()["vod"] else None)
                 editor.write_json(job.folder / f"asr-{editor.stable_id([editor.EDITOR_VERSION, signature, lo, hi])}.json", rows)
-    dialogue = story_analysis.owned_dialogue(windows, from_cache) if info["audio"] else []
+    dialogue = story_analysis.owned_dialogue(windows, from_cache, with_words=True) if info["audio"] else []
     progress("Карта глав, сцен и речевых переходов", 0, 1)
     try:
         chapters = story_analysis.chapters(source)
@@ -58,7 +64,8 @@ def _evidence(job, signature, info, progress, check):
         if not any(abs(other["at"]-row["at"]) <= 4 or (other.get("index") == row.get("index")
                    and abs(other["at"]-row["at"]) <= 14) for other in markers):
             markers.append(row)
-    data = dict(speech=dialogue, markers=markers, scenes=scenes, ocr=ocr, time_reference="source_video_s")
+    words = [word for row in dialogue for word in row.pop("words")]
+    data = dict(speech=dialogue, words=words, markers=markers, scenes=scenes, ocr=ocr, time_reference="source_video_s")
     editor.write_json(path, data)
     return path, data
 
@@ -84,6 +91,7 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
     remote = editor.create_editor()
     remote.limit_analysis_requests = True
     duration = story_map["duration"]
+    narrative_mode = story_map["version"] == narrative.VERSION
 
     def checkpoint():
         from .twitch_workflow import AnalysisPaused
@@ -91,7 +99,7 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
             raise AnalysisPaused
 
     remote.analysis_checkpoint = checkpoint
-    def query(kind, schema, lo, hi, target, neighbors=()):
+    def query(kind, schema, lo, hi, target, neighbors=(), clip_bounds=None):
         dialogue = [dict(start=round(max(lo,row["start"])-lo, 3), end=round(min(hi,row["end"])-lo, 3), text=row["text"])
                     for row in evidence["speech"] if row["start"] < hi and row["end"] > lo]
         signals = {key: [round(at-lo, 3) for at in evidence.get(key, []) if lo < at < hi]
@@ -100,6 +108,14 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
             instruction = ("Verify a shared boundary between two adjacent stories. The left part needs a conclusion, and the right a new setup. "
                            "Return natural=false if either claim is uncertain. Only suggest a different timestamp if speech and key action finish. "
                            f"Current boundary at {target-lo:.3f}s. A correction may move at most eight seconds.")
+        elif clip_bounds:
+            rubric = narrative.ROLES[story_map["classification"]["kind"]]
+            instruction = (f"Review this arc using {rubric}. The requested clip is "
+                           f"{clip_bounds[0]-lo:.3f}–{clip_bounds[1]-lo:.3f}s inside the provided window. "
+                           "Examine context before and after it. Set missing_setup or continues_after when needed. "
+                           "Give the precise timestamp and evidence of its final conclusion, action or punchline. "
+                           "Mark uncertain if any necessary setup or conclusion is outside the requested interval. "
+                           "Rate hook, standalone clarity, retention potential and boundary confidence separately.")
         else:
             instruction = ("Review the entire plot arc in this exact part. Identify specific setup, development, payoff, and last necessary beat. "
                            "Mark standalone only when both premise and ending are contained. Mark advertising, transition, intro, repeat, filler, "
@@ -117,7 +133,8 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
                 if kind == "boundary":
                     return remote.query(prompt, schema, proxy, fps=1., focus=target-lo, focus_fps=5.)
                 return remote.query(prompt, schema, proxy, fps=1.)
-        return job._cloud_cache([f"whole-story-{kind}", full_story.VERSION, signature, lo, hi, target, neighbors],
+        genre = story_map.get("classification", {}).get("kind")
+        return job._cloud_cache([f"whole-story-{kind}", story_map["version"], signature, lo, hi, target, neighbors, clip_bounds, genre],
                                 schema, create, trace=trace)[0]
 
     try:
@@ -126,7 +143,8 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
         contested = {}
         for index, at in enumerate(cuts):
             progress("Плотная визуальная проверка спорных границ", index, budget)
-            lo, hi = max(0, at-15), min(duration, at+15)
+            margin = 24 if narrative_mode else 15
+            lo, hi = max(0, at-margin), min(duration, at+margin)
             result = query("boundary", full_story.BoundaryReview, lo, hi, at)
             if result.natural and result.left_closes and result.right_opens and result.explanation.strip():
                 proposed = round(lo+result.boundary, 3)
@@ -134,7 +152,13 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
                     corrections.append((at, proposed, result.explanation))
             else:
                 contested[at] = result.explanation or "Начало или развязка не подтверждены."
-        adjusted = full_story.build(story_map["source_id"], duration, evidence, corrections)
+        if narrative_mode:
+            adjusted = narrative.build(story_map["source_id"], duration, evidence,
+                                       genre=state.get("narrative_genre", "auto"), source_kind="twitch" if state["vod"] else None,
+                                       corrections=corrections)
+            story_map.update(chapters=adjusted["chapters"], boundary_candidates=adjusted["boundary_candidates"])
+        else:
+            adjusted = full_story.build(story_map["source_id"], duration, evidence, corrections)
         story_map.update(parts=[row.copy() for row in adjusted["parts"]])
         for row in story_map["parts"]:
             for edge in (row["start"], row["end"]):
@@ -152,9 +176,16 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
             neighbors = {side: {key: adjusted["parts"][position][key] for key in ("title", "setup", "ending")}
                          for side, position in (("previous", index-1), ("next", index+1))
                          if 0 <= position < len(adjusted["parts"])}
-            result = query("part", full_story.PartReview, row["start"], row["end"], None, neighbors)
-            story_map["parts"][index] = full_story.annotate(row, result, evidence["speech"], evidence.get("scenes", []))
+            if narrative_mode:
+                lo, hi = max(0, row["start"]-22), min(duration, row["end"]+22)
+                result = query("part", narrative.Review, lo, hi, None, neighbors, (row["start"], row["end"]))
+                story_map["parts"][index] = narrative.apply_review(row, result, lo, evidence["speech"], evidence.get("scenes", []))
+            else:
+                result = query("part", full_story.PartReview, row["start"], row["end"], None, neighbors)
+                story_map["parts"][index] = full_story.annotate(row, result, evidence["speech"], evidence.get("scenes", []))
         full_story._link(story_map["parts"])
+        if narrative_mode:
+            story_map["chapters"] = narrative._chapters(story_map["parts"])
     finally:
         remote.close()
 
@@ -168,7 +199,7 @@ def run(job):
     provenance = editor.LocalSpeech().provenance("en" if state["vod"] else None, True) if info["audio"] else None
     signature = [source_hash(job.source), provenance]
     trace = SelectionTrace(job.folder, signature[0], info["duration"], "whole-story")
-    job.update(highlight_trace=trace.path.name, editorial_source=signature[0], editorial_algorithm=full_story.VERSION)
+    job.update(highlight_trace=trace.path.name, editorial_source=signature[0], editorial_algorithm=narrative.VERSION)
     mapped_parts = 0
 
     def check():
@@ -182,12 +213,24 @@ def run(job):
                                  **trace.request_totals()))
 
     path, evidence = _evidence(job, signature, info, progress, check)
-    progress("Глобальное согласование сюжетных границ", 0, 1)
-    story_map = full_story.build(signature[0], info["duration"], evidence)
+    progress("Связи реплик, общие границы и проверка выводов", 0, 1)
+    genre = state.get("narrative_genre", "auto")
+    source_kind = "twitch" if state["vod"] else None
+    cache_key = editor.stable_id([narrative.VERSION, signature, genre, source_kind])
+    map_path = job.folder / f"narrative-{cache_key}.json"
+    story_map = editor.read_json(map_path)
+    trace.record("narrative_cache", "hit" if story_map else "miss", cache_id=cache_key)
+    if story_map is None:
+        story_map = narrative.build(signature[0], info["duration"], evidence, genre=genre, source_kind=source_kind)
+        editor.write_json(map_path, story_map)
     mapped_parts = len(story_map["parts"])
     story_map["evidence_file"] = path.name
     trace.record("timeline", "built", parts=len(story_map["parts"]), speech_rows=len(evidence["speech"]),
                  scenes=len(evidence.get("scenes", [])))
+    trace.record("grouping", "complete", candidates=len(story_map["boundary_candidates"]),
+                 joined=story_map["grouped_boundaries"], genre=story_map["classification"]["kind"])
+    trace.record("completeness", "checked", parts=mapped_parts,
+                 proposed_extensions=sum(bool(part["narrative"]["extend_to"]) for part in story_map["parts"]))
     job.update(story_map=story_map)
     try:
         if state.get("story_visual"):

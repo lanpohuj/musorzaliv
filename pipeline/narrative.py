@@ -4,6 +4,7 @@ from collections import Counter
 from math import log1p
 import re
 from typing import Literal
+from pydantic import Field, FiniteFloat
 
 from . import full_story as legacy_story
 
@@ -62,6 +63,18 @@ _TOPIC_LABELS = (
     ("Техническое состояние", r"\b(?:technical|fps|bugs?|performance|frame rate|баг\w*|производительност\w*)\b"),
     ("Цена и затраты", r"\b(?:price|expensive|costs?|budget|цена|дорог\w*|затрат\w*)\b"),
 )
+
+
+class Review(legacy_story.PartReview):
+    final_at: FiniteFloat | None
+    final_evidence: str = Field(max_length=450)
+    missing_setup: bool
+    continues_after: bool
+    story_completeness: Literal["verified", "missing_evidence"]
+    hook_quality: Literal["strong", "moderate", "weak", "unverified"]
+    standalone_clarity: Literal["verified", "context_needed", "unverified"]
+    retention_potential: Literal["strong", "moderate", "weak", "unverified"]
+    boundary_confidence: Literal["verified", "contested", "provisional"]
 
 
 def sentences(dialogue, duration):
@@ -199,7 +212,7 @@ def candidates(rows, duration, evidence, genre):
         output.append(dict(at=at, supported=bool(supported), strength=round(weight, 3), reasons=reasons,
                            overlap=round(shift, 4) if shift is not None else None,
                            recurring_terms=sorted(recurring)[:8], previous=preceding[:270], following=text[:270],
-                           before_end=left["end"]))
+                           before_end=left["end"], linked=linked, visual_cut=scene, gap=gap))
     if not rows:
         # With no dialogue, chapter metadata proposes a boundary. Cuts alone stay diagnostics.
         output = [dict(at=mark["at"], supported=True, strength=5., reasons=["глава источника"],
@@ -211,11 +224,13 @@ def candidates(rows, duration, evidence, genre):
 def _optimize(points, duration):
     """Optimize all shared boundaries of disjoint, chronologically ordered story groups."""
     accepted = [row for row in points if row["supported"]]
+    ad_anchors = [row["at"] for row in points if row.get("gap", 0.) >= .65
+                  and row.get("visual_cut") and not row.get("linked")]
     times = [0., *(row["at"] for row in accepted), duration]
     values, parents = [0.], [-1]
     best_earlier, accounted = 0, 0
     for index, end in enumerate(times[1:], 1):
-        first = bisect_left(times, end-240, hi=index)
+        first = bisect_left(times, end-260, hi=index)
         if first:
             best_earlier = max([best_earlier, *range(accounted, first)],
                                key=values.__getitem__)
@@ -226,8 +241,15 @@ def _optimize(points, duration):
         reward = accepted[index-1]["strength"]-3.3 if index <= len(accepted) else 0
         def score(parent):
             span = end-times[parent]
-            duration_cost = min(1.35, (120-span)**2/14000) if span > 120 else max(0., (40-span)/37)*1.3
-            return values[parent]+reward-duration_cost if span >= 1 or index == len(times)-1 else -float("inf")
+            if span < 1 and index != len(times)-1:
+                return -float("inf")
+            if span > 120:
+                duration_cost = min(1.35, (120-span)**2/14000)
+            else:
+                duration_cost = max(0., (40-span)/37)*1.3 + .006*max(0., 60-span, span-90)
+            first_ad = bisect_left(ad_anchors, times[parent]+.22*span)
+            ad_bonus = .08 if 40 <= span <= 120 and first_ad < len(ad_anchors) and ad_anchors[first_ad] <= end-.22*span else 0.
+            return values[parent]+reward-duration_cost+ad_bonus
         prior = max(options, key=score)
         values.append(score(prior))
         parents.append(prior)
@@ -249,7 +271,8 @@ def completeness(start, end, dialogue, genre, *, sentences_ready=False, scenes=(
     previous = next((r for r in reversed(rows) if r["end"] <= start+.015), None)
     following = next((r for r in rows if r["start"] >= end-.015), None)
     crossing = [r for r in rows if any(r["start"]+.02 < at < r["end"]-.02 for at in (start, end))]
-    thesis = next((r for r in inside if len(_words_without_fill(r["text"])) >= 4
+    question = next((r for r in inside if _QUESTION.search(r["text"])), None) if genre == "interview" else None
+    thesis = question or next((r for r in inside if len(_words_without_fill(r["text"])) >= 4
                    and not (_START.match(r["text"]) and len(_words_without_fill(r["text"])) < 6)), None)
     evidence = [r for r in inside if r is not thesis and (_PROOF.search(r["text"]) or _EXAMPLE.search(r["text"]))]
     examples = [r for r in inside if _EXAMPLE.search(r["text"])]
@@ -258,6 +281,13 @@ def completeness(start, end, dialogue, genre, *, sentences_ready=False, scenes=(
             and _END.search(r["text"]) and not _QUESTION.search(r["text"])]
     conclusion = next((r for r in reversed(tail) if _CLOSURE.search(r["text"]) or _TERMINAL_EVALUATION.search(r["text"]) or
                        (result_pattern and result_pattern.search(r["text"]))), None)
+    if conclusion and len(_words_without_fill(conclusion["text"])) < 5:
+        position = inside.index(conclusion)
+        if position:
+            preceding = inside[position-1]
+            if conclusion["start"]-preceding["end"] <= 3 and not _QUESTION.search(preceding["text"]):
+                conclusion = dict(start=preceding["start"], end=conclusion["end"],
+                                  text=preceding["text"]+" "+conclusion["text"])
     last = inside[-1] if inside else None
     first = inside[0] if inside else None
     left_dep = bool(previous and first and first["start"]-previous["end"] <= 8
@@ -298,6 +328,68 @@ def completeness(start, end, dialogue, genre, *, sentences_ready=False, scenes=(
                              boundary_confidence="contested" if crossing or left_dep or right_dep else "provisional"))
 
 
+def apply_review(row, review, window_start, speech, scenes):
+    offset = row["start"]-window_start
+    offsets = {name: getattr(review, name)-offset if getattr(review, name) is not None else None
+               for name in ("hook_at", "payoff_at")}
+    amended = review.model_copy(update=offsets)
+    final = window_start+review.final_at if review.final_at is not None else None
+    arc = row["narrative"]
+    valid = (final is not None and row["start"] <= final < row["end"]
+             and offsets["payoff_at"] is not None and row["start"]+offsets["payoff_at"] <= final+.02
+             and bool(review.final_evidence.strip()) and not (review.missing_setup or review.continues_after)
+             and not arc["crossing"] and not arc["extend_to"]
+             and review.story_completeness == "verified" and review.standalone_clarity == "verified"
+             and review.boundary_confidence == "verified")
+    if not valid:
+        amended = amended.model_copy(update={"standalone": False})
+    updated = legacy_story.annotate(row, amended, speech, scenes)
+    verified = valid and review.standalone and not row.get("disputed_boundary")
+    arc = {**arc, "status": "VERIFIED" if verified else "NEEDS_REVIEW"}
+    if verified:
+        arc["conclusion"] = dict(start=final, end=final, text=review.final_evidence, origin="multimodal")
+    arc["metrics"] = {key: getattr(review, key) for key in arc["metrics"]}
+    if not verified:
+        arc["metrics"].update(story_completeness="missing_evidence", boundary_confidence="contested")
+    updated["narrative"] = arc
+    return updated
+
+
+def update_edited(story_map, previous, evidence):
+    if story_map.get("version") != VERSION:
+        return story_map
+    genre = story_map["classification"]["kind"]
+    rows = sentences(evidence.get("speech", []), story_map["duration"])
+    old_by_id = {row["story_id"]: row for row in previous["parts"]}
+    for index, part in enumerate(story_map["parts"], 1):
+        old = old_by_id.get(part["story_id"])
+        if old and (old["start"], old["end"]) == (part["start"], part["end"]):
+            continue
+        part.update(narrative=completeness(part["start"], part["end"], rows, genre, sentences_ready=True),
+                    title=f"{LABELS[genre]} {index}", start_reason="Граница редактора", end_reason="Граница редактора",
+                    split_alternatives=[], end_alternatives=[])
+        part["decision"] = None
+    legacy_story._link(story_map["parts"])
+    story_map["chapters"] = _chapters(story_map["parts"])
+    return story_map
+
+
+def _chapters(parts):
+    chapters = []
+    for part in parts:
+        arc = part["narrative"]
+        argument = dict(story_id=part["story_id"], start=part["start"], end=part["end"],
+                        thesis=arc["thesis"], supporting=arc["supporting"], examples=arc["examples"],
+                        conclusion=arc["conclusion"], previous=arc["previous_link"], next=arc["next_link"])
+        if chapters and arc["previous_link"] and _NUMBER.search((arc["thesis"] or {}).get("text", "")):
+            chapters[-1]["arguments"].append(argument)
+            chapters[-1].update(end=part["end"], transition=part["end_reason"])
+        else:
+            chapters.append(dict(start=part["start"], end=part["end"], title=part["title"], arguments=[argument],
+                                 transition=part["end_reason"]))
+    return chapters
+
+
 def build(source_id, duration, evidence, *, genre="auto", source_kind=None, corrections=()):
     rows = sentences(evidence.get("speech", []), duration)
     classification = classify(rows, duration, genre, source_kind)
@@ -318,9 +410,12 @@ def build(source_id, duration, evidence, *, genre="auto", source_kind=None, corr
         points.sort(key=lambda row: row["at"])
     timed_words = sorted((word["start"], word["end"]) for word in evidence.get("words", []))
     starts = [lo for lo, _ in timed_words]
+    def crosses_word(at):
+        index = bisect_right(starts, at)
+        return any(lo+.025 < at < hi-.025 for lo, hi in timed_words[max(0,index-8):index])
+
     for point in points:
-        index = bisect_right(starts, point["at"])
-        if any(lo+.025 < point["at"] < hi-.025 for lo, hi in timed_words[max(0,index-8):index]):
+        if crosses_word(point["at"]):
             point["supported"] = False
             point["reasons"] = [*point["reasons"], "время попадает внутрь распознанного слова"]
     cuts = _optimize(points, duration)
@@ -329,7 +424,7 @@ def build(source_id, duration, evidence, *, genre="auto", source_kind=None, corr
         if old not in cuts[1:-1]:
             continue
         index = cuts.index(old)
-        if (abs(at-old) <= 8 and cuts[index-1]+1 <= at <= cuts[index+1]-1
+        if (abs(at-old) <= 8 and cuts[index-1]+1 <= at <= cuts[index+1]-1 and not crosses_word(at)
                 and not any(row["start"]+.02 < at < row["end"]-.02 for row in rows)):
             cuts[index] = at
             logs[at] = dict(logs[old], at=at, reasons=[*logs[old]["reasons"], reason])
@@ -345,12 +440,23 @@ def build(source_id, duration, evidence, *, genre="auto", source_kind=None, corr
         if not topic:
             topic = next((name for name, rx in _TOPIC_LABELS if len(re.findall(rx, topic_text, re.I)) >= 4), None)
         part["title"] = f"{LABELS[kind]} {i} · {topic}" if topic else f"{LABELS[kind]} {i}"
-        if part["category"] == "advertising":
+        first_line = next((row["text"] for row in rows if lo <= row["start"] < hi), "")
+        if part["category"] == "advertising" or (lo > duration*.88 and _OUTRO.search(first_line)):
+            part["category"] = "advertising"
             part["title"] = "Рекламная вставка"
+        elif lo == 0 and _START.search(logs.get(hi, {}).get("following", "")) and not arc["conclusion"]:
+            part.update(category="intro", title="Вступление и план разбора")
+        elif lo > duration*.85 and _RECAP.search(first_line):
+            part["title"] = "Итог обзора"
         part.update(narrative=arc, start_reason=" · ".join(reasons[lo]), end_reason=" · ".join(reasons[hi]),
                     payoff=arc["conclusion"]["text"] if arc["conclusion"] else "",
                     recommendation_reason="Проверьте завершённость. "+(" ".join(arc["flags"]) or "Найдены реплики для проверки."))
-        alternates = [point for point in points if point["supported"] and lo+1 < point["at"] < hi-1]
+        beats = [arc["thesis"], (arc["examples"] or arc["supporting"] or [None])[0], arc["conclusion"]]
+        excerpts = list(dict.fromkeys(beat["text"][:175] for beat in beats if beat))
+        part["story_summary"] = " / ".join(excerpts)
+        alternates = [point for point in points if lo+20 < point["at"] < hi-20 and (
+            point["supported"] or (hi-lo > 150 and not point.get("linked") and point.get("visual_cut")
+            and point["overlap"] is not None and point["overlap"] <= .23))]
         part["split_alternatives"] = sorted(alternates, key=lambda p: -p["strength"])[:4]
         part["end_alternatives"] = sorted((p for p in points if p["supported"] and p["at"] != hi
                                            and abs(p["at"]-hi) <= 10 and p["at"] > lo+1),
@@ -362,9 +468,7 @@ def build(source_id, duration, evidence, *, genre="auto", source_kind=None, corr
             left["narrative"]["next_link"] = "Соседняя часть продолжает общую тему."
             right["narrative"]["previous_link"] = "Часть связана с общим тезисом."
     legacy_story._link(parts)
-    chapters = [dict(start=p["start"], end=p["end"], title=p["title"], story_id=p["story_id"],
-                     argument=p["narrative"]["thesis"], conclusion=p["narrative"]["conclusion"],
-                     transition=p["end_reason"]) for p in parts]
+    chapters = _chapters(parts)
     return dict(version=VERSION, source_id=source_id, duration=duration, time_reference="source_video_s",
                 parts=parts, classification=classification, chapters=chapters,
                 boundary_candidates=[dict(p, selected=p["at"] in cuts) for p in points],

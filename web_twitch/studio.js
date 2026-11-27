@@ -145,6 +145,7 @@ function apply(job, keepDraft = false) {
     $("dubbing").checked = job.dubbing !== false;
     $("analysis-quality").value = job.analysis_quality || "standard";
     $("analysis-mode").value = job.analysis_mode || "highlights";
+    $("narrative-genre").value = job.narrative_genre || "auto";
     $("story-visual").checked = Boolean(job.story_visual);
     $("analysis-genre").value = job.editorial_genre || (job.vod ? "gameplay" : "other");
   }
@@ -263,6 +264,8 @@ function analysisNote() {
 
 function renderEstimates() {
   const localStoryChoice = state.job?.status === "source_ready" && $("analysis-mode").value === "stories";
+  $("narrative-genre").hidden = !localStoryChoice;
+  $("narrative-genre-label").hidden = !localStoryChoice;
   $("story-visual-option").hidden = !localStoryChoice;
   $("story-visual").disabled = !state.job?.story_visual_available;
   $("estimate").textContent = state.job && ["source_ready", "review", "paused"].includes(state.job.status) ? analysisNote() : "";
@@ -349,6 +352,7 @@ function action(name, confirmed = false, riverConfirmation = null) {
       confirm_manual_cost: confirmed,
       analysis_quality: $("analysis-quality").value,
       analysis_mode: $("analysis-mode").value,
+      narrative_genre: $("narrative-genre").value,
       story_visual: $("story-visual").checked,
       editorial_genre: $("analysis-genre").value,
       overlay_mode: $("overlay-mode").value,
@@ -461,7 +465,7 @@ function renderActions() {
         apply(await json(route("/rescan"), {method: "POST"}))),
         "Запустится прежний поиск хайлайтов. Смета на основе длительности исходника и настроек провайдера. "
         + (job.estimate?.usd != null ? "Ориентир первого прохода $" + job.estimate.usd : "")), "secondary"));
-  if (!job.manual_mode && !job.story_map && ["review", "scripted", "preview", "done"].includes(job.status))
+  if (!job.manual_mode && !job.story_map?.classification && ["review", "scripted", "preview", "done"].includes(job.status))
     panel.append(button("Построить сюжетную карту в новой задаче", () =>
       perform(async () => apply(await json(route("/rescan?mode=stories"), {method: "POST"}))), "secondary"));
   if (job.status === "created") {
@@ -810,6 +814,11 @@ function storyTimeline(storyMap) {
     transition: "Переход", advertising: "Реклама", intro: "Заставка", repeat: "Повтор",
     filler: "Неинформативно", uncertain: "Требует просмотра"};
   const decisions = {approved: "Одобрено вами", rejected: "Отклонено вами"};
+  const genreLabels = {auto: "Автоматически", gameplay: "Геймплей или стрим", commentary: "Видеоразбор",
+    interview: "Интервью или подкаст", comedy: "Реакции и юмор", mixed: "Смешанный тип"};
+  const grades = {evidence: "Есть речевые признаки", missing_evidence: "Требует проверки", unverified: "Не проверено",
+    candidate: "Есть кандидат", context_needed: "Зависит от контекста", contested: "Спорная",
+    provisional: "Предварительная", verified: "Подтверждено", strong: "Сильный", moderate: "Средний", weak: "Слабый"};
   function edit(action, row, payload = {}) {
     return perform(async () => {
       await json(route("/story-map"), {method: "POST", json: {
@@ -834,6 +843,19 @@ function storyTimeline(storyMap) {
       + (storyMap.statistics?.estimated_usd != null ? " · ≈ $" + storyMap.statistics.estimated_usd.toFixed(3) : "")}),
   ]);
   if (storyMap.notice) panel.append(element("p", {textContent: storyMap.notice}));
+  if (storyMap.classification) {
+    const detected = storyMap.classification;
+    panel.append(element("p", {className: "muted", textContent: "Тип повествования · " + genreLabels[detected.kind]
+      + (detected.ambiguous ? " · есть признаки нескольких жанров" : "")}));
+    if (editable) {
+      let genre = state.job.narrative_genre || "auto";
+      panel.append(element("div", {className: "controls-row"}, [
+        select("Тип для повторного анализа", Object.entries(genreLabels), genre, value => { genre = value; }),
+        button("Пересчитать в новой задаче", () => perform(async () =>
+          apply(await json(route("/rescan?mode=stories&genre=" + encodeURIComponent(genre)), {method: "POST"})))),
+      ]));
+    }
+  }
   const [earlier, later] = state.job.story_boundary_preference || [0, 0];
   if (!state.baseOrder && (earlier || later)) panel.append(element("p", {className: "muted", textContent:
     "По вашим правкам других источников при просмотре проверьте до " + earlier + " с перед началом и до "
@@ -849,22 +871,47 @@ function storyTimeline(storyMap) {
     ]));
   }
   for (const row of state.storyBest ? best : storyMap.parts) {
+    const arc = row.narrative;
+    const needsReview = arc?.status === "NEEDS_REVIEW" && row.decision !== "approved";
     const item = element("details", {className: "panel"}, [
       element("summary", {textContent: time(row.start) + " – " + time(row.end) + " · " + row.title
-        + " · " + categories[row.category] + (row.score != null ? " · " + row.score + "/100" : "")
+        + " · " + (needsReview ? "Требует проверки" : categories[row.category])
+        + (!arc && row.score != null ? " · " + row.score + "/100" : "")
         + (row.decision ? " · " + decisions[row.decision] : "")}),
     ]);
-    const player = sourcePlayback(row.start, () => row.end);
+    let stopAt = row.end;
+    const player = sourcePlayback(row.start, () => stopAt);
     player.player.addEventListener("timeupdate", () => {
-      if (player.time() >= row.end) player.player.pause();
+      if (player.time() >= stopAt) player.player.pause();
     });
     item.addEventListener("toggle", () => item.open ? player.load() : player.player.pause());
-    item.append(player.player, button("Посмотреть", () => { player.seek(row.start); player.player.play().catch(() => {}); }));
+    function playback(from, until) {
+      stopAt = until;
+      player.load();
+      player.seek(from, true);
+    }
+    item.append(player.player, element("div", {className: "controls-row"}, [
+      button("Посмотреть", () => playback(row.start, row.end)),
+      ...(row.start > 0 ? [button("Контекст до клипа", () => playback(Math.max(0, row.start-32), row.start))] : []),
+      ...(row.end < storyMap.duration ? [button("Контекст после клипа", () => playback(row.end, Math.min(storyMap.duration, row.end+32)))] : []),
+    ]));
+    if (arc) {
+      for (const [label, quote] of [["Тезис", arc.thesis], ["Объяснение или доказательство", arc.supporting?.[0]],
+        ["Пример", arc.examples?.[0]], ["Вывод", arc.conclusion], ["Реплика после клипа", arc.after]]) {
+        if (quote) item.append(element("p", {textContent: label + " · " + time(quote.start) + " · " + quote.text}));
+      }
+      for (const [key, label] of [["story_completeness", "Завершённость"], ["hook_quality", "Качество хука"],
+        ["standalone_clarity", "Самостоятельность"], ["retention_potential", "Потенциал удержания"],
+        ["boundary_confidence", "Уверенность в границах"]]) {
+        item.append(element("p", {textContent: label + " · " + (grades[arc.metrics[key]] || "Не проверено")}));
+      }
+    }
     for (const [label, value] of [["Длительность", time(row.duration)], ["Описание", row.story_summary],
       ["Границы", row.boundary_reason], ["Рекомендация", row.recommendation_reason], ["Исключение", row.duration_explanation],
+      ["Начало выбрано", row.start_reason], ["Конец выбран", row.end_reason],
       ["Хук", row.hook_time == null ? "" : time(row.hook_time)], ["Начало", row.setup], ["Развитие", row.development],
       ["Развязка", row.payoff], ["Финал", row.ending], ["Предыдущая часть", row.connection_to_previous],
-      ["Следующая часть", row.connection_to_next], ["Темы по речи", (row.topics || []).join(", ")],
+      ["Следующая часть", arc?.next_link || row.connection_to_next], ["Темы по речи", (row.topics || []).join(", ")],
       ["Рекламная пауза", row.recommended_ad_point == null
         ? "Выберите вручную или отключите вставку." : time(row.recommended_ad_point) + " на исходной шкале"]]) {
       if (value) item.append(element("p", {textContent: label + " · " + value}));
@@ -880,7 +927,16 @@ function storyTimeline(storyMap) {
         button("Разделить на две", () => edit("split", row, {at})),
       ]);
       if (row.connection_to_next) controls.append(button("Объединить со следующей", () => edit("merge", row)));
-      if (!queued.has(row.story_id)) controls.append(button("Добавить в экспорт", () => edit("queue", row), "primary"));
+      if (row.start > 0) controls.append(button("Объединить с предыдущей", () => edit("merge_previous", row)));
+      if (arc?.extend_to) controls.append(button("Расширить до конца мысли · " + time(arc.extend_to), () => edit("extend", row)));
+      for (const point of row.split_alternatives || []) controls.append(button("Разделить по смыслу · " + time(point.at),
+        () => edit("split", row, {at: point.at})));
+      for (const point of row.end_alternatives || []) controls.append(button("Альтернативный конец · " + time(point.at),
+        () => edit("bounds", row, {start: row.start, end: point.at})));
+      if (!queued.has(row.story_id)) controls.append(button(needsReview ? "Добавить черновик с предупреждением" : "Добавить в экспорт",
+        () => needsReview ? confirmAnalysis("Добавить черновик", () => edit("queue", row, {confirm_unverified: true}),
+          "Завершённость этой части не подтверждена. Проверьте начало, вывод и соседние фрагменты перед публикацией.")
+          : edit("queue", row), "primary"));
       item.append(controls);
     }
     panel.append(item);

@@ -62,3 +62,101 @@ class NarrativeRegressionTests(unittest.TestCase):
         unknown = map_for([], 100, "mixed", [20., 40., 60.])
         self.assertEqual(unknown["parts"][0]["narrative"]["status"], "NEEDS_REVIEW")
         self.assertIsNone(unknown["parts"][0]["narrative"]["conclusion"])
+
+    def test_independent_conclusions_can_separate_topics_without_pause_or_transition_word(self):
+        rows = [line(0, 25, "Diesel trains serve coastal villages on narrow tracks."),
+                line(25, 50, "Therefore electrified rail reduces pollution around schools and farms."),
+                line(50, 75, "Housing cooperatives lower rents and build ownership over time."),
+                line(75, 100, "In short, shared land prevents sudden eviction and stabilizes entire neighborhoods.")]
+        result = map_for(rows, 100)
+        self.assertEqual([p["end"] for p in result["parts"]], [50, 100])
+
+    def test_source_clock_words_from_overlapping_asr_windows(self):
+        from pipeline.story_analysis import owned_dialogue
+        windows = [(0, 65), (45, 130)]
+        first = dict(start=0, end=40, text="One hiking group searched for the missing hikers.",
+                     words=[{"start": 3, "end": 3.5}])
+        second = dict(start=12, end=84, text="In the end everyone was safe.",
+                      words=[{"start": 13, "end": 13.4}])
+        tracks = dict(zip(windows, ([first], [second])))
+        merged = owned_dialogue(windows, lambda a,b: tracks[(a,b)], with_words=True)
+        self.assertEqual(merged[1]["words"], [dict(start=58, end=58.4)])
+        result = map_for(merged, 130, "gameplay", scenes=[59, 88])
+        self.assertEqual(len(result["parts"]), 1)
+        self.assertEqual(result["parts"][0]["narrative"]["conclusion"]["end"], 129)
+
+    def test_genre_override_and_word_safety(self):
+        rows = [line(0, 40, "Walkable streets improve safety. Therefore design matters."),
+                line(40, 80, "Moving on, public housing lowers rents and improves stability.")]
+        data = dict(speech=rows, words=[dict(start=39.8,end=40.2)], scenes=[], markers=[])
+        result = narrative.build("fixture", 80, data, genre="interview")
+        self.assertEqual(result["classification"]["kind"], "interview")
+        self.assertEqual(result["classification"]["origin"], "manual")
+        self.assertEqual(len(result["parts"]), 1)
+        self.assertIn("время попадает внутрь распознанного слова", result["boundary_candidates"][0]["reasons"])
+
+    def test_remote_cannot_verify_a_final_outside_the_clip(self):
+        row = map_for([line(0, 24, "We should invest in public transport today."),
+                       line(24, 49, "Therefore more passengers can leave the car at home.")], 50)["parts"][0]
+        values = dict(category="recommended", score=91, confidence=93, standalone=True, hook_at=3, payoff_at=46,
+                      final_at=62, final_evidence="The key spoken conclusion.", missing_setup=False, continues_after=False,
+                      title="Транспорт", setup="Тезис", development="Доказательство", payoff="Итог", ending="Заключение",
+                      story_summary="Пересказ", reason="Есть законченная история.", story_completeness="verified",
+                      hook_quality="strong", standalone_clarity="verified", retention_potential="moderate",
+                      boundary_confidence="verified")
+        verdict = narrative.Review(**values)
+        result = narrative.apply_review(row, verdict, 0, [], [])
+        self.assertEqual(result["narrative"]["status"], "NEEDS_REVIEW")
+        self.assertNotEqual(result["category"], "recommended")
+        result = narrative.apply_review(row, verdict.model_copy(update={"final_at": 48}), 0, [], [])
+        self.assertEqual(result["narrative"]["status"], "VERIFIED")
+        self.assertEqual(result["narrative"]["conclusion"]["start"], 48)
+
+    def test_five_genres_and_ambiguity_are_represented(self):
+        examples = (
+            ("interview", [line(i, i+4, f"How did the project change in year {i}?") for i in range(0, 25, 5)], None),
+            ("comedy", [line(0, 9, "The comedian set up a prank and used a surprising punchline.")], None),
+            ("gameplay", [line(0, 9, "We are still inside the building.")], "twitch"),
+            ("mixed", [line(0, 9, "Someone is inside the building.")], None),
+            ("commentary", [line(i, i+4, "Moving on, this argument explains a distinct issue.") for i in range(0,25,5)], None),
+        )
+        for expected, rows, kind in examples:
+            with self.subTest(genre=expected):
+                detected = narrative.classify(rows, 25, source_kind=kind)
+                self.assertEqual(detected["kind"], expected)
+                self.assertEqual(detected["ambiguous"], expected == "mixed")
+
+    def test_editor_can_extend_a_draft_without_losing_the_next_part(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from fastapi.testclient import TestClient
+        from pipeline import full_story, twitch_editor
+        from pipeline.twitch_web import create_app
+        from pipeline.twitch_workflow import Jobs
+
+        source_id = "a"*64
+        evidence = dict(speech=[line(0, 20, "The railway removes street traffic."),
+                                line(21, 39, "For example, the express train takes hundreds of passengers."),
+                                line(50, 54, "Therefore the railway reduces vehicle trips."),
+                                line(60, 77, "The better buses can also help.")], scenes=[], markers=[])
+        initial = narrative.build(source_id, 80, evidence, genre="commentary")
+        before = full_story.edit(initial, evidence, "split", initial["parts"][0]["story_id"], at=40)
+        before = narrative.update_edited(before, initial, evidence)
+        sid = before["parts"][0]["story_id"]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = Jobs(root/"jobs", root/"outputs")
+            job = jobs.create("", "Draft")
+            before["evidence_file"] = "story-evidence-fixture.json"
+            twitch_editor.write_json(job.folder/before["evidence_file"], evidence)
+            job.update(story_map=before, status="review", analysis_mode="stories", source_info={"duration":80})
+            with TestClient(create_app(jobs), base_url="http://127.0.0.1") as client:
+                headers = {"x-twitch-token":client.get("/api/status").json()["token"]}
+                route = f"/api/jobs/{job.id}/story-map"
+                denied = client.post(route, headers=headers, json=dict(action="queue", revision=1, story_id=sid))
+                self.assertEqual(denied.status_code, 400)
+                response = client.post(route, headers=headers, json=dict(action="extend", revision=1, story_id=sid))
+                self.assertEqual(response.status_code, 200, response.text)
+                parts = response.json()["story_map"]["parts"]
+                self.assertEqual([(p["start"], p["end"]) for p in parts], [(0,54), (54,60), (60,80)])
+                self.assertIn("Therefore", parts[0]["narrative"]["conclusion"]["text"])

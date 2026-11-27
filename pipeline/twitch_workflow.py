@@ -130,6 +130,8 @@ class Job:
                     details = dict(window_start=fields[1], window_end=fields[2])
                 if operation == "scan":
                     details["requested_fps"] = fields[3]
+            elif operation in {"whole-story-boundary", "whole-story-part"} and len(key) > 4:
+                details = dict(window_start=key[3], window_end=key[4])
             else:
                 details = {}
             trace.record("ai_cache", "miss" if cached is None else "hit", cache_id=cache_id,
@@ -1705,7 +1707,7 @@ class Jobs:
                                        **({"dubbing": dubbing} if dubbing is not None else {})})
         return job
 
-    def rescan(self, original: Job, *, mode=None) -> dict:
+    def rescan(self, original: Job, *, mode=None, narrative_genre=None) -> dict:
         with self.lock:
             state = original.read()
             if state.get("manual_mode") or state["status"] not in {"review", "scripted", "preview", "done"} or original.id in self.uploading:
@@ -1726,6 +1728,7 @@ class Jobs:
                 if mode == "stories":
                     names.extend(original.folder.glob("timeline-*.json"))
                     names.extend(original.folder.glob("story-evidence-*.json"))
+                    names.extend(original.folder.glob("narrative-*.json"))
                 for path in names:
                     (child.folder / path.name).hardlink_to(path)
                 child.update(source=original.source.name, source_info=state["source_info"],
@@ -1735,6 +1738,8 @@ class Jobs:
                              editorial_genre=state.get("editorial_genre"),
                              **{k: state[k] for k in ("live_origin", "live_signals") if k in state})
                 changes = dict(analysis_mode=mode, story_visual=False) if mode else {}
+                if mode == "stories":
+                    changes["narrative_genre"] = narrative_genre or state.get("narrative_genre", "auto")
                 return self.start(child, "analyze", changes=changes)
             except Exception:
                 shutil.rmtree(child.folder)
