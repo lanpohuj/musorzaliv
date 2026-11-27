@@ -74,6 +74,48 @@ class SpeechIntegrityTests(TestCase):
                 with self.assertRaises(editor.DubVerificationError):
                     editor.verified_dub_words(Path(tmp)/"audio.wav", turn, 1., speech, False)
 
+    def test_audio_only_verifies_a_recognized_word_at_a_shared_asr_boundary(self):
+        turn = {"start": 0., "russian": "Сниму о ней целое видео."}
+        words = [{"word": word, "start": start, "end": end} for word, start, end in (
+            ("Сниму", 0., .4), ("о", .4, .42), ("ней", .42, .42),
+            ("целое", .42, .74), ("видео", .74, 1.2))]
+        speech = Mock()
+        speech.read.return_value = [{"words": words}]
+        with patch.dict("os.environ", TWITCH_TTS_VERIFIER_PATH=""):
+            heard, cues, _ = editor.verified_dub_words(Path("audio.wav"), turn, 1.25, speech, False)
+            self.assertEqual(cues, [])
+            self.assertEqual(heard[0]["words"][1], {"word": "о ней", "start": .4, "end": .42, "shared_boundary": True})
+            self.assertEqual(words[2]["word"], "ней")
+            with self.assertRaises(editor.DubVerificationError):
+                editor.verified_dub_words(Path("audio.wav"), turn, 1.25, speech, True)
+            with self.assertRaises(editor.DubVerificationError):
+                editor.verified_dub_words(Path("audio.wav"), dict(turn, russian="Не сниму о ней целое видео."),
+                                          1.25, speech, False)
+            words[2].update(start=.41, end=.41)
+            with self.assertRaises(editor.DubVerificationError):
+                editor.verified_dub_words(Path("audio.wav"), turn, 1.25, speech, False)
+
+    def test_caption_mode_rechecks_shared_boundaries_without_resynthesizing(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            fixture = work / "fixture.wav"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=d=0.5", str(fixture))
+            fish = Mock(model="fixture-fish")
+            fish.synthesize.return_value = fixture.read_bytes()
+            model = Mock(model="fixture-editor")
+            speech = Mock()
+            speech.provenance.return_value = {"model": "fixture-asr"}
+            words = [{"word": "Ты", "start": 0., "end": .2},
+                     {"word": "слышишь", "start": .2, "end": .2}]
+            speech.read.return_value = [{"words": words}]
+            turn = {"start": 0., "end": 1., "russian": "Ты слышишь", "emotion": "neutral"}
+            with patch.dict("os.environ", TWITCH_TTS_VERIFIER_PATH=""):
+                _, spoken, _ = editor.dub_turn(turn, "voice", work, fish, model, speech, build_captions=False)
+                self.assertTrue(spoken["tts_phrase_anchors"])
+                with self.assertRaises(editor.DubVerificationError):
+                    editor.dub_turn(turn, "voice", work, fish, model, speech)
+            self.assertEqual(fish.synthesize.call_count, 1)
+
     def test_missing_middle_is_rejected_before_saving_script(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

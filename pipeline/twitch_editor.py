@@ -1197,17 +1197,38 @@ def _dub_verifier(model_path: str):
     return Transcriber({"whisper": {**asr_settings(), "model_size": model_path, "language": "ru"}})
 
 
+def _audio_only_anchors(heard):
+    """Use a shared acoustic anchor when ASR assigns two tokens one boundary."""
+    segments = []
+    for segment in heard:
+        anchors = []
+        for word in segment.get("words", []):
+            start = word["start"]
+            if (anchors and tokens(word["word"]) and start == word["end"] == anchors[-1]["end"]
+                    and anchors[-1]["start"] < start and tokens(anchors[-1]["word"])):
+                anchors[-1] = {**anchors[-1], "word": f"{anchors[-1]['word'].rstrip()} {word['word'].lstrip()}",
+                               "shared_boundary": True}
+            else:
+                anchors.append(word)
+        segments.append({**segment, "words": anchors})
+    return segments
+
+
 def verified_dub_words(target, turn, duration, speech, build_captions):
-    heard = speech.read(target, "ru", vad_filter=False)
+    def validate(heard, provenance):
+        if not build_captions:
+            heard = _audio_only_anchors(heard)
+        return heard, captions_for_turn(turn, heard, duration, build=build_captions), provenance
+
     try:
-        return heard, captions_for_turn(turn, heard, duration, build=build_captions), None
+        return validate(speech.read(target, "ru", vad_filter=False), None)
     except DubVerificationError:
         path = os.environ.get("TWITCH_TTS_VERIFIER_PATH", "")
         if not path or not (Path(path) / "model.bin").is_file():
             raise
         verifier = _dub_verifier(path)
         alternative, _, _ = verifier.transcribe(str(target), vad_filter=False)
-        return alternative, captions_for_turn(turn, alternative, duration, build=build_captions), verifier.provenance("ru", False)
+        return validate(alternative, verifier.provenance("ru", False))
 
 
 def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: EditingModel,
@@ -1217,7 +1238,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     target = work / f"{identity}.wav"
     meta = work / f"{identity}.json"
     previous = read_json(meta)
-    if previous and target.is_file() and previous.get("wav_sha256") == source_hash(target):
+    if (previous and target.is_file() and previous.get("wav_sha256") == source_hash(target)
+            and not (build_captions and previous["turn"].get("tts_phrase_anchors"))):
         spoken = previous["turn"]
         cues = (captions_for_turn(spoken, [{"words": spoken["heard_words"]}], spoken["tts_seconds"])
                 if build_captions else [])
@@ -1271,6 +1293,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 heard, cues, alternate_asr = verified_dub_words(target, result, actual, speech, build_captions)
                 if alternate_asr:
                     result["tts_verification_asr"] = alternate_asr
+                if any(w.get("shared_boundary") for row in heard for w in row["words"]):
+                    result["tts_phrase_anchors"] = True
                 result["heard_words"] = [{"word": w["word"], "start": float(w["start"]),
                                           "end": min(float(w["end"]), actual)}
                                          for row in heard for w in row["words"] if tokens(w["word"])]

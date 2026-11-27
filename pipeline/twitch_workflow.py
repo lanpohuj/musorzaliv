@@ -1219,7 +1219,7 @@ class Job:
                             clip["overlay_title"] = self._overlay_title(clip, get_model(), hints,
                                                                        self.folder / clip["id"], used, trace=trace)
                             used.add(clip["overlay_title"]["text"].casefold())
-                        clip.pop("manual_error", None)
+                    clip.pop("manual_error", None)
                 except RiverAnalysisStop:
                     self.update(clips=clips)
                     raise
@@ -1414,8 +1414,7 @@ class Job:
             if target.is_file() and clip.get("preview_key") == identity and prepared and prepared["key"] == identity:
                 voice = work / "voice.wav"
                 if not prepared["voice"] or (voice.is_file() and prepared.get("voice_sha256") == source_hash(voice)):
-                    if trace:
-                        clip.pop("manual_error", None)
+                    if clip.pop("manual_error", None) is not None:
                         self.update(clips=clips)
                     return
             parts, cues, resolved = [], [], []
@@ -1487,7 +1486,7 @@ class Job:
             if trace:
                 clip["manual_stage"] = {**clip.get("manual_stage", {}), "asr": True,
                                         "tts": bool(voice), "sync": bool(voice), "preview": True}
-                clip.pop("manual_error", None)
+            clip.pop("manual_error", None)
             self.update(clips=clips)
 
         try:
