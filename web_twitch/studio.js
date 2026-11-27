@@ -1291,12 +1291,13 @@ function appearancePanel() {
 
 function translationReview(clip) {
   const status = {equivalent: "Смысл подтверждён проверкой", human_verified: "Сверено вручную",
-    suspected: "Требует сверки", missing: "Нет русского текста", ready: "Время задано",
+    suspected: "Замечание проверки", pending_review: "Ожидает сверки", missing: "Нет русского текста", ready: "Время задано",
     overlap: "Реплики перекрываются", unknown_speaker: "Укажите говорящего",
     misaligned: "Сверьте время с источником", tts_review: "Длительность или текст озвучки требуют проверки"};
   const list = element("details", {className: "turn-list", open: clip.translation_status === "NEEDS_TRANSLATION_REVIEW"}, [
     element("summary", {textContent: "Смысловые блоки · " + clip.translation_blocks.length}),
     element("p", {textContent: "Без русского текста · " + (clip.translation_missing || 0)
+      + " · ожидают сверки · " + (clip.translation_pending || 0)
       + " · подозрения проверки · " + (clip.translation_suspicions || 0)}),
   ]);
   for (const block of clip.translation_blocks) {

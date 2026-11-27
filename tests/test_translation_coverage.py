@@ -270,3 +270,22 @@ class TranslationCoverageTests(unittest.TestCase):
         self.assertEqual(tc.coverage(copied, verdict)["structural_kind"], "english")
         invented = {**name, "source_text": "I played a different game."}
         self.assertEqual(tc.coverage(invented, verdict)["structural_kind"], "english")
+
+    def test_unconfirmed_edits_and_absent_verdict_are_not_validator_suspicions(self):
+        from pipeline.twitch_web import TranslationEdit
+        blocks = tc.source_blocks("clip", [dict(start=1, end=2, text="I don't like her.")])
+        blocks[0].update(coverage_status="equivalent", translated_text="Она мне не нравится.",
+                         adapted_text="Она мне не нравится.", speaker="streamer", emotion="neutral")
+        clip = dict(start=100, end=105, translation_blocks=blocks)
+        tc.apply_edits(clip, [TranslationEdit(id=blocks[0]["id"], text="Она мне не по душе.",
+                                              start=1, end=2, speaker="streamer")])
+        self.assertEqual(clip["translation_status"], tc.NEEDS_REVIEW)
+        self.assertEqual(clip["translation_pending"], 1)
+        self.assertEqual(clip["translation_suspicions"], 0)
+        self.assertEqual(tc.coverage(clip["translation_blocks"][0], None)["coverage_status"], "pending_review")
+
+        old = clip["translation_blocks"][0]
+        old["coverage_status"] = "suspected"
+        tc.refresh_review_counts(clip)
+        self.assertEqual(clip["translation_pending"], 1)
+        self.assertEqual(clip["translation_suspicions"], 0)

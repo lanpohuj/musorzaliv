@@ -240,7 +240,7 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
         if changed:
             peak = original.get("peak", lo)
             clip.pop("asr_review", None)
-            for key in ("translation_blocks", "translation_status", "translation_missing", "translation_suspicions"):
+            for key in ("translation_blocks", "translation_status", "translation_missing", "translation_pending", "translation_suspicions"):
                 clip.pop(key, None)
             clip.update(turns=[], scripted=False, spoken=[], preview_key=None, ad_at=None,
                         peak=peak if lo <= peak < hi else round((lo+hi)/2, 3),
@@ -496,6 +496,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     def read_job(job_id: str):
         job = manager.get(job_id)
         state = job.read()
+        for clip in state["clips"]:
+            coverage.refresh_review_counts(clip)
         if state["status"] == "preview" and any(effective(state, c) for c in state["clips"]):
             state["appearance_stale"] = not job.ready_to_export(state)
         if state["status"] in {"review", "scripted", "preview", "done"}:
@@ -1017,7 +1019,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                         if c["id"] == options.translation_clip:
                             c["translation_retry"] = c.get("translation_retry", 0)+1
                             for block in c.get("translation_blocks", []):
-                                if block["coverage_status"] in {"missing", "suspected"}:
+                                if block["coverage_status"] in {"missing", "suspected", coverage.PENDING_REVIEW}:
                                     block.pop("missing_repair_attempted", None)
                                     block.pop("repair_attempted", None)
                 needs_voice = action == "preview" and dubbing and any(

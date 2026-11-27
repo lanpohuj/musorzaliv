@@ -12,6 +12,10 @@ from .twitch_media import EditError
 
 VERSION = "translation-coverage-v1"
 NEEDS_REVIEW = "NEEDS_TRANSLATION_REVIEW"
+PENDING_REVIEW = "pending_review"
+EDIT_PENDING = "Изменённый перевод требует сверки."
+NEIGHBOR_PENDING = "Соседняя реплика изменилась. Сверьте связь по смыслу."
+NO_VERDICT = "Проверка не вернула результат для этого блока."
 
 
 class ReviewRequired(EditError):
@@ -170,7 +174,7 @@ def coverage(block, verdict):
     if issue:
         return issue
     if verdict is None:
-        return dict(coverage_status="suspected", reason="Проверка не вернула результат для этого блока.", grounded=False)
+        return dict(coverage_status=PENDING_REVIEW, reason=NO_VERDICT, grounded=False, structural=False, source_quote="")
     if verdict.status in {"equivalent", "wording_only"}:
         return dict(coverage_status="equivalent", reason="", grounded=False, structural=False, source_quote="")
     original = tokens(block["source_text"])
@@ -233,8 +237,8 @@ def apply_edits(clip, edits):
             clip.update(preview_key=None, spoken=[])
         if text_changed:
             changed_ids.add(edit.id)
-            block.update(coverage_status="suspected" if text else "missing",
-                         manual_text=bool(text), reason="Изменённый перевод требует сверки.")
+            block.update(coverage_status=PENDING_REVIEW if text else "missing", manual_text=bool(text),
+                         reason=EDIT_PENDING, grounded=False, structural=False, source_quote="")
         issue = surface_issue(block) if text else None
         if edit.confirmed and text and (not issue or issue["structural_kind"] != "english"):
             block.update(coverage_status="human_verified", reason="", verified_text=text,
@@ -242,8 +246,21 @@ def apply_edits(clip, edits):
     for i, block in enumerate(blocks):
         if block["coverage_status"] == "equivalent" and any(
                 neighbor["id"] in changed_ids for neighbor in blocks[max(0,i-1):i+2]):
-            block.update(coverage_status="suspected", reason="Соседняя реплика изменилась. Сверьте связь по смыслу.")
+            block.update(coverage_status=PENDING_REVIEW, reason=NEIGHBOR_PENDING)
     publish(clip, blocks)
+
+
+def refresh_review_counts(clip):
+    blocks = clip.get("translation_blocks")
+    if blocks is None:
+        return
+    for block in blocks:
+        # Older drafts stored unreviewed edits and missing verdicts as suspicions.
+        if block["coverage_status"] == "suspected" and block.get("reason") in {EDIT_PENDING, NEIGHBOR_PENDING, NO_VERDICT}:
+            block.update(coverage_status=PENDING_REVIEW, grounded=False, structural=False, source_quote="")
+    counts = Counter(block["coverage_status"] for block in blocks)
+    clip.update(translation_missing=counts["missing"], translation_pending=counts[PENDING_REVIEW],
+                translation_suspicions=counts["suspected"])
 
 
 def publish(clip, blocks):
@@ -260,8 +277,6 @@ def publish(clip, blocks):
     timing(blocks, clip["end"]-clip["start"])
     complete = ready(blocks)
     clip.update(translation_blocks=blocks, translation_status="verified" if complete else NEEDS_REVIEW,
-                translation_missing=sum(b["coverage_status"] == "missing" for b in blocks),
-                translation_suspicions=sum(b["coverage_status"] == "suspected" for b in blocks),
                 scripted=complete,
                 turns=[dict(translation_id=b["id"], start=b["start"], end=b["end"], role=b["speaker"],
                             english=b["source_text"], russian=b["adapted_text"], emotion=b["emotion"],
@@ -269,6 +284,7 @@ def publish(clip, blocks):
                                              end=round(clip["start"]+b["source_end"],3),
                                              token_count=len(tokens(b["source_text"]))))
                        for b in ordered(blocks) if usable_text(b["adapted_text"])])
+    refresh_review_counts(clip)
 
 
 def neighboring(all_blocks, batch, before, after, *, with_russian=False):
@@ -317,7 +333,7 @@ def process(blocks, previous, call, *, before="", after=""):
     def apply_full(block, line):
         if line and usable_text(line.text):
             block.update(translated_text=line.text.strip(), adapted_text=line.text.strip(),
-                         speaker=block["source_speaker"] or line.speaker, emotion=line.emotion, coverage_status="suspected")
+                         speaker=block["source_speaker"] or line.speaker, emotion=line.emotion, coverage_status=PENDING_REVIEW)
             return True
         return False
 
@@ -337,7 +353,7 @@ def process(blocks, previous, call, *, before="", after=""):
         pending = [b for b in batch if b["coverage_status"] not in {"equivalent", "human_verified"}]
         for b in pending:
             if not b["adapted_text"] and usable_text(b["translated_text"]):
-                b.update(adapted_text=b["translated_text"], coverage_status="suspected")
+                b.update(adapted_text=b["translated_text"], coverage_status=PENDING_REVIEW)
         missing = [b for b in pending if not b["translated_text"] and not b.get("manual_text")]
         if missing:
             full = request("full", [original(b) for b in missing], context_for(batch, missing), FullBatch)
