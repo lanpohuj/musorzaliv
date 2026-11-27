@@ -132,6 +132,11 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
                 media.cloud_window(job.source, lo, hi, proxy, dense=kind == "boundary")
                 if kind == "boundary":
                     return remote.query(prompt, schema, proxy, fps=1., focus=target-lo, focus_fps=5.)
+                if clip_bounds:
+                    # Inspect long arcs with a fixed visual sample budget and revisit their ending.
+                    density = min(1., 135/max(hi-lo, 1.))
+                    return remote.query(prompt, schema, proxy, fps=density,
+                                        focus=clip_bounds[1]-lo, focus_fps=5.)
                 return remote.query(prompt, schema, proxy, fps=1.)
         genre = story_map.get("classification", {}).get("kind")
         return job._cloud_cache([f"whole-story-{kind}", story_map["version"], signature, lo, hi, target, neighbors, clip_bounds, genre],
@@ -166,7 +171,8 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
                     row.update(category="uncertain", disputed_boundary=True)
                     row["boundary_reason"] += " Спорная граница по River: " + contested[edge]
         eligible = [row for row in story_map["parts"]
-                    if row["category"] in {"potential", "uncertain"} and row["duration"] <= 135]
+                    if row["category"] in {"potential", "uncertain"}
+                    and row["duration"] <= (360 if narrative_mode else 135)]
         samples = _spread(eligible, budget-len(cuts), lambda row: row["start"], duration)
         review_ids = {row["story_id"] for row in samples}
         for index, row in enumerate(story_map["parts"]):

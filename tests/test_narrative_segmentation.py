@@ -160,3 +160,37 @@ class NarrativeRegressionTests(unittest.TestCase):
                 parts = response.json()["story_map"]["parts"]
                 self.assertEqual([(p["start"], p["end"]) for p in parts], [(0,54), (54,60), (60,80)])
                 self.assertIn("Therefore", parts[0]["narrative"]["conclusion"]["text"])
+
+    def test_long_narrative_review_has_a_fixed_frame_budget(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from pipeline import full_story_run
+        from pipeline.highlight_trace import SelectionTrace
+        from pipeline.twitch_river import RIVER_MODEL
+        from pipeline.twitch_workflow import Jobs
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = Jobs(root/"jobs", root/"outputs")
+            self.addCleanup(jobs.close)
+            job = jobs.create("", "Long story")
+            job.update(source="source.mp4")
+            evidence = dict(speech=[line(0,270,"An ongoing discussion with no proven conclusion.")], markers=[], scenes=[])
+            story = narrative.build("fixture",280,evidence,genre="commentary")
+            remote = Mock()
+            remote.query.return_value = (narrative.Review(
+                category="uncertain", score=0, confidence=0, standalone=False, hook_at=None, payoff_at=None,
+                final_at=None, final_evidence="", missing_setup=False, continues_after=True, title="", setup="",
+                development="", payoff="", ending="", story_summary="", reason="Chapter needs human review",
+                story_completeness="missing_evidence", hook_quality="unverified", standalone_clarity="unverified",
+                retention_potential="unverified", boundary_confidence="contested"), {"input":0,"output":0})
+            with (patch("pipeline.twitch_editor.analysis_config",return_value=("River", RIVER_MODEL, True)),
+                  patch("pipeline.twitch_editor.create_editor",return_value=remote),
+                  patch("pipeline.twitch_media.cloud_window") as prepare):
+                trace = SelectionTrace(job.folder, "fixture", 280, "test")
+                full_story_run._visual(job, job.read(), ["fixture"], story, evidence, trace, lambda *_: None)
+            self.assertEqual(remote.query.call_count, 1)
+            self.assertAlmostEqual(remote.query.call_args.kwargs["fps"]*280, 135)
+            self.assertEqual(remote.query.call_args.kwargs["focus"], 280)
+            self.assertEqual(prepare.call_args.args[1:3], (0,280))
