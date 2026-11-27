@@ -1,0 +1,366 @@
+"""Indexed translation evidence for Studio. All times are clip-relative."""
+from collections import Counter
+import math
+
+from pydantic import BaseModel, Field
+from typing import Literal
+import re
+
+from .river_analysis_state import RiverAnalysisStop
+from .speech_integrity import RUSSIAN_CARDINAL_TOKENS, tokens
+from .twitch_media import EditError
+
+VERSION = "translation-coverage-v1"
+NEEDS_REVIEW = "NEEDS_TRANSLATION_REVIEW"
+
+
+class ReviewRequired(EditError):
+    pass
+
+
+Speaker = Literal["streamer", "guest", "unknown"]
+Emotion = Literal["neutral", "excited", "surprised", "sarcastic", "whispering", "angry", "amused", "tense"]
+
+
+class TextLine(BaseModel):
+    id: str
+    text: str = Field(min_length=1, max_length=400)
+
+
+class FullLine(TextLine):
+    speaker: Speaker
+    emotion: Emotion
+
+
+class FullBatch(BaseModel):
+    lines: list[FullLine]
+
+
+class AdaptedBatch(BaseModel):
+    lines: list[TextLine]
+
+
+class Verdict(BaseModel):
+    id: str
+    status: Literal["equivalent", "changed", "uncertain", "wording_only"]
+    source_quote: str
+    reason: str
+
+
+class AuditBatch(BaseModel):
+    lines: list[Verdict]
+
+
+def source_blocks(identity, transcript):
+    from .twitch_editor import stable_id
+    blocks = []
+    for index, row in enumerate(transcript):
+        speaker = row.get("speaker") or row.get("role")
+        for start, end, text in split_row(row):
+            previous = blocks[-1] if blocks else None
+            if (previous and previous["source_speaker"] == speaker
+                    and 0 <= start-previous["source_end"] <= .28
+                    and end-previous["source_start"] <= 9
+                    and len(previous["source_text"])+len(text) < 280
+                    and previous["source_text"][-1] not in ".?!"):
+                previous["source_text"] += " " + text
+                previous["source_end"] = end
+                if previous["source_rows"][-1] != index:
+                    previous["source_rows"].append(index)
+            else:
+                blocks.append(dict(source_text=text, source_start=start, source_end=end,
+                                   source_speaker=speaker, source_rows=[index]))
+    for block in blocks:
+        block["id"] = stable_id([VERSION, identity, block["source_rows"], block["source_text"],
+                                 block["source_start"], block["source_end"]])
+        block.update(start=block["source_start"], end=block["source_end"], speaker=block["source_speaker"] or "unknown")
+    return blocks
+
+
+def split_row(row):
+    text = row["text"].strip()
+    if not tokens(text):
+        return
+    words = row.get("words") or []
+    if (len(text) <= 240 and row["end"]-row["start"] <= 11
+            or tokens(" ".join(w["word"] for w in words)) != tokens(text)):
+        yield row["start"], row["end"], text
+        return
+    chunk = []
+    size = 0
+    for word in words:
+        if chunk and (size + len(word["word"]) > 220 or word["end"] - chunk[0]["start"] > 9):
+            yield chunk[0]["start"], chunk[-1]["end"], " ".join(w["word"] for w in chunk)
+            chunk, size = [], 0
+        chunk.append(word)
+        size += len(word["word"])+1
+    if chunk:
+        yield chunk[0]["start"], chunk[-1]["end"], " ".join(w["word"] for w in chunk)
+
+
+def batches(rows):
+    batch = []
+    characters = 0
+    for row in rows:
+        size = len(row["source_text"])
+        if batch and (len(batch) >= 6 or characters+size > 1050):
+            yield batch
+            batch, characters = [], 0
+        batch.append(row)
+        characters += size
+    if batch:
+        yield batch
+
+
+def unique_lines(lines, ids):
+    counts = Counter(line.id for line in lines)
+    return {line.id: line for line in lines if line.id in ids and counts[line.id] == 1}
+
+
+def usable_text(text):
+    return bool(re.search(r"[а-яё]", text, re.IGNORECASE) and not re.search(r"[\[\]一-鿿]", text))
+
+
+ENGLISH_FUNCTION_WORDS = frozenset(
+    "a an and are as at be but for from has have he her him i in into is it me my no not of on or she that the them they this to was we were will with you your".split()
+)
+
+
+def surface_issue(block):
+    """Catch unspoken-English residue and simple numeric losses without requiring literal translation."""
+    source = block["source_text"]
+    russian = block.get("adapted_text", "")
+    for match in re.finditer(r"[a-z]+(?:['’-][a-z]+)*(?:[ ]+[a-z]+(?:['’-][a-z]+)*){1,}", russian):
+        phrase = match.group()
+        words = tokens(phrase)
+        if any(w in ENGLISH_FUNCTION_WORDS for w in words):
+            return dict(reason="В тексте для озвучки осталась английская фраза.", source_quote=phrase,
+                        coverage_status="suspected", grounded=True, structural=True, structural_kind="english")
+    source_tokens = tokens(source)
+    numeric_russian = {RUSSIAN_CARDINAL_TOKENS.get(w, w) for w in tokens(russian)}
+    for word in source_tokens:
+        if re.fullmatch(r"[0-9]{1,3}", word) and int(word) <= 100 and word not in numeric_russian:
+            return dict(reason="Число из оригинала не подтверждено в русском тексте.", source_quote=word,
+                        coverage_status="suspected", grounded=True, structural=True, structural_kind="number")
+    for identifier in re.findall(r"\b[A-Z]{1,5}\d{1,2}\b", source):
+        compact = re.sub(r"[^\w]", "", russian.casefold())
+        aliases = {"R2": ("rdr2", "reddead2", "reddeadredemption2", "рдр2", "реддед2")}
+        if not any(term in compact for term in (identifier.casefold(), *aliases.get(identifier, ()))):
+            return dict(reason="Игровое обозначение из исходной реплики требует сверки.",
+                        source_quote=identifier, coverage_status="suspected", grounded=True, structural=True,
+                        structural_kind="identifier")
+    return None
+
+
+def coverage(block, verdict):
+    issue = surface_issue(block)
+    if issue:
+        return issue
+    if verdict is None:
+        return dict(coverage_status="suspected", reason="Проверка не вернула результат для этого блока.", grounded=False)
+    if verdict.status in {"equivalent", "wording_only"}:
+        return dict(coverage_status="equivalent", reason="", grounded=False, structural=False, source_quote="")
+    original = tokens(block["source_text"])
+    quote = tokens(verdict.source_quote)
+    grounded = bool(quote) and any(original[i:i+len(quote)] == quote for i in range(len(original)))
+    return dict(coverage_status="suspected", reason=verdict.reason, grounded=grounded,
+                source_quote=verdict.source_quote)
+
+
+def timing(blocks, duration):
+    for block in blocks:
+        start, end = block["start"], block["end"]
+        source_start, source_end = block["source_start"], block["source_end"]
+        bounded = all(math.isfinite(x) for x in (start, end, source_start, source_end))
+        if not bounded or not (0 <= start < end <= duration+.001 and end-start >= .17
+                               and start <= source_end+.5 and end >= source_start-.5):
+            block["timing_status"] = "misaligned"
+        elif block.get("speaker") not in {"streamer", "guest"}:
+            block["timing_status"] = "unknown_speaker"
+        elif block.get("timing_status") != "tts_review":
+            block["timing_status"] = "ready"
+    active = []
+    for right in ordered(blocks):
+        active = [left for left in active if left["end"] > right["start"]]
+        if active:
+            for block in (*active, right):
+                if block["timing_status"] == "ready":
+                    block["timing_status"] = "overlap"
+        active.append(right)
+
+
+def ordered(blocks):
+    return sorted(blocks, key=lambda b: (b["start"], b["end"], b["source_rows"][0]))
+
+
+def ready(blocks):
+    return all(b["coverage_status"] in {"equivalent", "human_verified"} and b["timing_status"] == "ready"
+               and usable_text(b["adapted_text"]) for b in blocks)
+
+
+def apply_edits(clip, edits):
+    blocks = [dict(block) for block in clip.get("translation_blocks", [])]
+    by_id = {block["id"]: block for block in blocks}
+    if len({edit.id for edit in edits}) != len(edits) or any(e.id not in by_id for e in edits):
+        raise EditError("Список смысловых блоков изменился. Обновите задачу.")
+    changed_ids = set()
+    for edit in edits:
+        block = by_id[edit.id]
+        text = edit.text.strip()
+        text_changed = block["adapted_text"] != text
+        changed = any(block[key] != value for key, value in
+                      (("adapted_text", text), ("start", edit.start), ("end", edit.end), ("speaker", edit.speaker)))
+        if text and not usable_text(text):
+            raise EditError("Введите русский текст реплики без ремарок в квадратных скобках.")
+        if changed:
+            block.update(adapted_text=text, start=edit.start, end=edit.end, speaker=edit.speaker,
+                         timing_status="ready")
+            block.pop("timing_reason", None)
+            block.pop("tts_recognized", None)
+            clip.update(preview_key=None, spoken=[])
+        if text_changed:
+            changed_ids.add(edit.id)
+            block.update(coverage_status="suspected" if text else "missing",
+                         manual_text=bool(text), reason="Изменённый перевод требует сверки.")
+        issue = surface_issue(block) if text else None
+        if edit.confirmed and text and (not issue or issue["structural_kind"] != "english"):
+            block.update(coverage_status="human_verified", reason="", verified_text=text,
+                         manual_text=block.get("manual_text", False))
+    for i, block in enumerate(blocks):
+        if block["coverage_status"] == "equivalent" and any(
+                neighbor["id"] in changed_ids for neighbor in blocks[max(0,i-1):i+2]):
+            block.update(coverage_status="suspected", reason="Соседняя реплика изменилась. Сверьте связь по смыслу.")
+    publish(clip, blocks)
+
+
+def publish(clip, blocks):
+    for block in blocks:
+        issue = surface_issue(block) if block["adapted_text"] else None
+        if issue and (block["coverage_status"] != "human_verified" or issue["structural_kind"] == "english"):
+            block.update(issue)
+    for left, right in zip(blocks, blocks[1:]):
+        previous = tokens(left["adapted_text"])
+        if (len(previous) >= 4 and previous == tokens(right["adapted_text"])
+                and tokens(left["source_text"]) != tokens(right["source_text"])
+                and right["coverage_status"] != "human_verified"):
+            right.update(coverage_status="suspected", reason="Русский текст дублирует соседний исходный блок.")
+    timing(blocks, clip["end"]-clip["start"])
+    complete = ready(blocks)
+    clip.update(translation_blocks=blocks, translation_status="verified" if complete else NEEDS_REVIEW,
+                translation_missing=sum(b["coverage_status"] == "missing" for b in blocks),
+                translation_suspicions=sum(b["coverage_status"] == "suspected" for b in blocks),
+                scripted=complete,
+                turns=[dict(translation_id=b["id"], start=b["start"], end=b["end"], role=b["speaker"],
+                            english=b["source_text"], russian=b["adapted_text"], emotion=b["emotion"],
+                            source_span=dict(rows=b["source_rows"], start=round(clip["start"]+b["source_start"],3),
+                                             end=round(clip["start"]+b["source_end"],3),
+                                             token_count=len(tokens(b["source_text"]))))
+                       for b in ordered(blocks) if usable_text(b["adapted_text"])])
+
+
+def neighboring(all_blocks, batch, before, after, *, with_russian=False):
+    i = all_blocks.index(batch[0])
+    j = all_blocks.index(batch[-1])
+    left = all_blocks[i-1] if i else None
+    right = all_blocks[j+1] if j+1 < len(all_blocks) else None
+    context = dict(previous=left["source_text"] if left else before,
+                   following=right["source_text"] if right else after)
+    if with_russian:
+        context["previous_russian"] = left["adapted_text"] if left else ""
+        context["following_russian"] = right["adapted_text"] if right else ""
+    return context
+
+
+def process(blocks, previous, call, *, before="", after=""):
+    """Use exact IDs for completeness and bounded repairs; semantic findings remain reviewable evidence."""
+    previous = {b["id"]: b for b in previous}
+    for block in blocks:
+        saved = previous.get(block["id"])
+        if saved:
+            block.update(saved)
+            issue = surface_issue(block) if block["adapted_text"] else None
+            if issue and (block["coverage_status"] != "human_verified" or issue["structural_kind"] == "english"):
+                block.update(issue)
+        else:
+            block.update(translated_text="", adapted_text="", speaker=block["source_speaker"] or "unknown",
+                         emotion="neutral", coverage_status="missing", timing_status="ready")
+
+    def request(stage, rows, context, schema):
+        try:
+            result = call(stage, rows, context, schema)
+        except RiverAnalysisStop:
+            raise
+        except EditError:
+            # A failed/invalid batch remains incomplete. Its smaller repair can still succeed.
+            return {}
+        return unique_lines(result.lines, {row["id"] for row in rows})
+
+    def original(row):
+        return dict(id=row["id"], source=row["source_text"], speaker=row["source_speaker"])
+
+    def texts(row):
+        return dict(original(row), full=row["translated_text"], russian=row["adapted_text"])
+
+    def apply_full(block, line):
+        if line and usable_text(line.text):
+            block.update(translated_text=line.text.strip(), adapted_text=line.text.strip(),
+                         speaker=block["source_speaker"] or line.speaker, emotion=line.emotion, coverage_status="suspected")
+            return True
+        return False
+
+    def audit(rows, context, stage):
+        return request(stage, [texts(b) for b in rows], context, AuditBatch)
+
+    for batch in batches(blocks):
+        context = neighboring(blocks, batch, before, after)
+        pending = [b for b in batch if b["coverage_status"] not in {"equivalent", "human_verified"}]
+        for b in pending:
+            if not b["adapted_text"] and usable_text(b["translated_text"]):
+                b.update(adapted_text=b["translated_text"], coverage_status="suspected")
+        missing = [b for b in pending if not b["translated_text"] and not b.get("manual_text")]
+        if missing:
+            full = request("full", [original(b) for b in missing], context, FullBatch)
+            for b in missing:
+                if not apply_full(b, full.get(b["id"])) and not b.get("missing_repair_attempted"):
+                    b["missing_repair_attempted"] = True
+                    nearby = neighboring(blocks, [b], before, after)
+                    recovered = request("missing-repair", [original(b)], nearby, FullBatch)
+                    apply_full(b, recovered.get(b["id"]))
+        available = [b for b in pending if usable_text(b["adapted_text"])]
+        if not available:
+            continue
+        # Adaptation is optional. It cannot erase the original full translation.
+        new = [b for b in available if not b.get("manual_text") and not b.get("adaptation_done")]
+        if new:
+            adapted = request("adapt", [texts(b) for b in new], context, AdaptedBatch)
+            for b in new:
+                line = adapted.get(b["id"])
+                if line and usable_text(line.text):
+                    b["adapted_text"] = line.text.strip()
+                b["adaptation_done"] = True
+    for batch in batches(blocks):
+        available = [b for b in batch if b["coverage_status"] not in {"equivalent", "human_verified"}
+                     and usable_text(b["adapted_text"])]
+        if not available:
+            continue
+        context = neighboring(blocks, batch, before, after, with_russian=True)
+        verdicts = audit(available, context, "audit")
+        for b in available:
+            verdict = verdicts.get(b["id"])
+            assessment = coverage(b, verdict)
+            if assessment["coverage_status"] == "suspected" and not b.get("manual_text"):
+                nearby = neighboring(blocks, [b], before, after, with_russian=True)
+                if b["adapted_text"] != b["translated_text"]:
+                    b["rejected_adaptation"] = b["adapted_text"]
+                    b["adapted_text"] = b["translated_text"]
+                    verdict = audit([b], nearby, "audit-full").get(b["id"])
+                    assessment = coverage(b, verdict)
+                if (assessment.get("structural") or verdict and verdict.status == "changed" and assessment["grounded"]) and not b.get("repair_attempted"):
+                    b["repair_attempted"] = True
+                    target = [dict(texts(b), finding=assessment["reason"], quote=assessment["source_quote"])]
+                    repaired = request("semantic-repair", target, nearby, FullBatch)
+                    original_translation = b["translated_text"]
+                    if apply_full(b, repaired.get(b["id"])):
+                        b["first_translation"] = original_translation
+                        assessment = coverage(b, audit([b], nearby, "audit-repair").get(b["id"]))
+            b.update(assessment)

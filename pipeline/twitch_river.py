@@ -242,11 +242,12 @@ class RiverEditor(EditingModel):
                 if end > start:
                     content.append({"type": "text", "text": "Dense replay around the proposed action. Same timestamp origin."})
                     content.extend(timestamped_frames(video, focus_fps or fps, width, height, start=start, duration=end-start, counts=counts))
+        translation = schema.__name__ in {"FullBatch", "AdaptedBatch", "AuditBatch"}
         payload = {
             "model": self.model,
             "messages": [{"role": "user", "content": content}],
             "temperature": 0.2,
-            "max_completion_tokens": 8192,
+            "max_completion_tokens": 2400 if translation else 8192,
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": schema.__name__, "strict": True, "schema": strict_schema(schema),
             }},

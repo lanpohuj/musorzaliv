@@ -23,7 +23,7 @@ from . import analysis_plan, full_story, story_analysis, editorial_preferences a
 from .highlight_trace import SelectionTrace, remote_observer
 from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain
 from .speech_integrity import attach_source_spans, source_hash, tokens, transcript_warnings
-from . import asr_review
+from . import asr_review, translation_coverage as coverage
 from . import twitch_editor as editor
 from . import twitch_media as media
 from .studio_appearance import GROUPED_NUMBER, effective
@@ -1073,8 +1073,40 @@ class Job:
                                          russian=line.russian, role=line.role, emotion=line.emotion))
         return editor.Script(turns=turns, cameras=[])
 
+    def _translate_blocks(self, clip, identity, transcript, engine, trace):
+        blocks = coverage.source_blocks([clip["source_sha256"], clip["start"], clip["end"]], transcript)
+        usage = {"input": 0, "output": 0}
+        state = self.read()
+        before = after = ""
+        if state.get("story_map", {}).get("evidence_file"):
+            from .full_story_run import evidence_path
+            evidence = editor.read_json(evidence_path(self.folder, state["story_map"])) or {}
+            prior = [r["text"] for r in evidence.get("speech", [])
+                     if clip["start"]-12 < r["end"] <= clip["start"]+.15]
+            following = [r["text"] for r in evidence.get("speech", [])
+                         if clip["end"]-.15 <= r["start"] < clip["end"]+12]
+            before = " ".join(prior)[-450:]
+            after = " ".join(following)[:450]
+
+        def call(stage, rows, context, schema):
+            value, tokens = self._cloud_cache([coverage.VERSION, stage, identity, rows, context, clip.get("translation_retry", 0)], schema,
+                                             lambda: engine.translation_stage(stage, rows, context, schema), trace=trace)
+            for key in usage:
+                usage[key] += tokens.get(key, 0)
+            return value
+
+        previous = clip.get("translation_blocks", [])
+        try:
+            coverage.process(blocks, previous, call, before=before, after=after)
+        finally:
+            # Persist the review draft independently from the approved script and audio.
+            coverage.publish(clip, blocks)
+            clip["script_usage"] = usage
+        if not clip["scripted"]:
+            raise coverage.ReviewRequired("Откройте проблемные смысловые блоки и проверьте перевод или времена.")
+
     def _script_clip(self, clip: dict, model: editor.EditingModel,
-                     speech: editor.LocalSpeech, has_audio: bool, *, manual_trace=None, speech_data=None) -> bool:
+                     speech: editor.LocalSpeech, has_audio: bool, *, manual_trace=None, speech_data=None, translation_trace=None) -> bool:
         folder = self.folder / clip["id"]
         start, end = clip["start"], clip["end"]
         identity, fingerprint, provenance, transcript_path, transcript, detected = (
@@ -1093,10 +1125,22 @@ class Job:
                         speech_warnings=[], speech_reviewed=clip.get("speech_reviewed", False))
             return True
 
+        engine = model() if callable(model) and not hasattr(model, "adapt") else model
+        if callable(getattr(type(engine), "translation_stage", None)):
+            clip.update(script_key=identity, asr=provenance, dub_original=False,
+                        transcript_file=transcript_path.name, source_sha256=fingerprint)
+            self._translate_blocks(clip, identity, transcript, engine, translation_trace or manual_trace)
+            warnings = transcript_warnings(transcript, start, end, has_audio)
+            clip["speech_warnings"] = [f"{w['source_start']:.2f} с · {w['message']}" for w in warnings]
+            if manual_trace is not None:
+                clip["translation_reviewed"] = True
+            if not clip.get("story_id"):
+                clip["ad_at"] = media.choose_ad_point(clip)
+            return True
+
         def adapt():
             media.cloud_window(self.source, start, end, proxy, dense=True)
             hints = [{key: row[key] for key in ("start", "end", "text")} for row in transcript]
-            engine = model() if callable(model) and not hasattr(model, "adapt") else model
             result, usage = engine.adapt(proxy, hints, end - start)
             aligned = editor.align_turns_to_speech(result, transcript, end - start)
             attach_source_spans(editor.checked_turns(aligned, end - start), transcript, start)
@@ -1134,7 +1178,8 @@ class Job:
     def script(self) -> None:
         data = self.read()
         clips = data["clips"]
-        selected = [clip for clip in clips if clip["selected"]]
+        focus = data.get("translation_focus")
+        selected = [clip for clip in clips if clip["id"] == focus or (clip["selected"] and not focus)]
         if not data.get("dubbing", True):
             raise media.EditError("Включите русский дубляж, чтобы подготовить перевод.")
         model = None
@@ -1148,8 +1193,10 @@ class Job:
 
         trace = (SelectionTrace(self.folder, source_hash(self.source), data["source_info"]["duration"], "manual-script")
                  if data.get("manual_mode") else None)
-        if trace:
-            self.update(manual_trace=trace.path.name)
+        translation_trace = trace or SelectionTrace(
+            self.folder, source_hash(self.source), data["source_info"].get("duration", 0), "translation")
+        self.update(translation_trace=translation_trace.path.name,
+                    **({"manual_trace": trace.path.name} if trace else {}))
         failures = []
         used = set()
         try:
@@ -1164,7 +1211,8 @@ class Job:
                         if speech_data[4].review["intervals"] and not clip.get("speech_reviewed"):
                             raise asr_review.ReviewRequired("Сверьте исходную речь перед подготовкой клипа.")
                         hints = self._manual_content(clip, speech, has_audio, get_model, trace, speech_data=speech_data)
-                    self._script_clip(clip, get_model, speech, has_audio, manual_trace=trace, speech_data=speech_data)
+                    self._script_clip(clip, get_model, speech, has_audio, manual_trace=trace, speech_data=speech_data,
+                                      translation_trace=translation_trace)
                     if trace:
                         clip["manual_stage"]["translation"] = True
                         if layers(data.get("overlay_mode", "subtitles_only"))[1]:
@@ -1176,7 +1224,7 @@ class Job:
                     self.update(clips=clips)
                     raise
                 except media.EditError as error:
-                    if not trace and not isinstance(error, asr_review.ReviewRequired):
+                    if not trace and not isinstance(error, (asr_review.ReviewRequired, coverage.ReviewRequired)):
                         raise
                     failures.append(clip["title"])
                     clip["manual_error"] = str(error)
@@ -1184,7 +1232,8 @@ class Job:
         finally:
             if model:
                 model.close()
-        self.update(status="review" if failures else "scripted", progress=None,
+        needs_review = failures or any(c["selected"] and not c.get("scripted") for c in clips)
+        self.update(status="review" if needs_review else "scripted", progress=None, translation_focus=None,
                     error="Некоторые клипы требуют проверки. Выполненные результаты сохранены." if failures else None,
                     **({"manual_failures": failures, "manual_usage": trace.request_totals()} if trace else {}))
 
@@ -1294,6 +1343,8 @@ class Job:
         def render_one(clip):
             nonlocal model, fish
             self._ad(data, clip)
+            if dubbing and clip.get("translation_status") == coverage.NEEDS_REVIEW:
+                raise coverage.ReviewRequired(f"«{clip['title']}»: подтвердите полный перевод и времена перед дубляжом.")
             if dubbing and ((clip.get("asr_review") or {}).get("intervals") or clip.get("speech_warnings")) and not clip.get("speech_reviewed"):
                 raise asr_review.ReviewRequired("Сверьте отмеченные места с оригиналом и подтвердите проверку в редакторе.")
             if self.reuse_appearance(data, clip):
@@ -1391,6 +1442,14 @@ class Job:
                 except RiverAnalysisStop:
                     raise
                 except editor.DubVerificationError as error:
+                    if turn.get("translation_id"):
+                        for block in clip.get("translation_blocks", []):
+                            if block["id"] == turn["translation_id"]:
+                                block["timing_status"] = "tts_review"
+                                block["timing_reason"] = str(error)
+                                block["tts_recognized"] = error.recognized
+                        clip.update(translation_status=coverage.NEEDS_REVIEW, scripted=False, preview_key=None)
+                        raise coverage.ReviewRequired(f"«{clip['title']}», {turn['start']:.2f} с. {error}") from error
                     if not trace:
                         raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
                     clip.setdefault("tts_issues", []).append(dict(index=i, source_s=round(clip["start"]+turn["start"], 3),
@@ -1440,7 +1499,7 @@ class Job:
                     self.update(clips=clips)
                     raise
                 except media.EditError as error:
-                    if not trace and not isinstance(error, asr_review.ReviewRequired):
+                    if not trace and not isinstance(error, (asr_review.ReviewRequired, coverage.ReviewRequired)):
                         raise
                     failures.append(clip["title"])
                     clip["manual_error"] = str(error)
@@ -1566,12 +1625,15 @@ class Job:
         self.update(status="preview", progress=None)
 
     def ready_to_export(self, data: dict) -> bool:
-        return all(clip.get("preview_key") == self.preview_identity(data, clip)
+        return all((not data.get("dubbing", True) or clip.get("translation_status") != coverage.NEEDS_REVIEW)
+                   and clip.get("preview_key") == self.preview_identity(data, clip)
                    for clip in data["clips"] if clip["selected"])
 
     def export(self) -> None:
         data = self.read()
         clips = [clip for clip in data["clips"] if clip["selected"]]
+        if data.get("dubbing", True) and any(c.get("translation_status") == coverage.NEEDS_REVIEW for c in clips):
+            raise coverage.ReviewRequired("Подтвердите полноту перевода перед экспортом дубляжа.")
         # Stage and verify every MP4 on the output volume before exposing the job folder.
         font_variant = "-obelix" if media.LOCAL_CAPTION_FONT.is_file() else ""
         staging = self.output.with_name(f".{self.output.name}.layout-{media.LAYOUT_VERSION}{font_variant}.partial")
@@ -1857,7 +1919,7 @@ class Jobs:
                     raise RiverUncertain(pending)
                 changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
                 job.pause_marker.unlink(missing_ok=True)
-            if state.get("manual_mode") and action in {"script", "preview"}:
+            if action == "script" or (state.get("manual_mode") and action == "preview"):
                 pending = state.get("river_uncertain")
                 if pending and pending["token"] != river_confirmation:
                     raise RiverUncertain(pending)

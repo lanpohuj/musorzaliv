@@ -220,7 +220,10 @@ function editedClips() {
     camera_mode: clip.camera_mode, camera_box: clip.camera_box, ad_enabled: clip.ad_enabled !== false,
     ad_at: Number.isFinite(clip.ad_at) ? clip.ad_at : null,
     speech_reviewed: Boolean(clip.speech_reviewed),
-    turns: clip.scripted ? clip.turns.map(({ start, end, role, russian }) => ({ start, end, role, russian })) : null,
+    translation: clip.translation_blocks?.filter(b => b.edited).map(b => ({
+      id: b.id, text: b.adapted_text, start: b.start, end: b.end, speaker: b.speaker, confirmed: Boolean(b.confirmed),
+    })) || null,
+    turns: clip.scripted && !clip.translation_blocks ? clip.turns.map(({ start, end, role, russian }) => ({ start, end, role, russian })) : null,
   }));
 }
 
@@ -319,24 +322,24 @@ function confirmAnalysis(label, run, note = analysisNote()) {
   confirm.focus();
 }
 
-function action(name, confirmed = false, riverConfirmation = null) {
+function action(name, confirmed = false, riverConfirmation = null, translationClip = null) {
   const pending = state.job?.river_uncertain;
   if (!confirmed && pending && ["analyze", "retry", "script", "preview"].includes(name)) {
-    confirmAnalysis("Повторить запрос River", () => action(name, true, pending.token),
+    confirmAnalysis("Повторить запрос River", () => action(name, true, pending.token, translationClip),
       "River мог списать средства за потерянный ответ. Повтор этой проверки может быть оплачен отдельно. "
       + "Сохранённые результаты будут взяты из кеша, затем Studio продолжит оставшиеся этапы. "
       + analysisNote());
     return;
   }
   const stage = name === "retry" ? state.job?.operation : name;
-  if (!confirmed && state.job?.manual_mode && ["script", "preview"].includes(stage)) {
-    const chosen = state.draft.filter(clip => clip.selected);
+  if (!confirmed && (stage === "script" || state.job?.manual_mode && stage === "preview")) {
+    const chosen = state.draft.filter(clip => translationClip ? clip.id === translationClip : clip.selected);
     const seconds = chosen.reduce((total, clip) => total + clip.end-clip.start, 0);
     const words = chosen.reduce((total, clip) => total + (clip.local_asr?.words || 0), 0);
     const note = stage === "script"
-      ? `River · ${chosen.length} эпизодов, ${words || "ожидается"} слов. Ориентир $0.02–$${(seconds/3500+.11).toFixed(2)} за анализ, перевод, проверку смысла и заголовки. Зависит от токенов и повторов.`
+      ? `Перевод и сверка · ${chosen.length} эпизодов, ${Math.round(seconds)} с, ${words || "ожидается"} слов. Провайдер может списать средства за новые запросы. Готовые блоки берутся из кеша.`
       : $("dubbing-cost").textContent + " · При необходимости новые заголовки готовит River.";
-    confirmAnalysis("Подтвердить смету и начать", () => action(name, true, riverConfirmation), note);
+    confirmAnalysis("Подтвердить смету и начать", () => action(name, true, riverConfirmation, translationClip), note);
     return;
   }
   if (!confirmed && ["analyze", "more"].includes(name)) {
@@ -349,6 +352,7 @@ function action(name, confirmed = false, riverConfirmation = null) {
     const job = await json(route("/action"), { method: "POST", json: {
       action: name,
       river_confirmation: riverConfirmation,
+      translation_clip: translationClip,
       confirm_manual_cost: confirmed,
       analysis_quality: $("analysis-quality").value,
       analysis_mode: $("analysis-mode").value,
@@ -445,8 +449,11 @@ function renderActions() {
   if (job.manual_mode && job.status === "review" && job.clips.some(clip => clip.selected && !clip.local_asr?.warnings))
     add("Распознать речь локально", "manual-asr", "secondary");
   if (job.status === "review" && job.clips.length) {
-    if ($("dubbing").checked) add("Подготовить перевод", "script", "primary");
-    else add("Собрать предпросмотр", "preview", "primary");
+    if ($("dubbing").checked) {
+      add("Подготовить перевод", "script", "primary");
+      if (state.draft.some(clip => clip.selected && clip.scripted))
+        add("Предпросмотр готовых клипов", "preview", "secondary");
+    } else add("Собрать предпросмотр", "preview", "primary");
   }
   if (["scripted", "preview"].includes(job.status)) {
     const needsScript = $("dubbing").checked && state.draft.some((clip) => clip.selected && !clip.scripted);
@@ -1282,6 +1289,56 @@ function appearancePanel() {
   return panel;
 }
 
+function translationReview(clip) {
+  const status = {equivalent: "Смысл подтверждён проверкой", human_verified: "Сверено вручную",
+    suspected: "Требует сверки", missing: "Нет русского текста", ready: "Время задано",
+    overlap: "Реплики перекрываются", unknown_speaker: "Укажите говорящего",
+    misaligned: "Сверьте время с источником", tts_review: "Длительность или текст озвучки требуют проверки"};
+  const list = element("details", {className: "turn-list", open: clip.translation_status === "NEEDS_TRANSLATION_REVIEW"}, [
+    element("summary", {textContent: "Смысловые блоки · " + clip.translation_blocks.length}),
+    element("p", {textContent: "Без русского текста · " + (clip.translation_missing || 0)
+      + " · подозрения проверки · " + (clip.translation_suspicions || 0)}),
+  ]);
+  for (const block of clip.translation_blocks) {
+    const row = element("div", {className: "turn"});
+    const text = element("textarea", {value: block.adapted_text, rows: 2, maxLength: 400});
+    const mark = () => { block.edited = true; dirty(); };
+    const ok = element("input", {type: "checkbox", checked: Boolean(block.confirmed)});
+    ok.addEventListener("change", () => { block.confirmed = ok.checked; mark(); });
+    text.addEventListener("input", () => {
+      block.adapted_text = text.value;
+      block.confirmed = ok.checked = false;
+      mark();
+    });
+    row.append(
+      element("p", {textContent: (clip.start + block.source_start).toFixed(3) + " – "
+        + (clip.start + block.source_end).toFixed(3) + " с · "
+        + status[block.coverage_status] + " · " + status[block.timing_status]}),
+      element("p", {className: "turn-source", textContent: block.source_text}),
+      element("label", {}, ["Текст для озвучки", text]),
+      element("label", {}, [ok, " Сверил смысл с английским оригиналом"]),
+      element("div", {className: "controls-row"}, [
+        select("Говорящий", [["streamer", "Рассказчик"], ["guest", "Собеседник"], ["unknown", "Не определён"]],
+          block.speaker, value => { block.speaker = value; mark(); }),
+        input("С, сек. клипа", block.start, value => { block.start = value; mark(); }, {min: 0, step: .001}),
+        input("До, сек. клипа", block.end, value => { block.end = value; mark(); }, {min: 0, step: .001}),
+      ]),
+    );
+    if (block.translated_text && block.translated_text !== block.adapted_text)
+      row.append(element("p", {textContent: "Полный перевод · " + block.translated_text}));
+    if (block.reason || block.timing_reason)
+      row.append(element("small", {textContent: [block.reason, block.timing_reason].filter(Boolean).join(" · ")}));
+    if (block.tts_recognized)
+      row.append(element("small", {textContent: "В озвучке распознано · " + block.tts_recognized}));
+    list.append(row);
+  }
+  list.append(element("div", {className: "controls-row"}, [
+    button("Сохранить сверку", () => curate("save", {}, episodeKey(clip))),
+    button("Перепроверить перевод этого клипа", () => action("script", false, null, clip.id)),
+  ]));
+  return list;
+}
+
 function renderClips() {
   const root = $("clips");
   const interrupted = ["paused", "failed"].includes(state.job.status)
@@ -1334,8 +1391,10 @@ function renderClips() {
     ]);
     const reference = referencePlayer(clip, panel);
     const preview = element("video", { controls: true, preload: "none", className: "portrait", playsInline: true });
-    const hasPreview = !state.job.previewDirty && (state.job.status === "preview" || state.job.manual_mode && ["failed", "done", "scripted"].includes(state.job.status))
-      && clip.selected && !!original.preview_key;
+    const hasPreview = !state.job.previewDirty && (["preview", "review", "done"].includes(state.job.status)
+      || state.job.manual_mode && ["failed", "scripted"].includes(state.job.status))
+      && (state.job.dubbing === false || clip.translation_status !== "NEEDS_TRANSLATION_REVIEW")
+      && !!original.preview_key;
     const media = element("div");
     if (hasPreview) {
       preview.src = "/api" + route("/media/" + clip.id + "/preview") + "?v=" + original.preview_key;
@@ -1455,7 +1514,8 @@ function renderClips() {
         : "Прослушал спорные места и проверил полноту исходных реплик", Boolean(clip.speech_reviewed),
         (value) => { clip.speech_reviewed = value; }));
     panel.append(summary, element("div", { className: "clip-body" }, [media, controls]));
-    if (clip.scripted && clip.turns.length) {
+    if (clip.translation_blocks?.length) panel.append(translationReview(clip));
+    if (!clip.translation_blocks && clip.scripted && clip.turns.length) {
       const lines = element("details", { className: "turn-list" }, [
         element("summary", { textContent: "Реплики · " + clip.turns.length }),
       ]);

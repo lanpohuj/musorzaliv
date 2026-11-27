@@ -53,11 +53,11 @@ def same_spoken_tokens(expected, actual):
 
 # Whisper often transcribes a spoken button or name using its on-screen spelling.
 SPOKEN_VIDEO_NAMES = {
-    ("гта",): "gta", ("рпг",): "rpg", ("игрек",): "y",
+    ("гта",): "gta", ("рдр",): "rdr", ("рпг",): "rpg", ("игрек",): "y",
     ("эл", "ти"): "lt", ("эл", "2"): "l2",
     ("райди", "ми"): "rydeme", ("райд", "ми"): "rydeme",
     ("ryde", "mi"): "rydeme", ("ryde", "me"): "rydeme",
-    ("в", "начале"): "вначале",
+    ("в", "начале"): "вначале", ("не", "разлучен"): "неразлучен",
     ("ганадо", "джейсона"): "jason_ganado", ("ганада", "джейсона"): "jason_ganado",
 }
 

@@ -28,7 +28,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
 
 from .overlay import DEFAULT_MODE, OverlayMode, clean_title, layers
-from . import asr_review, analysis_plan, full_story, full_story_run, manual_annotations, narrative
+from . import asr_review, translation_coverage as coverage, analysis_plan, full_story, full_story_run, manual_annotations, narrative
 from . import editorial_preferences as pref
 from .speech_integrity import source_hash
 from .story_analysis import MAX_STORY_SECONDS, library_from_trace
@@ -80,6 +80,15 @@ class TurnEdit(BaseModel):
     russian: str = Field(min_length=1, max_length=400)
 
 
+class TranslationEdit(BaseModel):
+    id: str = Field(pattern=r"^[0-9a-f]{20}$")
+    text: str = Field(max_length=400)
+    start: FiniteFloat
+    end: FiniteFloat
+    speaker: coverage.Speaker
+    confirmed: bool = False
+
+
 class ClipEdit(BaseModel):
     overlay_title: str | None = Field(default=None, max_length=90)
     regenerate_title: bool = False
@@ -93,6 +102,7 @@ class ClipEdit(BaseModel):
     ad_at: FiniteFloat | None = None
     speech_reviewed: bool = False
     turns: list[TurnEdit] | None = None
+    translation: list[TranslationEdit] | None = None
 
 
 class Action(BaseModel):
@@ -112,6 +122,7 @@ class Action(BaseModel):
     speech_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
     speech_index: int = Field(default=0, ge=0)
     speech_offset: int = Field(default=0, ge=0)
+    translation_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
 
 
 class AppearanceEdit(BaseModel):
@@ -229,10 +240,14 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
         if changed:
             peak = original.get("peak", lo)
             clip.pop("asr_review", None)
+            for key in ("translation_blocks", "translation_status", "translation_missing", "translation_suspicions"):
+                clip.pop(key, None)
             clip.update(turns=[], scripted=False, spoken=[], preview_key=None, ad_at=None,
                         peak=peak if lo <= peak < hi else round((lo+hi)/2, 3),
                         hook_time=lo, cameras=[])
-        elif edit.turns is not None:
+        elif original.get("translation_blocks") and edit.translation is not None:
+            coverage.apply_edits(clip, edit.translation)
+        elif edit.turns is not None and not original.get("translation_blocks"):
             if len(edit.turns) != len(original["turns"]):
                 raise media.EditError("Число реплик изменилось. Обновите предпросмотр.")
             updated = []
@@ -270,8 +285,11 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
     selected = [clip for clip in result if clip["selected"]]
     if not selected and action != "save":
         raise media.EditError("Выберите хотя бы один клип.")
-    if action == "preview" and state.get("dubbing", True) and any(not clip["scripted"] for clip in selected):
-        raise media.EditError("Сначала подготовьте перевод для всех выбранных клипов и новых границ.")
+    if action == "preview" and state.get("dubbing", True):
+        unfinished = [clip for clip in selected if not clip["scripted"]]
+        if unfinished and (len(unfinished) == len(selected) or
+                           any(clip.get("translation_status") != coverage.NEEDS_REVIEW for clip in unfinished)):
+            raise media.EditError("Сначала подготовьте перевод для выбранных клипов и новых границ.")
     return result
 
 
@@ -990,8 +1008,21 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 if options.clips is None:
                     raise media.EditError("Выберите клипы в списке.")
                 changes["clips"] = edited_clips({**state, **changes}, options.clips, action)
+                if action == "script":
+                    if options.translation_clip and not any(
+                            c["id"] == options.translation_clip for c in changes["clips"]):
+                        raise media.EditError("Клип для проверки перевода не найден.")
+                    changes["translation_focus"] = options.translation_clip
+                    for c in changes["clips"]:
+                        if c["id"] == options.translation_clip:
+                            c["translation_retry"] = c.get("translation_retry", 0)+1
+                            for block in c.get("translation_blocks", []):
+                                if block["coverage_status"] in {"missing", "suspected"}:
+                                    block.pop("missing_repair_attempted", None)
+                                    block.pop("repair_attempted", None)
                 needs_voice = action == "preview" and dubbing and any(
-                    clip["selected"] and clip["turns"] and not clip.get("dub_original") for clip in changes["clips"])
+                    clip["selected"] and clip["turns"] and not clip.get("dub_original")
+                    and clip.get("translation_status") != coverage.NEEDS_REVIEW for clip in changes["clips"])
                 if needs_voice:
                     if options.voices and any(options.voices.model_dump().values()):
                         changes["voices"] = options.voices.checked()
@@ -1133,8 +1164,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         clip = next((entry for entry in state["clips"] if entry["id"] == clip_id), None)
         if not path.is_file() or clip is None:
             raise HTTPException(404)
-        if kind == "preview" and ((state["status"] not in {"preview", "done"} and
+        if kind == "preview" and ((state["status"] not in {"preview", "done", "review"} and
                                    not (state.get("manual_mode") and state["status"] in {"scripted", "failed"}))
+                                  or (state.get("dubbing", True) and clip.get("translation_status") == coverage.NEEDS_REVIEW)
                                   or clip.get("preview_key") != job.preview_identity(state, clip)
                                   or (v is not None and v != clip.get("preview_key"))):
             raise HTTPException(404)
