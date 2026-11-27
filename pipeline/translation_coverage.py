@@ -130,7 +130,20 @@ def surface_issue(block):
     """Catch unspoken-English residue and simple numeric losses without requiring literal translation."""
     source = block["source_text"]
     russian = block.get("adapted_text", "")
-    for match in re.finditer(r"[a-z]+(?:['’-][a-z]+)*(?:[ ]+[a-z]+(?:['’-][a-z]+)*){1,}", russian):
+    def keep_unverified_quote(match):
+        name = next(group for group in match.groups() if group is not None)
+        words = name.split()
+        # An explicit, source-attested title is legitimate spoken content.
+        # Quoting an ordinary English clause does not exempt it from review.
+        title_words = [word for word in words if word[0].isupper()
+                       and word.casefold() not in ENGLISH_FUNCTION_WORDS]
+        if (len(title_words) >= 2 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 :&'’-]*", name)
+                and re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", source)):
+            return " "
+        return match.group()
+
+    dialogue = re.sub(r'«([^»]+)»|“([^”]+)”|"([^"]+)"', keep_unverified_quote, russian)
+    for match in re.finditer(r"[a-z]+(?:['’-][a-z]+)*(?:[ ]+[a-z]+(?:['’-][a-z]+)*){1,}", dialogue):
         phrase = match.group()
         words = tokens(phrase)
         if any(w in ENGLISH_FUNCTION_WORDS for w in words):

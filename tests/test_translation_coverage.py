@@ -260,3 +260,13 @@ class TranslationCoverageTests(unittest.TestCase):
             return schema(lines=[tc.Verdict(id=blocks[1]["id"], status="equivalent", source_quote="", reason="")])
 
         tc.process(tc.source_blocks("clip", source), blocks, provider)
+
+    def test_source_attested_game_title_is_not_untranslated_dialogue(self):
+        verdict = tc.Verdict(id="a", status="equivalent", source_quote="", reason="")
+        source = "I played Pillars of the Earth, but you are forced into this."
+        name = {"source_text": source, "adapted_text": "Я играл в «Pillars of the Earth», но тут тебя вынуждают."}
+        self.assertEqual(tc.coverage(name, verdict)["coverage_status"], "equivalent")
+        copied = {**name, "adapted_text": name["adapted_text"] + " А дальше «you are forced into this»."}
+        self.assertEqual(tc.coverage(copied, verdict)["structural_kind"], "english")
+        invented = {**name, "source_text": "I played a different game."}
+        self.assertEqual(tc.coverage(invented, verdict)["structural_kind"], "english")
