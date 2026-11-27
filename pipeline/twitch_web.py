@@ -28,7 +28,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
 
 from .overlay import DEFAULT_MODE, OverlayMode, clean_title, layers
-from . import analysis_plan, full_story, manual_annotations, narrative
+from . import asr_review, analysis_plan, full_story, full_story_run, manual_annotations, narrative
 from . import editorial_preferences as pref
 from .speech_integrity import source_hash
 from .story_analysis import MAX_STORY_SECONDS, library_from_trace
@@ -104,11 +104,14 @@ class Action(BaseModel):
     overlay_mode: OverlayMode | None = None
     title_settings: TitleSettings | None = None
     dubbing: bool | None = None
-    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "story-local"]
+    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "story-local", "asr-retry"]
     voices: Voices | None = None
     confirm_manual_cost: bool = False
     river_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     clips: list[ClipEdit] | None = None
+    speech_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
+    speech_index: int = Field(default=0, ge=0)
+    speech_offset: int = Field(default=0, ge=0)
 
 
 class AppearanceEdit(BaseModel):
@@ -225,6 +228,7 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
             raise media.EditError(f"Рекламная пауза должна быть внутри клипа «{clip['title']}».")
         if changed:
             peak = original.get("peak", lo)
+            clip.pop("asr_review", None)
             clip.update(turns=[], scripted=False, spoken=[], preview_key=None, ad_at=None,
                         peak=peak if lo <= peak < hi else round((lo+hi)/2, 3),
                         hook_time=lo, cameras=[])
@@ -878,6 +882,35 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             profile.merge_all(events)
             return job.update(story_map=updated, clips=clips, status="review" if clips != state["clips"] else state["status"])
 
+    def asr_issue(state, clip_id, index):
+        clip = next((c for c in state["clips"] if c["id"] == clip_id), None)
+        if clip_id and clip is None:
+            raise HTTPException(404)
+        report = (clip.get("asr_review") or {}) if clip else {}
+        intervals = (report.get("intervals", []) if clip else
+                     (state.get("story_map") or {}).get("asr_intervals", []))
+        if index >= len(intervals):
+            raise HTTPException(404)
+        return clip, report, intervals[index]
+
+    @app.get("/api/jobs/{job_id}/asr-context")
+    def asr_context(job_id: str, index: int = Query(ge=0), clip_id: str | None = None):
+        job = manager.get(job_id)
+        state = job.read()
+        clip, report, issue = asr_issue(state, clip_id, index)
+        if clip:
+            path = job.folder / clip["id"] / report["cache_name"]
+            saved = asr_review.read_cache(path)
+            offset = clip["start"]
+        else:
+            evidence = full_story_run.evidence_path(job.folder, state["story_map"])
+            saved = (editor.read_json(evidence) or {}).get("speech", [])
+            offset = 0
+        lo, hi = issue["source_start"], issue["source_end"]
+        rows = [dict(text=r["text"], start=round(offset+r["start"],3), end=round(offset+r["end"],3))
+                for r in saved or [] if offset+r["start"] < hi+3 and offset+r["end"] > lo-3][:80]
+        return {"rows": rows}
+
     @app.post("/api/jobs/{job_id}/action", dependencies=write)
     def act(job_id: str, options: Action):
         job = manager.get(job_id)
@@ -888,6 +921,14 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 return dict(state, pause_requested=job.pause_marker.exists())
             if action == "pause":
                 return manager.pause_analysis(job)
+            if action == "asr-retry":
+                _, _, issue = asr_issue(state, options.speech_clip, options.speech_index)
+                lo = issue["source_start"]+options.speech_offset*asr_review.MAX_RETRY_SECONDS
+                hi = issue["source_end"]
+                if not 0 <= lo < hi <= state["source_info"]["duration"]+.001:
+                    raise media.EditError("Интервал распознавания выходит за пределы исходника.")
+                return manager.start(job, action, changes={"asr_retry_interval": [lo, hi],
+                                                           "asr_retry_clip": options.speech_clip})
             if action == "story-local":
                 if state["status"] not in {"paused", "failed"} or state.get("operation") != "analyze" or not state.get("story_map"):
                     raise media.EditError("Сохранённая сюжетная карта пока недоступна.")

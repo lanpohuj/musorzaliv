@@ -302,7 +302,7 @@ function analysisProgress(stats) {
     + " · запросы River " + (stats.river_requests || 0)
     + " · повторы " + ((stats.transport_retries || 0) + (stats.schema_retries || 0))
     + " · таймауты " + (stats.timeouts || 0)
-    + " · сохранено " + (stats.cache_saved || 0) + ", из кеша " + (stats.cache_hit || 0) + cost;
+    + " · ответов AI сохранено " + (stats.cache_saved || 0) + ", из кеша " + (stats.cache_hit || 0) + cost;
 }
 
 function confirmAnalysis(label, run, note = analysisNote()) {
@@ -598,6 +598,75 @@ function sourcePlayback(start, stopAt = () => Infinity) {
   return { player, load, seek, time: () => loadingWindow ? target : offset + player.currentTime };
 }
 
+function speechReview(summary, intervals, clipId = null) {
+  const panel = element("section", {className: "panel"}, [
+    element("h3", {textContent: "Проверка исходной речи"}),
+    element("p", {textContent: "Подтверждено ASR " + Number(summary.confirmed_seconds || 0).toFixed(2)
+      + " с · отмечено VAD " + Number(summary.vad_seconds || 0).toFixed(2)
+      + " с · попыток ASR " + (summary.attempts || 0) + " · участков для проверки " + intervals.length}),
+  ]);
+  if (summary.segment_only)
+    panel.append(element("p", {textContent: "Сегментов с текстом и без меток отдельных слов · " + summary.segment_only}));
+  if (intervals.some(issue => ["vad_without_asr", "unconfirmed_retry"].includes(issue.reason)))
+    panel.append(element("p", {textContent: "Обнаружена возможная речь, но Whisper не смог надёжно распознать слова. "
+      + "Сюжетная карта и исходный звук доступны. Сверьте отмеченные участки перед дубляжом."}));
+  const clock = at => formatTime(at) + "." + String(Math.round(at*1000)%1000).padStart(3, "0");
+  intervals.forEach((issue, index) => {
+    const {source_start: start, source_end: end} = issue;
+    const item = element("details", {}, [
+      element("summary", {textContent: clock(start) + " – " + clock(end) + " по исходнику"}),
+    ]);
+    if (issue.message) item.append(element("p", {textContent: issue.message}));
+    for (const alternative of issue.alternatives || [])
+      item.append(element("p", {textContent: "Неподтверждённый вариант Whisper · " + alternative}));
+    const playback = sourcePlayback(start, () => end);
+    playback.player.hidden = true;
+    playback.player.addEventListener("timeupdate", () => {
+      if (playback.time() >= end) playback.player.pause();
+    });
+    const transcript = element("div");
+    const controls = element("div", {className: "controls-row"}, [
+      button("Прослушать участок", () => {
+        playback.player.hidden = false;
+        playback.load();
+        playback.seek(start, true);
+      }),
+      button("Проверить транскрипт", () => perform(async () => {
+        const query = "?index=" + index + (clipId ? "&clip_id=" + encodeURIComponent(clipId) : "");
+        const {rows} = await json(route("/asr-context" + query));
+        transcript.replaceChildren(...(rows.length ? rows.map(row => element("p", {
+          textContent: clock(row.start) + " · " + row.text,
+        })) : [element("p", {textContent: "На этом участке нет сохранённого текста ASR."})]));
+      })),
+    ]);
+    let chunk = 0;
+    const chunkCount = Math.ceil((end-start)/24);
+    if (chunkCount > 1)
+      controls.append(select("Часть для повтора", Array.from({length: chunkCount}, (_, n) =>
+        [String(n), clock(start+n*24) + " – " + clock(Math.min(end, start+(n+1)*24))]), "0", value => { chunk = Number(value); }));
+    controls.append(button("Повторить распознавание", () => perform(async (generation) => {
+      const job = await json(route("/action"), {method: "POST", json: {
+        action: "asr-retry", speech_index: index, speech_clip: clipId, speech_offset: chunk,
+      }});
+      if (generation === state.generation) {
+        apply(job, true);
+      }
+    })));
+    item.append(controls, playback.player, transcript);
+    for (const result of Object.values(state.job.asr_retry_results || {})) {
+      if (result.start < start || result.start >= end) continue;
+      item.append(element("p", {textContent: "Локальный повтор " + clock(result.start) + " – " + clock(result.end)
+        + " · попыток " + result.review.attempts + " · "
+        + ({success: "получен текст для сверки", uncertain: "осталась неопределённость",
+            no_speech_confirmed: "речь не подтверждена", retryable_failure: "ошибка распознавания"}[result.review.status])}));
+      for (const row of result.rows)
+        item.append(element("p", {textContent: clock(row.start) + " · " + row.text}));
+    }
+    panel.append(item);
+  });
+  return panel;
+}
+
 async function curate(action, args = {}, focus = null) {
   await perform(async (generation) => {
     await json(route("/curation"), { method: "POST", json: { action, clips: editedClips(), ...args } });
@@ -872,12 +941,15 @@ function storyTimeline(storyMap) {
   }
   for (const row of state.storyBest ? best : storyMap.parts) {
     const arc = row.narrative;
+    const speechIssues = (storyMap.asr_intervals || []).filter(issue =>
+      issue.source_start < row.end && issue.source_end > row.start).length;
     const needsReview = arc?.status === "NEEDS_REVIEW" && row.decision !== "approved";
     const item = element("details", {className: "panel"}, [
       element("summary", {textContent: time(row.start) + " – " + time(row.end) + " · " + row.title
         + " · " + (needsReview ? "Требует проверки" : categories[row.category])
         + (!arc && row.score != null ? " · " + row.score + "/100" : "")
-        + (row.decision ? " · " + decisions[row.decision] : "")}),
+        + (row.decision ? " · " + decisions[row.decision] : "")
+        + (speechIssues ? " · речь требует сверки" : "")}),
     ]);
     let stopAt = row.end;
     const player = sourcePlayback(row.start, () => stopAt);
@@ -1213,7 +1285,7 @@ function appearancePanel() {
 function renderClips() {
   const root = $("clips");
   const interrupted = ["paused", "failed"].includes(state.job.status)
-    && ((state.job.operation === "analyze" && (state.job.candidate_library?.length || state.job.story_map)) || state.job.manual_mode);
+    && ((state.job.operation === "analyze" && state.job.candidate_library?.length) || state.job.story_map || state.job.manual_mode);
   root.hidden = !editPhases.has(state.job.status) && !interrupted;
   if (root.hidden) return;
   const comparison = button(state.baseOrder ? "Персональный порядок" : "Сравнить с базовым порядком", () => {
@@ -1233,7 +1305,10 @@ function renderClips() {
       : personalization.changed ? "Порядок учитывает оценки на других видео (" + personalization.evidence_sources + ")."
       : "Для этой подборки получилось то же расположение, что и в базовом порядке."}));
   const library = state.job.story_map ? storyTimeline(state.job.story_map) : candidateLibrary();
-  const sections = [appearancePanel(), controls, sourceEditor(), ...(state.job.manual_mode ? [] : [library]),
+  const mapReview = state.job.story_map?.asr_summary;
+  const sections = [appearancePanel(), controls, sourceEditor(),
+    ...(mapReview ? [speechReview(mapReview, state.job.story_map.asr_intervals || [])] : []),
+    ...(state.job.manual_mode ? [] : [library]),
     element("h3", {textContent: "Подборка для экспорта"})];
   if (!state.draft.length) {
     if (state.job.story_map) {
@@ -1371,11 +1446,14 @@ function renderClips() {
         dirty();
       }));
     }
-    if (clip.scripted && clip.speech_warnings?.length) {
-      controls.append(element("p", {textContent: clip.speech_warnings.join(" ")}),
-        checkbox("Сверил речь и перевод с исходным видео", Boolean(clip.speech_reviewed),
-          (value) => { clip.speech_reviewed = value; }));
-    }
+    if (clip.asr_review)
+      controls.append(speechReview(clip.asr_review, clip.asr_review.intervals, clip.id));
+    if (clip.speech_warnings?.length)
+      controls.append(element("p", {textContent: clip.speech_warnings.join(" ")}));
+    if (clip.asr_review?.intervals.length || clip.scripted && clip.speech_warnings?.length)
+      controls.append(checkbox(clip.scripted ? "Сверил речь и перевод с исходным видео"
+        : "Прослушал спорные места и проверил полноту исходных реплик", Boolean(clip.speech_reviewed),
+        (value) => { clip.speech_reviewed = value; }));
     panel.append(summary, element("div", { className: "clip-body" }, [media, controls]));
     if (clip.scripted && clip.turns.length) {
       const lines = element("details", { className: "turn-list" }, [
@@ -1554,7 +1632,8 @@ setInterval(async () => {
     const job = await json("/jobs/" + id);
     if (!state.busy && generation === state.generation && id === state.id) {
       errorMessage();
-      apply(job);
+      const nextDraft = state.job.operation === "asr-retry" && active.has(job.status);
+      apply(job, nextDraft);
     }
   } catch (error) {
     if (generation === state.generation) errorMessage(error.message);

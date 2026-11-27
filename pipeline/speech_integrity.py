@@ -135,23 +135,6 @@ def attach_source_spans(turns, transcript, offset):
         raise EditError(f"Пропущен исходный текст на {offset + source[cursor][2]:.2f} с.")
 
 
-def check_speech_regions(regions, rows):
-    words = sorted((w["start"], w["end"]) for row in rows for w in row.get("words", []))
-    for region in regions:
-        start, end = region["start"]/16000, region["end"]/16000
-        if not any(lo < end and hi > start for lo, hi in words):
-            raise EditError(f"Обнаружена речь на {start:.2f} с клипа без слов ASR.")
-        cursor = start
-        for lo, hi in words:
-            if hi < cursor or lo > end:
-                continue
-            if lo - cursor > .65:
-                break
-            cursor = max(cursor, hi)
-        if end - cursor > .65:
-            raise EditError(f"Детектор слышит речь около {cursor:.2f} с клипа без подтверждённых слов ASR.")
-
-
 def write_json(path: Path, data) -> None:
     encoded = json.dumps(data, ensure_ascii=False, allow_nan=False)
     with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as handle:

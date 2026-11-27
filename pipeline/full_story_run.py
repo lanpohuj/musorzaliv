@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from . import analysis_plan, full_story, narrative, story_analysis, twitch_editor as editor, twitch_media as media
+from . import asr_review, analysis_plan, full_story, narrative, story_analysis, twitch_editor as editor, twitch_media as media
 from .highlight_trace import SelectionTrace
 from .river_analysis_state import RiverAnalysisStop, positive_env
 from .speech_integrity import source_hash
@@ -21,7 +21,7 @@ def _evidence(job, signature, info, progress, check):
     key = editor.stable_id(["narrative-evidence-v1", signature])
     path = job.folder / f"story-evidence-{key}.json"
     saved = editor.read_json(path)
-    if saved is not None:
+    if saved is not None and (not info["audio"] or saved.get("speech") or "asr_reviews" in saved):
         return path, saved
     source = job.source
     windows = editor.window_ranges(info["duration"])
@@ -34,20 +34,34 @@ def _evidence(job, signature, info, progress, check):
     old = editor.read_json(job.folder / f"story-evidence-{old_key}.json")
     if old is None:
         old = editor.read_json(job.folder / f"timeline-{editor.stable_id([signature, 'story-map-v1'])}.json")
-    if old is not None:
+    if old is not None and (not info["audio"] or old.get("speech")):
         aligned = story_analysis.owned_dialogue(windows, from_cache, with_words=True) if info["audio"] else []
         old["words"] = [word for row in aligned for word in row["words"]]
         editor.write_json(path, old)
         return path, old
 
+    window_rows = {}
+    reviews = []
     if info["audio"]:
+        language = "en" if job.read()["vod"] else None
+        lower = 0.
         for i, (lo, hi) in enumerate(windows):
             progress("Локальная расшифровка всей записи", i, len(windows))
             rows = from_cache(lo, hi)
-            if rows is None:
-                rows = speech.from_video(source, job.folder, True, start=lo, end=hi, language="en" if job.read()["vod"] else None)
-                editor.write_json(job.folder / f"asr-{editor.stable_id([editor.EDITOR_VERSION, signature, lo, hi])}.json", rows)
-    dialogue = story_analysis.owned_dialogue(windows, from_cache, with_words=True) if info["audio"] else []
+            upper = (hi+windows[i+1][0])/2 if i+1 < len(windows) else hi
+            if not rows:
+                rows = job._reviewed_speech(speech, job.folder, True, lo, hi, language, True,
+                                            fingerprint=signature[0], provenance=signature[1])
+                review = dict(rows.review)
+                review["intervals"] = [dict(issue, source_start=max(round(lower,3), issue["source_start"]),
+                                           source_end=min(round(upper,3), issue["source_end"]))
+                                       for issue in review["intervals"]
+                                       if issue["source_start"] < upper and issue["source_end"] > lower]
+                reviews.append(review)
+            window_rows[(lo, hi)] = rows
+            lower = upper
+    dialogue = story_analysis.owned_dialogue(windows, lambda lo, hi: window_rows.get((lo,hi)),
+                                             with_words=True) if info["audio"] else []
     progress("Карта глав, сцен и речевых переходов", 0, 1)
     try:
         chapters = story_analysis.chapters(source)
@@ -66,6 +80,8 @@ def _evidence(job, signature, info, progress, check):
             markers.append(row)
     words = [word for row in dialogue for word in row.pop("words")]
     data = dict(speech=dialogue, words=words, markers=markers, scenes=scenes, ocr=ocr, time_reference="source_video_s")
+    if reviews:
+        data["asr_reviews"] = reviews
     editor.write_json(path, data)
     return path, data
 
@@ -222,14 +238,23 @@ def run(job):
     progress("Связи реплик, общие границы и проверка выводов", 0, 1)
     genre = state.get("narrative_genre", "auto")
     source_kind = "twitch" if state["vod"] else None
-    cache_key = editor.stable_id([narrative.VERSION, signature, genre, source_kind])
+    evidence_key = [editor.stable_id(evidence)] if "asr_reviews" in evidence else []
+    cache_key = editor.stable_id([narrative.VERSION, signature, genre, source_kind, *evidence_key])
     map_path = job.folder / f"narrative-{cache_key}.json"
     story_map = editor.read_json(map_path)
     trace.record("narrative_cache", "hit" if story_map else "miss", cache_id=cache_key)
     if story_map is None:
         story_map = narrative.build(signature[0], info["duration"], evidence, genre=genre, source_kind=source_kind)
         editor.write_json(map_path, story_map)
+    previous = state.get("story_map") or {}
+    if previous.get("edits") and previous.get("source_id") == signature[0] and not state.get("story_visual"):
+        story_map = previous
     mapped_parts = len(story_map["parts"])
+    reviews = evidence.get("asr_reviews", [])
+    if reviews:
+        story_map["asr_summary"] = asr_review.summary(reviews)
+        story_map["asr_intervals"] = [issue for review in reviews for issue in asr_review.warnings(review)]
+        trace.record("asr_review", "complete", **story_map["asr_summary"])
     story_map["evidence_file"] = path.name
     trace.record("timeline", "built", parts=len(story_map["parts"]), speech_rows=len(evidence["speech"]),
                  scenes=len(evidence.get("scenes", [])))
@@ -255,6 +280,8 @@ def run(job):
     check()
     total = dict(elapsed_seconds=round(monotonic()-started), **trace.request_totals())
     stats = dict(total, river_requests=total.get("river_requests", 0), story_parts=mapped_parts)
+    if reviews:
+        stats["asr"] = story_map["asr_summary"]
     story_map["statistics"] = stats
     story_map["visual_review_limit"] = full_story.review_limit(info["duration"], state.get("analysis_quality")) if state.get("story_visual") else 0
     story_map["river_budget_usd"] = positive_env("TWITCH_RIVER_JOB_BUDGET_USD", 2.) if state.get("story_visual") else 0

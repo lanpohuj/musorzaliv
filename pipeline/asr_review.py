@@ -1,0 +1,285 @@
+"""Local ASR evidence. VAD proposes intervals, it cannot establish that words were spoken."""
+import json
+from math import isfinite
+from pathlib import Path
+import wave
+
+from .speech_integrity import tokens, write_json
+from .twitch_media import ASR_SAMPLE_RATE, EditError
+
+VERSION = "asr-review-v3"
+VAD = dict(threshold=.35, speech_pad_ms=0, min_silence_duration_ms=220, min_speech_duration_ms=150)
+MAX_RETRIES = 3
+MAX_RETRY_SECONDS = 24
+
+
+class ReviewRequired(EditError):
+    """A clip needs human verification before replacing its original speech."""
+
+
+class SpeechRows(list):
+    def __init__(self, rows, review):
+        super().__init__(rows)
+        self.review = review
+
+
+def detect(samples):
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    return [(row["start"]/ASR_SAMPLE_RATE, row["end"]/ASR_SAMPLE_RATE)
+            for row in get_speech_timestamps(samples, VadOptions(**VAD))]
+
+
+def _union(spans):
+    result = []
+    for lo, hi in sorted(spans):
+        if hi <= lo:
+            continue
+        if result and lo <= result[-1][1]:
+            result[-1] = (result[-1][0], max(hi, result[-1][1]))
+        else:
+            result.append((lo, hi))
+    return result
+
+
+def _duration(spans):
+    return round(sum(hi-lo for lo, hi in _union(spans)), 3)
+
+
+def _coverage(rows):
+    result = []
+    for row in rows:
+        words = row.get("words", [])
+        if not words:
+            result.append((row["start"], row["end"]))
+        else:
+            result.extend((w["start"], w["end"]) for w in words)
+    return _union(result)
+
+
+def _gaps(regions, rows):
+    covered = _coverage(rows)
+    for lo, hi in regions:
+        matching = [(a,b) for a,b in covered if a < hi and b > lo]
+        if not matching:
+            yield lo, hi
+            continue
+        cursor = lo
+        # Allow small ASR/VAD alignment jitter at edges. Preserve internal
+        # gaps where VAD still sees sustained activity.
+        for a,b in matching:
+            if a-cursor > (.4 if cursor == lo else .65):
+                yield cursor, a
+            cursor = max(cursor, b)
+        if hi-cursor > .4:
+            yield cursor, hi
+
+
+def _valid_rows(rows, samples):
+    length = len(samples)/ASR_SAMPLE_RATE
+    def valid(lo, hi):
+        return isfinite(lo) and isfinite(hi) and 0 <= lo < hi <= length + .04
+    result = []
+    invalid_timing = []
+    for row in rows:
+        if not tokens(row["text"]):
+            continue
+        lo, hi = row["start"], row["end"]
+        if not valid(lo, hi):
+            invalid_timing.append((0., length))
+            continue
+        hi = min(length, hi)
+        if hi <= lo:
+            invalid_timing.append((max(0., length-.04), length))
+            continue
+        if not samples[max(0, int(lo*ASR_SAMPLE_RATE)-320):round(hi*ASR_SAMPLE_RATE)+320].any():
+            continue
+        words = []
+        for word in row.get("words", []):
+            a, b = word["start"], word["end"]
+            if (valid(a, b) or 0 <= a == b <= length) and b > lo-.04 and a < hi+.04 and a < length:
+                words.append(dict(word, end=min(b, length)))
+            else:
+                invalid_timing.append((lo, hi))
+        if words and tokens(" ".join(w["word"] for w in words)) != tokens(row["text"]):
+            invalid_timing.append((lo, hi))
+            words = []
+        result.append(dict(row, end=hi, words=words))
+    return sorted(result, key=lambda row: row["start"]), invalid_timing
+
+
+def _issue(lo, hi, offset, reason):
+    return dict(source_start=round(offset+lo, 3), source_end=round(offset+hi, 3),
+                status="NEEDS_ASR_REVIEW", reason=reason)
+
+
+def failure(start, end, reason, *, attempts=0, language=None):
+    return SpeechRows([], dict(status="retryable_failure", attempts=attempts, language=language,
+                               vad_seconds=0, confirmed_seconds=0, segment_only=0,
+                               intervals=[_issue(0, end-start, start, reason)]))
+
+
+def inspect(path, start, language, vad_filter, read, *, detected_language, retry=True):
+    from faster_whisper.audio import decode_audio
+    samples = decode_audio(str(path))
+    length = len(samples)/ASR_SAMPLE_RATE
+    if not length:
+        return failure(start, start, "empty_audio", language=language)
+    regions = detect(samples)
+    attempts = 1
+    try:
+        raw = read(path, language, vad_filter=vad_filter)
+    except RuntimeError:
+        return failure(start, start+length, "recognizer_error", attempts=attempts, language=language)
+    detected = language or detected_language()
+    rows, invalid = _valid_rows(raw, samples)
+    supported = []
+    unsupported = []
+    for row in rows:
+        if any(lo-.18 < row["end"] and hi+.18 > row["start"] for lo, hi in regions):
+            supported.append(row)
+        else:
+            issue = _issue(row["start"], row["end"], start, "asr_without_vad")
+            unsupported.append(dict(issue, alternatives=[row["text"]]))
+    rows = supported
+    alternatives = []
+    if retry:
+        gaps = sorted(_gaps(regions, rows), key=lambda pair: pair[1]-pair[0], reverse=True)
+        with wave.open(str(path), "rb") as wav:
+            for index, (lo, hi) in enumerate(gaps[:MAX_RETRIES]):
+                lo_sample = max(0, int((lo-.45)*ASR_SAMPLE_RATE))
+                hi_sample = min(len(samples), int((min(hi, lo+MAX_RETRY_SECONDS)+.45)*ASR_SAMPLE_RATE))
+                shift = lo_sample/ASR_SAMPLE_RATE
+                subset = path.with_name(f"retry-{index}.wav")
+                wav.setpos(lo_sample)
+                with wave.open(str(subset), "wb") as out:
+                    out.setparams(wav.getparams())
+                    out.writeframes(wav.readframes(hi_sample-lo_sample))
+                attempts += 1
+                try:
+                    # Short bounded window, independent language detection, no further VAD removal.
+                    raw = read(subset, None, vad_filter=False)
+                except RuntimeError:
+                    alternatives.append(_issue(lo, hi, start, "retry_failed"))
+                    continue
+                extra_rows, _ = _valid_rows(raw, samples[lo_sample:hi_sample])
+                for extra in extra_rows:
+                    words = [dict(w, start=w["start"]+shift, end=w["end"]+shift) for w in extra["words"]]
+                    a, b = extra["start"]+shift, extra["end"]+shift
+                    # Do not replace a known line, accept prompt repetitions, or infer word
+                    # times from segment-only retries. Keep ambiguous text available for review.
+                    overlaps = any(r["start"] < b-.05 and r["end"] > a+.05 for r in rows)
+                    centered = lo <= (a+b)/2 <= hi
+                    if centered and _timed_retry(extra) and not overlaps:
+                        row = dict(extra, start=a, end=b, words=words)
+                        rows.append(row)
+                    elif centered and not overlaps:
+                        alternatives.append(dict(_issue(lo, hi, start, "unconfirmed_retry"),
+                                                 alternative=extra["text"]))
+    rows.sort(key=lambda row: row["start"])
+    issues = unsupported
+    for lo, hi in _gaps(regions, rows):
+        issue = _issue(lo, hi, start, "vad_without_asr")
+        for option in alternatives:
+            if option["source_start"] < issue["source_end"] and option["source_end"] > issue["source_start"]:
+                issue["reason"] = option["reason"]
+                if option.get("alternative"):
+                    issue.setdefault("alternatives", []).append(option["alternative"])
+        issues.append(issue)
+    issues.extend(_issue(lo, hi, start, "invalid_asr_timing") for lo, hi in _union(invalid))
+    return SpeechRows(rows, dict(status="uncertain" if issues else "success" if rows else "no_speech_confirmed",
+                                 attempts=attempts, language=detected,
+                                 vad_seconds=_duration(regions), confirmed_seconds=_duration(_coverage(rows)),
+                                 segment_only=sum(not row["words"] for row in rows), intervals=issues,
+                                 vad_spans=_absolute(regions, start),
+                                 confirmed_spans=_absolute(_coverage(rows), start)))
+
+
+def _timed_retry(row):
+    words = row.get("words", [])
+    return (len(words) >= 2 and tokens(" ".join(w["word"] for w in words)) == tokens(row["text"]) and
+            all(w.get("probability", 0.) >= .7 and w["end"] > w["start"] for w in words))
+
+
+def merge_verified_retry(original, retry, offset, start, end):
+    """Keep accepted lines; a retry can fill a gap but cannot erase or overwrite a line."""
+    if retry.review["status"] != "success" or end-start > MAX_RETRY_SECONDS:
+        return None
+    if not any((issue["source_start"], issue["source_end"]) == (start, end)
+               for issue in original.review["intervals"]):
+        return None
+    new = []
+    shift = start-offset
+    for row in retry:
+        lo, hi = row["start"]+shift, row["end"]+shift
+        if not any(a < hi+offset and b > lo+offset for a, b in retry.review.get("vad_spans", [])):
+            continue
+        if not _timed_retry(row) or any(r["start"] < hi and r["end"] > lo for r in original):
+            continue
+        words = [dict(w, start=w["start"]+shift, end=w["end"]+shift) for w in row["words"]]
+        new.append(dict(row, start=lo, end=hi, words=words))
+    if not new or list(_gaps([(start-offset, end-offset)], new)):
+        return None
+    issues = [issue for issue in original.review["intervals"]
+              if (issue["source_start"], issue["source_end"]) != (start, end)]
+    rows = sorted([*original, *new], key=lambda row: row["start"])
+    spans = _coverage(rows)
+    return SpeechRows(rows, dict(original.review, status="uncertain" if issues else "success", intervals=issues,
+                                 attempts=original.review["attempts"]+retry.review["attempts"],
+                                 confirmed_seconds=_duration(spans), confirmed_spans=_absolute(spans, offset)))
+
+
+def _absolute(spans, start):
+    return [(round(start+lo, 3), round(start+hi, 3)) for lo, hi in spans]
+
+
+def summary(reviews):
+    return dict(attempts=sum(r["attempts"] for r in reviews), reviewed_windows=len(reviews),
+                vad_seconds=_duration([span for r in reviews for span in r.get("vad_spans", [])]),
+                confirmed_seconds=_duration([span for r in reviews for span in r.get("confirmed_spans", [])]),
+                needs_review=sum(len(r["intervals"]) for r in reviews),
+                segment_only=sum(r.get("segment_only", 0) for r in reviews))
+
+
+def read_cache(path):
+    try:
+        saved = json.loads(path.read_text())
+        return SpeechRows(saved["rows"], saved["review"])
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return None
+
+
+def cache_identity(provenance, fingerprint, start, end):
+    return [VERSION, provenance, fingerprint, start, end, VAD, MAX_RETRIES, MAX_RETRY_SECONDS]
+
+
+def cached(path: Path, start, end, generate, *, language=None, refresh=False):
+    previous = read_cache(path)
+    if not refresh and previous is not None and previous.review["status"] != "retryable_failure":
+        return previous
+    try:
+        rows = generate()
+    except EditError:
+        rows = failure(start, end, "audio_extraction_failed")
+    if not isinstance(rows, SpeechRows):
+        # Valid external providers/test doubles may supply segment-level text.
+        rows = SpeechRows(rows, dict(status="success" if rows else "no_speech_confirmed", attempts=0,
+            vad_seconds=0., confirmed_seconds=_duration([(r["start"],r["end"]) for r in rows]),
+            intervals=[], segment_only=sum(not r.get("words") for r in rows), language=language))
+    if previous and rows.review["status"] == "retryable_failure":
+        return SpeechRows(previous, dict(rows.review, intervals=previous.review["intervals"] + rows.review["intervals"]))
+    write_json(path, dict(rows=rows, review=rows.review))
+    return rows
+
+
+def warnings(review):
+    messages = {
+        "vad_without_asr": "Возможная речь не подтверждена Whisper. Прослушайте исходник.",
+        "asr_without_vad": "Whisper предложил текст без подтверждения VAD. Это может быть тихая речь или ложное распознавание.",
+        "unconfirmed_retry": "Повторное распознавание не подтвердило слова.",
+        "retry_failed": "Локальный повтор Whisper завершился ошибкой.",
+        "invalid_asr_timing": "Часть временных меток Whisper выходит за допустимые границы.",
+        "audio_extraction_failed": "Не удалось извлечь звуковую дорожку.",
+        "recognizer_error": "Whisper не завершил распознавание.",
+        "empty_audio": "Извлечённая звуковая дорожка пуста.",
+    }
+    return [dict(r, message=messages[r["reason"]]) for r in (review or {}).get("intervals", [])]

@@ -147,13 +147,6 @@ class SpeechIntegrityTests(TestCase):
         self.assertEqual([t["source_span"]["first_token"] for t in turns], [0, 1])
         self.assertEqual([t["source_span"]["start"] for t in turns], [101, 108])
 
-    def test_uncovered_short_interjection_in_middle_triggers_review(self):
-        from pipeline.speech_integrity import check_speech_regions
-        rows = [{"words": [{"start": 0, "end": 1}, {"start": 8, "end": 9}]}]
-        regions = [{"start": 0, "end": 16000}, {"start": 64000, "end": 67840}]
-        with self.assertRaises(media.EditError):
-            check_speech_regions(regions, rows)
-
     def test_final_mix_rejects_silent_replacement(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -193,18 +186,26 @@ class SpeechIntegrityTests(TestCase):
 
     def test_local_speech_recovers_middle_without_replacing_other_lines(self):
         speech = editor.LocalSpeech()
-        rows = [dict(start=t, end=t+1, text=word, words=[dict(word=word, start=t, end=t+1)])
-                for t, word in [(0, "first"), (4, "middle"), (8, "last")]]
-        regions = [dict(start=int(r["start"]*16000), end=int(r["end"]*16000)) for r in rows]
+
+        def row(at, text):
+            return dict(start=at, end=at+1, text=text, words=[
+                dict(word=word, start=at+i*.5, end=at+(i+1)*.5, probability=.95)
+                for i, word in enumerate(text.split())
+            ])
+
+        known = [row(0, "the first"), row(8, "the last")]
+        regions = [(0, 1), (4, 5), (8, 9)]
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             source = work/"fixture.wav"
             media.ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=10", str(source))
-            with patch.object(speech, "read", side_effect=[rows[::2], rows]) as read, \
-                    patch("faster_whisper.vad.get_speech_timestamps", return_value=regions):
+            with patch.object(speech, "read", side_effect=[known, [row(.45, "the middle")]]) as read, \
+                    patch("pipeline.asr_review.detect", return_value=regions):
                 recovered = speech.from_video(source, work, True, vad_filter=False)
-            self.assertEqual([r["text"] for r in recovered], ["first", "middle", "last"])
-            self.assertEqual([c.kwargs["vad_filter"] for c in read.call_args_list], [False, True])
+            self.assertEqual([r["text"] for r in recovered], ["the first", "the middle", "the last"])
+            self.assertAlmostEqual(recovered[1]["start"], 4)
+            self.assertEqual(recovered.review["status"], "success")
+            self.assertEqual([c.kwargs["vad_filter"] for c in read.call_args_list], [False, False])
 
     def test_legacy_cache_isolated_by_input_and_model(self):
         import main

@@ -10,14 +10,17 @@ import json
 import math
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 import re
 import time
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from . import asr_review
 from .highlight_trace import record_remote, remote_observer
-from .speech_integrity import tokens, check_speech_regions, write_json, source_hash, same_spoken_tokens, same_unsubtitled_speech
+from .speech_integrity import tokens, write_json, source_hash, same_spoken_tokens, same_unsubtitled_speech
 from .twitch_media import EditError, RATE, camera_box, ffmpeg, probe, wav
 
 GEMINI_MODEL = "gemini-3.8-flash"
@@ -1041,6 +1044,7 @@ class LocalSpeech:
         self.config = config
         self.transcriber = None
         self.detected_language = None
+        self._read_lock = Lock()
 
     def _resolve_transcriber_cfg(self):
         return asr_settings(self.config)
@@ -1052,8 +1056,8 @@ class LocalSpeech:
         return self.transcriber
 
     def provenance(self, language, vad_filter):
-        engine = self._load()
-        return engine.provenance(language, vad_filter)
+        with self._read_lock:
+            return self._load().provenance(language, vad_filter)
 
     def read(self, audio: Path, language: str | None, vad_filter: bool = True) -> list[dict]:
         self._load()
@@ -1063,50 +1067,19 @@ class LocalSpeech:
             self.detected_language = detected
         return segments
 
-    def from_video(self, video: Path, work: Path, has_audio: bool, vad_filter: bool = True, *, start=0., end=None, language="en") -> list[dict]:
+    def from_video(self, video: Path, work: Path, has_audio: bool, vad_filter: bool = True, *,
+                   start=0., end=None, language="en", assess=None) -> list[dict]:
         if not has_audio:
             return []
-        path = work / "english.wav"
-        try:
+        with TemporaryDirectory(dir=work, prefix="asr-") as directory:
+            path = Path(directory) / "source.wav"
             wav(video, path, start, end)
-            rows = self.read(path, language, vad_filter=vad_filter)
-            if vad_filter:
-                return rows
-            from faster_whisper.audio import decode_audio
-            from faster_whisper.vad import VadOptions, get_speech_timestamps
-            import numpy as np
-            samples = decode_audio(str(path))
-            regions = get_speech_timestamps(samples, VadOptions(threshold=.35, speech_pad_ms=0))
-            # Whisper can repeat the preceding line across digitally silent padding.
-            # Discard a row only when its entire claimed interval contains no signal.
-            rows = [r for r in rows if np.any(samples[max(0, int(r["start"]*16000)-320):math.ceil(r["end"]*16000)+320])]
-            try:
-                check_speech_regions(regions, rows)
-            except EditError:
-                retry = self.read(path, language, vad_filter=True)
-                for extra in retry:
-                    overlaps = [r for r in rows if min(r["end"], extra["end"]) >
-                                max(r["start"], extra["start"]) + .05]
-                    if not overlaps:
-                        rows.append(extra)
-                    elif tokens(" ".join(r["text"] for r in overlaps)) != tokens(extra["text"]):
-                        for row in overlaps:
-                            row.setdefault("alternatives", []).append(extra["text"])
-                rows.sort(key=lambda r: r["start"])
-                check_speech_regions(regions, rows)
-
-            for row in rows:
-                words = row.get("words", [])
-                if not words:
-                    continue
-                for region in regions:
-                    onset = region["start"]/16000 - .05
-                    if words[0]["start"] < onset < words[0]["end"] - .04:
-                        words[0]["start"] = row["start"] = max(0., onset)
-                        break
-            return rows
-        finally:
-            path.unlink(missing_ok=True)
+            # The engine has mutable language and CUDA batching state.
+            with self._read_lock:
+                if assess or (assess is None and not vad_filter):
+                    return asr_review.inspect(path, start, language, vad_filter, self.read,
+                                              detected_language=lambda: self.detected_language)
+                return self.read(path, language, vad_filter=vad_filter)
 
 
 class FishVoices:
