@@ -8,6 +8,7 @@ from typing import Literal
 import re
 
 from .river_analysis_state import RiverAnalysisStop
+from .dub_timing import TIMING_REVIEW
 from .speech_integrity import RUSSIAN_CARDINAL_TOKENS, tokens
 from .twitch_media import EditError
 
@@ -195,7 +196,7 @@ def timing(blocks, duration):
             block["timing_status"] = "misaligned"
         elif block.get("speaker") not in {"streamer", "guest"}:
             block["timing_status"] = "unknown_speaker"
-        elif block.get("timing_status") != "tts_review":
+        elif block.get("timing_status") not in {"tts_review", TIMING_REVIEW}:
             block["timing_status"] = "ready"
     active = []
     for right in ordered(blocks):

@@ -173,8 +173,9 @@ class SpeechIntegrityTests(TestCase):
             fish, model, speech = Mock(model="tts"), Mock(model="llm"), Mock()
             fish.synthesize.return_value = raw.read_bytes()
             speech.provenance.return_value = {}
-            with self.assertRaises(media.EditError):
+            with self.assertRaises(editor.DubVerificationError) as failure:
                 editor.dub_turn(line(0, "no").model_dump(), "voice", root, fish, model, speech)
+            self.assertEqual(failure.exception.timing_status, "NEEDS_TIMING_REVIEW")
             model.shorten.assert_not_called()
             fish.synthesize.assert_called_once()
             with self.assertRaises(media.EditError):

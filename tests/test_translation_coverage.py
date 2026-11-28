@@ -67,8 +67,9 @@ class TranslationCoverageTests(unittest.TestCase):
                    lambda *args: self.fail("Verified blocks should not request more translation"))
 
     def test_trailing_response_gap_stays_missing_and_prevents_a_complete_script(self):
-        source = [dict(start=i, end=i+3, text=f"Sentence {i}.") for i in range(0, 105, 5)]
+        source = [dict(start=i, end=i+1.3, text=f"Sentence {i}.") for i in range(0, 126, 2)]
         blocks = tc.source_blocks("long", source)
+        self.assertGreater(len(blocks), 55)
         last = blocks[-1]["id"]
         recovered = []
 
@@ -86,7 +87,7 @@ class TranslationCoverageTests(unittest.TestCase):
                                  for r in batch])
 
         tc.process(blocks, [], provider)
-        clip = dict(start=0, end=105)
+        clip = dict(start=0, end=126)
         tc.publish(clip, blocks)
         self.assertEqual(recovered, [last])
         self.assertEqual(clip["translation_status"], tc.NEEDS_REVIEW)

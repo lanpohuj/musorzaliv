@@ -18,7 +18,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
-from . import asr_review
+from . import asr_review, dub_timing
 from .highlight_trace import record_remote, remote_observer
 from .speech_integrity import tokens, write_json, source_hash, same_spoken_tokens, same_unsubtitled_speech
 from .twitch_media import EditError, RATE, camera_box, ffmpeg, probe, wav
@@ -31,7 +31,7 @@ SCAN_FPS = 2
 DENSE_FPS = 6
 # Change the cache version when prompts, media parameters or response contracts change.
 EDITOR_VERSION = 4
-DUB_VERSION = 4
+DUB_VERSION = 5
 VOICE_ID = re.compile(r"[a-fA-F0-9]{32}")
 
 Nonnegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
@@ -1113,15 +1113,22 @@ class LocalSpeech:
 
 class FishVoices:
     def __init__(self):
-        from fishaudio import FishAudio
-        key = os.environ.get("FISH_API_KEY")
-        if not key:
-            raise EditError("Задайте FISH_API_KEY, чтобы выбрать голоса и синтезировать речь.")
-        self.client = FishAudio(api_key=key, timeout=90)
+        self._client = None
         self.model = os.environ.get("TWITCH_FISH_MODEL", FISH_MODEL)
 
+    @property
+    def client(self):
+        if self._client is None:
+            from fishaudio import FishAudio
+            key = os.environ.get("FISH_API_KEY")
+            if not key:
+                raise EditError("Задайте FISH_API_KEY, чтобы выбрать голоса и синтезировать речь.")
+            self._client = FishAudio(api_key=key, timeout=90)
+        return self._client
+
     def close(self):
-        self.client.close()
+        if self._client is not None:
+            self._client.close()
 
     def voices(self, query: str, page: int) -> dict:
         # Fish's public catalog and samples are queried only when the UI asks for them.
@@ -1151,9 +1158,10 @@ class FishVoices:
 
 
 class DubVerificationError(EditError):
-    def __init__(self, message, recognized=None):
+    def __init__(self, message, recognized=None, *, timing_status="tts_review"):
         super().__init__(message)
         self.recognized = recognized
+        self.timing_status = timing_status
 
 
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
@@ -1233,8 +1241,8 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
 
 def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: EditingModel,
              speech: LocalSpeech, *, available_end: float | None = None, build_captions=True,
-             raw_root: Path | None = None) -> tuple[Path, dict, list[dict]]:
-    identity = stable_id([DUB_VERSION, model.model, fish.model, voice_id, turn, available_end, speech.provenance("ru", False)])
+             raw_root: Path | None = None, source_speech_seconds: float = 0.) -> tuple[Path, dict, list[dict]]:
+    identity = stable_id([DUB_VERSION, fish.model, voice_id, turn, available_end, source_speech_seconds, speech.provenance("ru", False)])
     target = work / f"{identity}.wav"
     meta = work / f"{identity}.json"
     previous = read_json(meta)
@@ -1253,7 +1261,6 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     raw = raw_root / f"{raw_key}.wav"
     trimmed = work / f"{identity}.trimmed.wav"
     tmp = work / f"{identity}.partial.wav"
-    trim_edge = "silenceremove=start_periods=1:start_duration=0.018:start_threshold=-48dB:start_silence=0.035"
     try:
         if not raw.is_file():
             pending = raw.with_suffix(".partial")
@@ -1273,36 +1280,45 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 pending.replace(raw)
             finally:
                 pending.unlink(missing_ok=True)
-        ffmpeg("-i", str(raw), "-af", f"{trim_edge},areverse,{trim_edge},areverse",
-               "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(trimmed))
-        raw_length = probe(trimmed, require_video=False).duration
+        ffmpeg("-i", str(raw), "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(trimmed))
+        raw_length = dub_timing.trim_digital_silence(trimmed)
+        if not raw_length:
+            raise DubVerificationError("Fish Audio вернул тишину.")
         if available_end is not None and raw_length > limit:
-            limit += min(max(0, available_end - turn["end"]), 1.0, raw_length - limit)
-        if raw_length <= (limit - .008) * 1.32:
-            tempo = max(1.0, raw_length / max(0.04, limit - 0.008))
-            ffmpeg("-i", str(trimmed), "-af", f"atempo={tempo:.6f},loudnorm=I=-17:TP=-2:LRA=9",
-                   "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(tmp))
-            length = probe(tmp, require_video=False).duration
-            if limit < length <= limit + 0.015:
-                ffmpeg("-i", str(tmp), "-af", f"atrim=end_sample={math.floor(limit*RATE)}",
-                       "-c:a", "pcm_s16le", str(target))
-            elif length <= limit:
-                tmp.replace(target)
-            if length <= limit + 0.015:
-                actual = probe(target, require_video=False).duration
-                heard, cues, alternate_asr = verified_dub_words(target, result, actual, speech, build_captions)
-                if alternate_asr:
-                    result["tts_verification_asr"] = alternate_asr
-                if any(w.get("shared_boundary") for row in heard for w in row["words"]):
-                    result["tts_phrase_anchors"] = True
-                result["heard_words"] = [{"word": w["word"], "start": float(w["start"]),
-                                          "end": min(float(w["end"]), actual)}
-                                         for row in heard for w in row["words"] if tokens(w["word"])]
-                result["end"] = max(result["end"], result["start"] + actual)
-                result.update(voice_id=voice_id, tts_seconds=actual, tempo=tempo, tts_model=fish.model)
-                write_json(meta, {"turn": result, "wav_sha256": source_hash(target)})
-                return target, result, cues
-        raise DubVerificationError("Дубляж не помещается в одну из реплик. Сократите её или расширьте интервал.")
+            limit += min(max(0., available_end - turn["end"]), 1., raw_length - limit)
+        usable = max(0.04, limit - .035)
+        desired = min(usable, source_speech_seconds * .92)
+        tempo = raw_length / usable if raw_length > limit else max(dub_timing.MIN_TEMPO, min(1., raw_length / max(.04, desired)))
+        if tempo > dub_timing.MAX_TEMPO:
+            raise DubVerificationError("Дубляж не помещается. Расширьте интервал или подтвердите более компактный перевод.",
+                                       timing_status=dub_timing.TIMING_REVIEW)
+        filters = ["loudnorm=I=-17:TP=-2:LRA=9"]
+        if tempo != 1:
+            # Preserve the WSOLA analysis window beyond the last phoneme.
+            filters[:0] = ["apad=pad_dur=0.045", f"atempo={tempo:.6f}"]
+        ffmpeg("-i", str(trimmed), "-af", ",".join(filters),
+               "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(tmp))
+        actual = dub_timing.trim_digital_silence(tmp)
+        if not 0 < actual <= limit:
+            raise DubVerificationError("Проверенная звуковая фраза не помещается целиком. Расширьте интервал.",
+                                       timing_status=dub_timing.TIMING_REVIEW)
+        heard, cues, alternate_asr = verified_dub_words(tmp, result, actual, speech, build_captions)
+        heard, pauses = dub_timing.redistribute_pauses(tmp, heard, desired-actual) if desired-actual >= .06 else (heard, [])
+        if pauses:
+            actual = probe(tmp, require_video=False).duration
+            cues = captions_for_turn(result, heard, actual, build=build_captions)
+        if alternate_asr:
+            result["tts_verification_asr"] = alternate_asr
+        if any(w.get("shared_boundary") for row in heard for w in row["words"]):
+            result["tts_phrase_anchors"] = True
+        result["heard_words"] = [{"word": w["word"], "start": float(w["start"]),
+                                  "end": min(float(w["end"]), actual)}
+                                 for row in heard for w in row["words"] if tokens(w["word"])]
+        result.update(end=result["start"]+actual, tts_seconds=actual, raw_tts_seconds=raw_length,
+                      tempo=tempo, tts_model=fish.model, redistributed_pauses=pauses)
+        tmp.replace(target)
+        write_json(meta, {"turn": result, "wav_sha256": source_hash(target)})
+        return target, result, cues
     finally:
         trimmed.unlink(missing_ok=True)
         tmp.unlink(missing_ok=True)

@@ -123,6 +123,7 @@ class Action(BaseModel):
     speech_index: int = Field(default=0, ge=0)
     speech_offset: int = Field(default=0, ge=0)
     translation_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
+    preview_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
 
 
 class AppearanceEdit(BaseModel):
@@ -212,7 +213,7 @@ def curated_clip(state, start, end, title, proposal=None):
     return clip
 
 
-def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
+def edited_clips(state: dict, edits: list[ClipEdit], action: str, *, preview_clip=None) -> list[dict]:
     originals = state["clips"]
     by_id = {edit.id: edit for edit in edits}
     if len(edits) != len(originals) or set(by_id) != {clip["id"] for clip in originals}:
@@ -282,14 +283,13 @@ def edited_clips(state: dict, edits: list[ClipEdit], action: str) -> list[dict]:
         if changed or edit.selected != original.get("selected") or clip.get("overlay_title") != original.get("overlay_title"):
             clip["curated"] = True
         result.append(clip)
-    selected = [clip for clip in result if clip["selected"]]
+    selected = [clip for clip in result if (clip["id"] == preview_clip if preview_clip else clip["selected"])]
+    if preview_clip and not selected:
+        raise media.EditError("Клип для пересборки не найден.")
     if not selected and action != "save":
         raise media.EditError("Выберите хотя бы один клип.")
-    if action == "preview" and state.get("dubbing", True):
-        unfinished = [clip for clip in selected if not clip["scripted"]]
-        if unfinished and (len(unfinished) == len(selected) or
-                           any(clip.get("translation_status") != coverage.NEEDS_REVIEW for clip in unfinished)):
-            raise media.EditError("Сначала подготовьте перевод для выбранных клипов и новых границ.")
+    if action == "preview" and state.get("dubbing", True) and not any(c.get("scripted") for c in selected):
+        raise media.EditError("Сначала подготовьте перевод для выбранных клипов и новых границ.")
     return result
 
 
@@ -1009,7 +1009,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if action in {"script", "preview"}:
                 if options.clips is None:
                     raise media.EditError("Выберите клипы в списке.")
-                changes["clips"] = edited_clips({**state, **changes}, options.clips, action)
+                changes["clips"] = edited_clips({**state, **changes}, options.clips, action,
+                                               preview_clip=options.preview_clip if action == "preview" else None)
                 if action == "script":
                     if options.translation_clip and not any(
                             c["id"] == options.translation_clip for c in changes["clips"]):
@@ -1022,16 +1023,17 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                                 if block["coverage_status"] in {"missing", "suspected", coverage.PENDING_REVIEW}:
                                     block.pop("missing_repair_attempted", None)
                                     block.pop("repair_attempted", None)
+                if action == "preview":
+                    changes["preview_focus"] = options.preview_clip
                 needs_voice = action == "preview" and dubbing and any(
-                    clip["selected"] and clip["turns"] and not clip.get("dub_original")
+                    (clip["id"] == options.preview_clip or not options.preview_clip and clip["selected"])
+                    and clip["turns"] and not clip.get("dub_original")
                     and clip.get("translation_status") != coverage.NEEDS_REVIEW for clip in changes["clips"])
                 if needs_voice:
                     if options.voices and any(options.voices.model_dump().values()):
                         changes["voices"] = options.voices.checked()
                     if not (changes.get("voices") or state.get("voices")):
                         raise media.EditError("Выберите голоса для стримера и собеседников.")
-                    if not os.environ.get("FISH_API_KEY"):
-                        raise media.EditError("Задайте FISH_API_KEY и перезапустите приложение.")
             result = manager.start(job, action, changes=changes, river_confirmation=options.river_confirmation)
             if "clips" in changes and changes["clips"] != state["clips"]:
                 record_feedback_changes(profile, job, state, changes["clips"])
@@ -1178,7 +1180,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     def open_folder(job_id: str):
         job = manager.get(job_id)
         state = job.read()
-        partial = state["status"] == "failed" and state.get("manual_mode") and state.get("files")
+        partial = state["status"] in {"review", "failed"} and state.get("files")
         if (state["status"] != "done" and not partial) or not job.output.is_dir():
             raise media.EditError("Папка экспорта ещё недоступна.")
         if sys.platform == "darwin":

@@ -551,10 +551,7 @@ def voice_track(parts: list[dict], total: float, target: Path) -> None:
         audio_samples = len(audio) // 2
         slot_samples = stop - start
         if audio_samples > slot_samples:
-            if audio_samples - slot_samples <= 96:
-                audio = audio[:slot_samples * 2]
-            else:
-                raise EditError("Русская реплика не помещается. Сократите текст и повторите предпросмотр.")
+            raise EditError("Русская реплика целиком не помещается в выделенный интервал.")
         timeline[start * 2:start * 2 + len(audio)] = audio
         previous_end = stop
     with wave.open(str(target), "wb") as output:
@@ -689,7 +686,7 @@ def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
 def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target: Path,
            *, voice: Path | None = None, cues: list[dict] | None = None, ad: Path | None = None,
            ad_info: Media | None = None, preview: bool = False, title="", title_settings=None, preserve_frame=False,
-           appearance=None, timed_words=(), frame_at=None) -> float:
+           appearance=None, timed_words=(), frame_at=None, dialogue=None) -> float:
     work.mkdir(parents=True, exist_ok=True)
     size = (540, 960) if preview else (1080, 1920)
     width, height = size
@@ -751,13 +748,14 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     graph.append(f"{source_audio}{sound},apad,atrim=end_sample={span}[original]")
     if voice:
         turns = clip.get("turns") or []
-        turn_intervals = [(t["start"], t["end"]) for t in turns if t.get("russian")]
+        turn_intervals = (dialogue["source_speech"] if dialogue is not None else
+                          [(t["start"], t["end"]) for t in turns if t.get("russian")])
         duck_expr = build_ducking_volume_expr(turn_intervals, base_vol=0.78, duck_vol=0.16, fade=0.10)
         graph.extend([
             f"[1:a]{sound},asplit=2[key][dub]",
             f"[original]volume=eval=frame:volume='{duck_expr}'[quiet]",
             "[quiet][key]sidechaincompress=threshold=0.015:ratio=16:attack=15:release=320[duck]",
-            "[duck][dub]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.93:level=0:latency=1[mix]",
+            "[duck][dub]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.93:level=0:latency=1[mix]",
         ])
     else:
         graph.append("[original]anull[mix]")
@@ -786,7 +784,9 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         ])
         v, a = "edit", "aedit"
     v = add_overlay(v)
-    graph.append(f"[{a}]apad,atrim=end_sample={(total+ad_frames)*SAMPLES_PER_FRAME}[outaudio]")
+    # Rebase concatenated audio on its sample clock after ad resampling.
+    audio_clock = ",asetpts=N/SR/TB" if split is not None else ""
+    graph.append(f"[{a}]apad,atrim=end_sample={(total+ad_frames)*SAMPLES_PER_FRAME}{audio_clock}[outaudio]")
     duration = seconds + ad_frames / FPS
     if frame_at is not None:
         point = min(total+ad_frames-1, max(0, frames(frame_at)))
@@ -797,9 +797,11 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     tmp = target.with_name(target.stem + ".partial.mp4")
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
+        # The graph already limits both streams. An output frame quota can end
+        # encoding while the audio encoder still has speech to consume.
         ffmpeg(*inputs, "-filter_complex_threads", "2", "-filter_complex", ";".join(graph),
                "-map", f"[{v}]", "-map", "[outaudio]", "-r", str(FPS),
-               "-frames:v", str(total + ad_frames), "-c:v", "libx264", "-threads", "3",
+               "-c:v", "libx264", "-threads", "3",
                "-preset", "veryfast" if preview else "fast", "-crf", "24" if preview else "17", "-pix_fmt", "yuv420p",
                "-c:a", "aac", "-b:a", "160k", "-ar", str(RATE), "-ac", "2",
                "-movflags", "+faststart", str(tmp), timeout=max(420, duration * 4), cwd=work)

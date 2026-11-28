@@ -322,24 +322,25 @@ function confirmAnalysis(label, run, note = analysisNote()) {
   confirm.focus();
 }
 
-function action(name, confirmed = false, riverConfirmation = null, translationClip = null) {
+function action(name, confirmed = false, riverConfirmation = null, translationClip = null, previewClip = null) {
   const pending = state.job?.river_uncertain;
   if (!confirmed && pending && ["analyze", "retry", "script", "preview"].includes(name)) {
-    confirmAnalysis("Повторить запрос River", () => action(name, true, pending.token, translationClip),
+    confirmAnalysis("Повторить запрос River", () => action(name, true, pending.token, translationClip, previewClip),
       "River мог списать средства за потерянный ответ. Повтор этой проверки может быть оплачен отдельно. "
       + "Сохранённые результаты будут взяты из кеша, затем Studio продолжит оставшиеся этапы. "
       + analysisNote());
     return;
   }
   const stage = name === "retry" ? state.job?.operation : name;
-  if (!confirmed && (stage === "script" || state.job?.manual_mode && stage === "preview")) {
-    const chosen = state.draft.filter(clip => translationClip ? clip.id === translationClip : clip.selected);
+  if (!confirmed && (stage === "script" || stage === "preview" && ($("dubbing").checked || state.job?.manual_mode))) {
+    const focused = translationClip || previewClip;
+    const chosen = state.draft.filter(clip => focused ? clip.id === focused : clip.selected);
     const seconds = chosen.reduce((total, clip) => total + clip.end-clip.start, 0);
     const words = chosen.reduce((total, clip) => total + (clip.local_asr?.words || 0), 0);
     const note = stage === "script"
       ? `Перевод и сверка · ${chosen.length} эпизодов, ${Math.round(seconds)} с, ${words || "ожидается"} слов. Провайдер может списать средства за новые запросы. Готовые блоки берутся из кеша.`
       : $("dubbing-cost").textContent + " · При необходимости новые заголовки готовит River.";
-    confirmAnalysis("Подтвердить смету и начать", () => action(name, true, riverConfirmation, translationClip), note);
+    confirmAnalysis("Подтвердить смету и начать", () => action(name, true, riverConfirmation, translationClip, previewClip), note);
     return;
   }
   if (!confirmed && ["analyze", "more"].includes(name)) {
@@ -353,6 +354,7 @@ function action(name, confirmed = false, riverConfirmation = null, translationCl
       action: name,
       river_confirmation: riverConfirmation,
       translation_clip: translationClip,
+      preview_clip: previewClip,
       confirm_manual_cost: confirmed,
       analysis_quality: $("analysis-quality").value,
       analysis_mode: $("analysis-mode").value,
@@ -466,6 +468,9 @@ function renderActions() {
   if (["done", "preview", "scripted"].includes(job.status) && job.clips.some(clip => clip.preview_key))
     add("Пересобрать оформление локально", "restyle", "secondary");
   if (job.status === "preview" && !job.previewDirty && !job.appearance_stale) add("Экспортировать клипы", "export", "primary");
+  if (job.status === "review" && !job.previewDirty && $("dubbing").checked &&
+      job.clips.some(clip => clip.selected && clip.preview_key && (clip.dub_original || clip.dub_status === "ready" || clip.dub_status === "audition")))
+    add("Экспортировать готовые клипы", "export", "secondary");
   if (!job.manual_mode && ["review", "scripted", "preview", "done"].includes(job.status))
     panel.append(button("Повторить поиск в новой задаче", () =>
       confirmAnalysis("Запустить повторный поиск", () => perform(async () =>
@@ -484,7 +489,7 @@ function renderActions() {
     if (job.source_error?.retryable !== false)
       add(job.operation === "analyze" ? "Продолжить анализ" : "Повторить этап", "retry", "primary");
   }
-  if (job.status === "done" || job.status === "failed" && job.manual_mode && job.files?.length) {
+  if (job.status === "done" || ["review", "failed"].includes(job.status) && job.files?.length) {
     panel.append(button("Открыть папку", () => perform(() => json(route("/open"), { method: "POST" })),
       job.status === "done" ? "primary" : "secondary"));
   }
@@ -1314,7 +1319,7 @@ function translationReview(clip) {
     row.append(
       element("p", {textContent: (clip.start + block.source_start).toFixed(3) + " – "
         + (clip.start + block.source_end).toFixed(3) + " с · "
-        + status[block.coverage_status] + " · " + status[block.timing_status]}),
+        + status[block.coverage_status] + " · " + (block.timing_status === "NEEDS_TIMING_REVIEW" ? "нужно проверить время" : status[block.timing_status])}),
       element("p", {className: "turn-source", textContent: block.source_text}),
       element("label", {}, ["Текст для озвучки", text]),
       element("label", {}, [ok, " Сверил смысл с английским оригиналом"]),
@@ -1336,6 +1341,7 @@ function translationReview(clip) {
   list.append(element("div", {className: "controls-row"}, [
     button("Сохранить сверку", () => curate("save", {}, episodeKey(clip))),
     button("Перепроверить перевод этого клипа", () => action("script", false, null, clip.id)),
+    ...(clip.scripted ? [button("Пересобрать дубляж этого клипа", () => action("preview", false, null, null, clip.id))] : []),
   ]));
   return list;
 }
@@ -1508,6 +1514,9 @@ function renderClips() {
     }
     if (clip.asr_review)
       controls.append(speechReview(clip.asr_review, clip.asr_review.intervals, clip.id));
+    if (clip.dub_gaps?.length)
+      controls.append(element("p", {textContent: "Прослушайте паузы дубляжа на фоне исходной речи · от начала клипа: "
+        + clip.dub_gaps.map(([start, end]) => start.toFixed(2) + "–" + end.toFixed(2) + " с").join(", ")}));
     if (clip.speech_warnings?.length)
       controls.append(element("p", {textContent: clip.speech_warnings.join(" ")}));
     if (clip.asr_review?.intervals.length || clip.scripted && clip.speech_warnings?.length)
