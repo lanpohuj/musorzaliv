@@ -2184,12 +2184,18 @@ class Jobs:
                                        **({"dubbing": dubbing} if dubbing is not None else {})})
         return job
 
-    def rescan(self, original: Job, *, mode=None, narrative_genre=None) -> dict:
+    def rescan(self, original: Job, *, mode=None, narrative_genre=None, automatic=False) -> dict:
         with self.lock:
             state = original.read()
-            if state.get("manual_mode") or state["status"] not in {"review", "scripted", "preview", "done"} or original.id in self.uploading:
+            completed = {"source_ready", "review", "scripted", "preview", "done"} if automatic else {"review", "scripted", "preview", "done"}
+            if (state.get("manual_mode") and not automatic or state["status"] not in completed
+                    or original.id in self.uploading):
                 raise media.EditError("Дождитесь завершения текущего этапа.")
-            suffix = " · сюжетная карта" if mode == "stories" else " · новый отбор"
+            if not state.get("source_info") or not state.get("source") or not original.source.is_file():
+                raise media.EditError("Исходное видео недоступно.")
+            if automatic:
+                mode = mode or (state.get("analysis_mode") if state.get("analysis_mode") in {"stories", "highlights"} else "stories")
+            suffix = " · Автомонтаж" if automatic else " · сюжетная карта" if mode == "stories" else " · новый отбор"
             child = self.create("", (state["label"] + suffix)[:180],
                                 overlay_mode=state.get("overlay_mode", "subtitles_only"), dubbing=state.get("dubbing"))
             try:
@@ -2206,6 +2212,9 @@ class Jobs:
                     names.extend(original.folder.glob("timeline-*.json"))
                     names.extend(original.folder.glob("story-evidence-*.json"))
                     names.extend(original.folder.glob("narrative-*.json"))
+                ad = state.get("ad") if automatic else None
+                if ad:
+                    names.append(original.folder / ad["file"])
                 for path in names:
                     (child.folder / path.name).hardlink_to(path)
                 child.update(source=original.source.name, source_info=state["source_info"],
@@ -2217,6 +2226,9 @@ class Jobs:
                 changes = dict(analysis_mode=mode, story_visual=False) if mode else {}
                 if mode == "stories":
                     changes["narrative_genre"] = narrative_genre or state.get("narrative_genre", "auto")
+                if automatic:
+                    return child.update(**changes, automatic_mode=mode, appearance=state.get("appearance"),
+                                        ad=ad, source_url=state.get("youtube_url") or state.get("source_url"))
                 return self.start(child, "analyze", changes=changes)
             except Exception:
                 shutil.rmtree(child.folder)

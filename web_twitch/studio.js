@@ -87,6 +87,7 @@ async function catalogStatus() {
   })));
   const presets = await json("/appearance/presets");
   $("new-preset").replaceChildren(...Object.keys(presets).map(name => new Option(name, name)));
+  if (presets["TikTok Yellow Bold"]) $("new-preset").value = "TikTok Yellow Bold";
   renderJobs();
 }
 
@@ -137,7 +138,7 @@ function apply(job, keepDraft = false) {
   }
   const voices = same && keepDraft ? getVoices() : job.voices || {};
   if (!same) {
-    $("advanced-editor").open = !job.automatic_mode;
+    $("advanced-editor").open = false;
     state.baseOrder = false;
     state.savedOnly = false;
     state.storyBest = false;
@@ -216,6 +217,17 @@ function apply(job, keepDraft = false) {
   if (job.files?.length) {
     $("folder").textContent = job.output;
     $("files").replaceChildren(...job.files.map((file) => element("li", { textContent: file })));
+  }
+  const map = $("story-overview");
+  const parts = job.automatic_mode && job.auto_stage === "finished" ? job.story_map?.parts : null;
+  map.hidden = !parts?.length;
+  if (!same) map.open = false;
+  if (!map.hidden) {
+    map.querySelector("summary").textContent = "Сюжетная карта · " + parts.length;
+    map.querySelector("ol").replaceChildren(...parts.map(part => element("li", {
+      textContent: formatTime(part.start) + "–" + formatTime(part.end) + " · " + part.title
+        + (part.category === "recommended" ? " · рекомендован" : ""),
+    })));
   }
 }
 
@@ -420,9 +432,12 @@ function manualActions(panel) {
 
 function renderActions() {
   const job = state.job;
-  const panel = $("actions");
+  const primary = $("actions");
+  const advanced = $("advanced-actions");
+  let panel = primary;
   state.actionSignature = actionSignature();
-  panel.replaceChildren();
+  primary.replaceChildren();
+  advanced.replaceChildren();
   const add = (label, name, style) => panel.append(button(label, () => action(name), style));
   if (job.automatic_mode && job.auto_stage !== "finished" && job.source_info && ["review", "source_ready", "failed", "paused"].includes(job.status)) {
     if (job.automatic_mode === "manual" && !job.clips?.length) {
@@ -454,8 +469,17 @@ function renderActions() {
   if (job.auto_stage === "finished") {
     for (const issue of job.auto_issues || []) panel.append(element("p", {textContent: issue.title + " · " + issue.reason}));
     if (job.files?.length) panel.append(button("Открыть готовые MP4", () => perform(() => json(route("/open"), {method:"POST"}))));
-    if (!$("advanced-editor").open) return;
+  } else if (!job.automatic_mode && job.source_info && ["source_ready", "review", "scripted", "preview", "done"].includes(job.status)) {
+    primary.append(button("Создать нарезки из этого видео", () => perform(async () => {
+      apply(await json(route("/rescan?automatic=true"), {method:"POST"}));
+    }), "primary"));
+    if (job.files?.length) primary.append(button("Открыть готовые MP4", () => perform(() => json(route("/open"), {method:"POST"}))));
+  } else if (job.status === "watching") {
+    primary.append(button("Завершить наблюдение", () =>
+      perform(async () => apply(await json(route("/stop-live"), {method:"POST"})))));
   }
+  if (!$("advanced-editor").open && !["analyzing", "paused", "failed", "created", "live_done"].includes(job.status)) return;
+  if ($("advanced-editor").open) panel = advanced;
   for (const [id, batch] of Object.entries(job.batches_stats || {})) {
     if (!batch.highlight_trace) continue;
     const link = document.createElement("a");
@@ -473,8 +497,6 @@ function renderActions() {
     link.textContent = "Скачать журнал отбора";
     panel.append(link);
   }
-  if (job.status === "watching") panel.append(button("Завершить наблюдение", () =>
-    perform(async () => apply(await json(route("/stop-live"), {method: "POST"})))));
   for (const [i, id] of (job.batches || []).entries())
     panel.append(button("Подборка " + (i+1), () => openJob(id)));
   if (job.status === "analyzing") {
@@ -1745,8 +1767,10 @@ $("preferences-import").addEventListener("change", event => {
 });
 
 catalogStatus().then(() => {
-  const previous = new URLSearchParams(location.search).get("job") || localStorage.getItem("twitch-job");
-  if (previous && state.jobs.some((job) => job.id === previous)) openJob(previous);
+  const requested = new URLSearchParams(location.search).get("job");
+  const running = state.jobs.find(job => job.id === localStorage.getItem("twitch-job") && active.has(job.status));
+  if (requested && state.jobs.some(job => job.id === requested)) openJob(requested);
+  else if (running) openJob(running.id);
 }).catch((error) => errorMessage(error.message));
 
 let polling = false;

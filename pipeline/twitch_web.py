@@ -491,10 +491,11 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         return manager.start(job, "load") if options.url.strip() else job.read()
 
     @app.post("/api/jobs/{job_id}/rescan", dependencies=write)
-    def rescan(job_id: str, mode: full_story.Mode | None = None, genre: narrative.Genre | None = None):
-        if mode != "stories" and not editor.analysis_config()[2]:
+    def rescan(job_id: str, mode: full_story.Mode | None = None, genre: narrative.Genre | None = None,
+               automatic: bool = False):
+        if not automatic and mode != "stories" and not editor.analysis_config()[2]:
             raise media.EditError("Для анализа настройте провайдера.")
-        return manager.rescan(manager.get(job_id), mode=mode, narrative_genre=genre)
+        return manager.rescan(manager.get(job_id), mode=mode, narrative_genre=genre, automatic=automatic)
 
     @app.post("/api/jobs/{job_id}/stop-live", dependencies=write)
     def stop_live(job_id: str):

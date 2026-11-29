@@ -14,6 +14,33 @@ from pipeline.twitch_workflow import Jobs
 
 
 class StudioStartupTests(unittest.TestCase):
+    def test_saved_source_can_start_an_automatic_copy_without_running_analysis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = Jobs(root/"jobs", root/"out")
+            original = self.fixture(manager, "Legacy")
+            original.update(status="review", analysis_mode="stories", overlay_mode="title_only",
+                            appearance={"video": {"zoom": 1.2}}, clips=[{"id": "old"}])
+            original.source.write_bytes(b"saved-media")
+            (original.folder/"asr-test.json").write_text("[]")
+            previous = original.record.read_bytes()
+            with (patch.object(manager, "start", side_effect=AssertionError("Paid stage started")),
+                  TestClient(create_app(manager), base_url="http://localhost") as client):
+                headers = {"x-twitch-token": client.get("/api/status").json()["token"]}
+                result = client.post(f"/api/jobs/{original.id}/rescan?automatic=true", headers=headers)
+                self.assertEqual(result.status_code, 200, result.text)
+                state = result.json()
+                self.assertNotEqual(state["id"], original.id)
+                self.assertEqual(state["automatic_mode"], "stories")
+                self.assertEqual(state["status"], "source_ready")
+                self.assertEqual(state["clips"], [])
+                self.assertEqual(state["overlay_mode"], "title_only")
+                self.assertEqual(state["appearance"], {"video": {"zoom": 1.2}})
+                copy = manager.get(state["id"])
+                self.assertEqual(copy.source.read_bytes(), b"saved-media")
+                self.assertEqual((copy.folder/"asr-test.json").read_text(), "[]")
+                self.assertEqual(original.record.read_bytes(), previous)
+
     def fixture(self, manager, name):
         job = manager.create("", name, dubbing=False)
         job.update(status="source_ready", source="source.mp4",

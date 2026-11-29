@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>MUSORZALIV Studio</title>
   <link rel="stylesheet" href="/ui/studio.css">
-  <script src="/ui/studio.js" defer></script>
+  <script src="/ui/studio.js?v=automatic-entry" defer></script>
 </head>
 <body>
   <header class="masthead">
@@ -39,9 +39,7 @@
       </section>
       <section id="start">
         <div class="intro">
-          <div class="eyebrow">Twitch Studio</div>
-          <h1>Нарезки со стрима</h1>
-          <p>Отбери игровые моменты, добавь русский дубляж и собери вертикальные клипы.</p>
+          <h1>Создать нарезки</h1>
         </div>
         <section class="panel source-panel">
           <h2>Исходное видео</h2>
@@ -50,8 +48,8 @@
           <label for="new-overlay">Оформление клипов</label>
           <select id="new-overlay">
               <option value="subtitles_only">Только субтитры</option>
-              <option value="subtitles_and_title" selected>Субтитры + заголовок</option>
-              <option value="title_only">Только заголовок</option>
+              <option value="subtitles_and_title">Заголовок + субтитры</option>
+              <option value="title_only" selected>Только заголовок</option>
             </select>
           <label for="new-preset">Пресет оформления</label>
           <select id="new-preset"><option>TikTok Yellow Bold</option></select>
@@ -63,7 +61,6 @@
               <button class="button primary" type="submit">Создать нарезки</button>
             </div>
           </form>
-          <p class="muted">Ссылка на канал запускает запись и анализ текущего эфира до остановки.</p>
           <div class="file-row">
             <label class="button secondary file-button" for="local">Выбрать файл</label>
             <input class="visually-hidden" id="local" type="file" accept=".mp4,.mov,.mkv,.webm,.m4v">
@@ -83,6 +80,7 @@
           <progress max="1"></progress>
         </div>
         <details id="advanced-editor"><summary>Дополнительный редактор</summary>
+        <div class="project-actions" id="advanced-actions"></div>
         <section class="setup-grid" id="setup" hidden>
           <div class="panel" id="source-card">
             <h2>Запись</h2>
@@ -150,6 +148,7 @@
         <section id="clips" class="clip-list" aria-label="Подобранные фрагменты" hidden></section>
         </details>
         <section id="exports" class="panel" hidden><h2>Готовые файлы</h2><p id="folder" class="muted"></p><ul id="files"></ul></section>
+        <details id="story-overview" class="panel" hidden><summary></summary><ol></ol></details>
       </section>
     </main>
   </div>
