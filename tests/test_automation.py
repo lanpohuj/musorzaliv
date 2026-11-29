@@ -277,27 +277,23 @@ class RecoveryTests(unittest.TestCase):
                   TestClient(create_app(manager), base_url="http://localhost") as client):
                 headers = {"X-Twitch-Token": client.get("/api/status").json()["token"]}
                 response = client.post("/api/jobs", headers=headers, json=dict(
-                    label="fixture", automatic_mode="highlights", overlay_mode="title_only", dubbing=False))
+                    label="fixture", automatic_mode="highlights", start_when_ready=True,
+                    overlay_mode="title_only", dubbing=False))
                 self.assertEqual(response.status_code, 200, response.text)
                 path = "/api/jobs/" + response.json()["id"]
                 uploaded = client.put(path + "/asset/source?name=fixture.mp4", content=source.read_bytes(),
                                       headers={**headers, "Content-Type": "application/octet-stream"})
                 self.assertEqual(uploaded.status_code, 200, uploaded.text)
 
-                def until_finished(busy):
-                    for _ in range(250):
-                        state = client.get(path).json()
-                        if state["status"] != busy:
-                            return state
-                        time.sleep(.05)
-                    self.fail("Job did not advance from " + busy)
-
-                self.assertEqual(until_finished("loading")["status"], "source_ready")
-                started = client.post(path + "/action", headers=headers, json=dict(
-                    action="automatic", confirm_manual_cost=True, budget_usd=0))
-                self.assertEqual(started.status_code, 200, started.text)
-                state = until_finished("automating")
+                for _ in range(250):
+                    state = client.get(path).json()
+                    if state["status"] in {"done", "failed", "paused"}:
+                        break
+                    if state["status"] == "source_ready" and not state.get("start_when_ready"):
+                        self.fail("The submitted job stopped at source preparation.")
+                    time.sleep(.05)
                 self.assertEqual(state["status"], "done", state.get("error"))
+                self.assertIsNone(state["budget_usd"])
                 self.assertEqual(len(state["files"]), 1)
                 report_path = (Path(state["output"]) / state["files"][0]).with_suffix(".sync.json")
                 report = __import__("json").loads(report_path.read_text())

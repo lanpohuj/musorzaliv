@@ -57,6 +57,7 @@ class TitleSettings(BaseModel):
 
 class NewJob(BaseModel):
     automatic_mode: Literal["stories", "highlights", "manual"] | None = None
+    start_when_ready: bool = False
     preset: str = Field(default="TikTok Yellow Bold", max_length=70)
     overlay_mode: OverlayMode = DEFAULT_MODE
     dubbing: bool = False
@@ -487,6 +488,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if not appearance:
                 raise media.EditError("Пресет оформления недоступен.")
             job.update(automatic_mode=options.automatic_mode, appearance=appearance,
+                       start_when_ready=options.start_when_ready,
                        analysis_mode="stories" if options.automatic_mode == "manual" else options.automatic_mode)
         return manager.start(job, "load") if options.url.strip() else job.read()
 
@@ -711,6 +713,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                                  title_settings=state.get("title_settings"), error=None, progress=None)
             if job.id != source_job.id:
                 source_job.update(manual_imports={**state.get("manual_imports", {}), key: job.id})
+            if clips and state.get("start_when_ready") and job.id == source_job.id:
+                return manager.start_automatic(job)
             return updated
 
     @app.get("/api/jobs/{job_id}/manual-annotations", dependencies=write)
@@ -943,41 +947,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if state["status"] == "analyzing" and action in {"analyze", "retry", "more"}:
                 return dict(state, pause_requested=job.pause_marker.exists())
             if action == "automatic":
-                mode = "manual" if state.get("manual_mode") else state.get("automatic_mode")
-                dubbing = state.get("dubbing", True) if options.dubbing is None else options.dubbing
-                if not options.confirm_manual_cost or not mode:
-                    raise media.EditError("Подтвердите общий бюджет задачи.")
-                if state.get("auto_stage") == "finished" or not state.get("source_info"):
-                    raise media.EditError("Обработка недоступна для этого состояния задачи.")
-                if mode == "manual" and (not state.get("manual_mode") or not any(c["selected"] for c in state["clips"])):
-                    raise media.EditError("Добавьте ручную разметку.")
-                if mode == "manual":
-                    if not state.get("source") or not job.source.is_file():
-                        raise media.EditError("Исходное видео для ручных меток недоступно.")
-                    fingerprint = state.get("editorial_source")
-                    if fingerprint and fingerprint != source_hash(job.source):
-                        raise media.EditError("Исходное видео изменилось. Выберите исходник этой разметки.")
-                    duration = state["source_info"]["duration"]
-                    if any(not 0 <= c["start"] < c["end"] <= duration+.001 for c in state["clips"] if c["selected"]):
-                        raise media.EditError("Одна из ручных меток выходит за границы исходника.")
-                if (mode != "manual" or dubbing) and editor.analysis_config()[0] != "River":
-                    raise media.EditError("Для автоматической обработки с учётом расходов настройте River.")
-                voices = state.get("voices")
-                if not voices:
-                    for entry in manager.all():
-                        saved = manager.get(entry["id"]).read().get("voices") or {}
-                        if all(editor.VOICE_ID.fullmatch(saved.get(role) or "") for role in ("streamer", "guest")):
-                            voices = saved
-                            break
-                initial_stage = "analysis"
-                if mode == "manual":
-                    initial_stage = "script" if dubbing else "preview"
-                return manager.start(job, action, river_confirmation=options.river_confirmation,
-                                     changes=dict(automatic_mode=mode, dubbing=dubbing,
-                                                  auto_stage=state.get("auto_stage") or initial_stage,
-                                                  budget_usd=options.budget_usd,
-                                                  voices=voices or dict(streamer=None, guest=None),
-                                                  story_visual=mode == "stories"))
+                limit = options.budget_usd if "budget_usd" in options.model_fields_set else state.get("budget_usd")
+                return manager.start_automatic(job, dubbing=options.dubbing, budget_usd=limit,
+                                               river_confirmation=options.river_confirmation)
             if action == "pause":
                 return manager.pause_analysis(job)
             if action == "asr-retry":

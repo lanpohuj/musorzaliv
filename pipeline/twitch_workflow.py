@@ -2158,6 +2158,11 @@ class Jobs:
             if state["status"] == "automating":
                 self.worker.submit(self._run, self.get(state["id"]), "automatic")
                 continue
+            if state["status"] == "source_ready":
+                job = self.get(state["id"])
+                record = job.read()
+                if record.get("start_when_ready") and record.get("automatic_mode") in {"stories", "highlights"}:
+                    self.worker.submit(self._run, job, "auto-ready", self._continue_after_load)
             if state["status"] == "watching":
                 self.get(state["id"]).update(status="live_done", error="Наблюдение прервано при закрытии студии.", progress=None)
             elif state["status"] in BUSY.values():
@@ -2265,6 +2270,46 @@ class Jobs:
             job.pause_marker.touch()
             return dict(job.read(), pause_requested=True)
 
+    def start_automatic(self, job: Job, *, dubbing=None, budget_usd=None, river_confirmation=None) -> dict:
+        with self.lock:
+            state = job.read()
+            mode = "manual" if state.get("manual_mode") else state.get("automatic_mode")
+            if not mode:
+                raise media.EditError("Выберите режим нарезки.")
+            if dubbing is None:
+                dubbing = state.get("dubbing", True)
+            if state.get("auto_stage") == "finished" or not state.get("source_info"):
+                raise media.EditError("Обработка недоступна для этого состояния задачи.")
+            if mode == "manual" and (not state.get("manual_mode") or not any(c["selected"] for c in state["clips"])):
+                raise media.EditError("Добавьте ручную разметку.")
+            if mode == "manual":
+                if not state.get("source") or not job.source.is_file():
+                    raise media.EditError("Исходное видео для ручных меток недоступно.")
+                fingerprint = state.get("editorial_source")
+                if fingerprint and fingerprint != source_hash(job.source):
+                    raise media.EditError("Исходное видео изменилось. Выберите исходник этой разметки.")
+                duration = state["source_info"]["duration"]
+                if any(not 0 <= c["start"] < c["end"] <= duration+.001 for c in state["clips"] if c["selected"]):
+                    raise media.EditError("Одна из ручных меток выходит за границы исходника.")
+            if (mode != "manual" or dubbing) and editor.analysis_config()[0] != "River":
+                raise media.EditError("Для автоматической обработки с учётом расходов настройте River.")
+            voices = state.get("voices")
+            if not voices:
+                for entry in self.all():
+                    saved = self.get(entry["id"]).read().get("voices") or {}
+                    if all(editor.VOICE_ID.fullmatch(saved.get(role) or "") for role in ("streamer", "guest")):
+                        voices = saved
+                        break
+            initial_stage = "analysis"
+            if mode == "manual":
+                initial_stage = "script" if dubbing else "preview"
+            return self.start(job, "automatic", river_confirmation=river_confirmation,
+                                 changes=dict(automatic_mode=mode, dubbing=dubbing,
+                                              auto_stage=state.get("auto_stage") or initial_stage,
+                                              budget_usd=budget_usd, start_when_ready=False,
+                                              voices=voices or dict(streamer=None, guest=None),
+                                              story_visual=mode == "stories"))
+
     def start(self, job: Job, action: str, *, changes: dict | None = None, river_confirmation=None) -> dict:
         with self.lock:
             state = job.read()
@@ -2315,18 +2360,31 @@ class Jobs:
                 self.analysis_jobs[job.id] = job
                 self.analysis_worker.submit(self._supervise_analysis, job)
             else:
-                self.worker.submit(self._run, job, action)
+                if action == "load":
+                    self.worker.submit(self._run, job, action, self._continue_after_load)
+                else:
+                    self.worker.submit(self._run, job, action)
             return new_state
 
+    def _continue_after_load(self, job: Job) -> None:
+        state = job.read()
+        if state.get("start_when_ready") and state.get("automatic_mode") in {"stories", "highlights"}:
+            self.start_automatic(job)
+
     @staticmethod
-    def _run(job: Job, action: str) -> None:
+    def _run(job: Job, action: str, after_load=None) -> None:
         try:
-            operations = {"load": job.prepare_source, "analyze": job.analyze, "manual-asr": job.manual_asr, "script": job.script,
+            operations = {"analyze": job.analyze, "manual-asr": job.manual_asr, "script": job.script,
                           "preview": job.preview, "restyle": job.restyle, "export": job.export,
                           "asr-retry": job.retry_asr_interval}
             if action == "automatic":
                 from .automation import run
                 run(job)
+            elif action in {"load", "auto-ready"}:
+                if action == "load":
+                    job.prepare_source()
+                if after_load:
+                    after_load(job)
             else:
                 operations[action]()
         except AnalysisPaused:

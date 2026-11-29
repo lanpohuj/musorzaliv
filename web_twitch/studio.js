@@ -444,25 +444,14 @@ function renderActions() {
       manualActions(panel);
       return;
     }
-    const duration = job.source_info.duration;
-    const minutes = duration / 60;
-    const storyReview = job.story_budget?.estimated_per_review;
-    const river = job.automatic_mode === "stories" && storyReview != null ? minutes * 1.5 * storyReview
-      : job.automatic_mode === "highlights" ? job.estimate?.usd || 0 : 0;
-    const fishRate = job.fish_price?.usd_per_million_utf8_bytes;
-    const fish = job.dubbing && fishRate != null ? minutes * 150 * 12 * fishRate / 1e6 : 0;
-    const estimate = river + minutes * (job.dubbing ? .004 : .001) + fish;
-    const suggested = job.budget_usd ?? Math.max(.1, estimate * 1.5);
-    const cap = element("input", {type: "number", min: 0, step: ".01", value: suggested.toFixed(2)});
+    if (job.status === "source_ready" && job.start_when_ready) return;
     const pending = job.river_uncertain;
     const label = pending ? "Подтвердить повтор запроса River"
-      : job.auto_stage ? "Подтвердить бюджет и продолжить" : "Подтвердить бюджет и начать";
-    panel.append(element("label", {}, [`Оценка ≈ $${estimate.toFixed(2)} · общий лимит в USD`, cap]),
-      button(label, () => perform(async () => {
-        if (!cap.value || !cap.checkValidity()) throw new Error("Введите общий лимит расходов.");
-        apply(await json(route("/action"), {method:"POST", json:{action:"automatic", confirm_manual_cost:true,
-          budget_usd: Number(cap.value), river_confirmation: pending?.token || null}}));
-      }), "primary"));
+      : job.auto_stage ? "Продолжить обработку" : "Создать нарезки";
+    panel.append(button(label, () => perform(async () => {
+      apply(await json(route("/action"), {method:"POST", json:{action:"automatic",
+        river_confirmation: pending?.token || null}}));
+    }), "primary"));
     return;
   }
   if (job.status === "automating") return;
@@ -473,7 +462,7 @@ function renderActions() {
     if (job.manual_mode && job.clips.some(clip => clip.selected)) {
       primary.append(button("Создать нарезки", () => perform(async () => {
         apply(await json(route("/action"), {method:"POST", json:{
-          action:"automatic", dubbing:job.dubbing !== false, confirm_manual_cost:true,
+          action:"automatic", dubbing:job.dubbing !== false,
         }}));
       }), "primary"));
     } else if (!job.manual_mode) {
@@ -1674,7 +1663,7 @@ $("new").addEventListener("click", () => openJob(null));
 let pendingFile = null;
 function newOptions() {
   return {overlay_mode: $("new-overlay").value, automatic_mode: $("new-mode").value,
-    dubbing: $("new-dub").checked, preset: $("new-preset").value};
+    dubbing: $("new-dub").checked, preset: $("new-preset").value, start_when_ready: true};
 }
 $("advanced-editor").addEventListener("toggle", () => { if (state.job) renderActions(); });
 $("url-form").addEventListener("submit", event => {
