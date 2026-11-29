@@ -58,6 +58,16 @@ SPOKEN_VIDEO_NAMES = {
     ("иксбокс",): "xbox", ("икс", "бокс"): "xbox",
     ("tourist", "trap"): "tourist_trap", ("турист", "трэп"): "tourist_trap",
     ("турист", "треп"): "tourist_trap",
+    ("girls", "trip"): "girls_trip", ("герлз", "трип"): "girls_trip",
+    ("герл", "стрип"): "girls_trip",
+    ("старлет",): "starlet",
+    ("викки",): "вики",
+    ("lucía",): "lucia", ("лусия",): "lucia", ("люсия",): "lucia",
+    ("топлес",): "topless", ("топлесс",): "topless", ("топлис",): "topless",
+    ("topless", "лусию"): "topless_lucia", ("топлес", "лусию"): "topless_lucia",
+    ("топлесс", "лусию"): "topless_lucia", ("топлис", "лусию"): "topless_lucia",
+    ("топлислусию",): "topless_lucia",
+    ("гонеров",): "гоунеров",
     ("вексис",): "vexys",
     ("эл", "ти"): "lt", ("эл", "2"): "l2",
     ("райди", "ми"): "rydeme", ("райд", "ми"): "rydeme",
@@ -105,6 +115,7 @@ def same_unsubtitled_speech(expected, actual):
         text = re.sub(r"№\s*(?=\d)", "номер ", text.casefold().replace("ё", "е"))
         text = re.sub(r"\b(гта|gta)([1-6])\b", r"\1 \2", text)
         text = re.sub(r"^и так(?=\s+это\b|,\s+когда\b)", "итак", text)
+        text = re.sub(r"\bи потом\s+наснять(?=\s+текущую\b)", "и потом на снять", text)
         text = DURATION_COMPOUND.sub(lambda m: f"{RUSSIAN_CARDINAL_TOKENS[m[1]]} {m[2]}", text)
         text = DURATION_NUMERIC_SUFFIX.sub(r"\1 \2", text)
         text = COMPOUND_CARDINAL.sub(lambda m: str(int(RUSSIAN_CARDINAL_TOKENS[m[1]])

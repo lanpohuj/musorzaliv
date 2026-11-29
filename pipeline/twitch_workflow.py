@@ -1626,24 +1626,36 @@ class Job:
                             self.update(dub_repair_trace=repair_trace.path.name)
 
                         def request(stage, rows, context, schema):
-                            key = "compact-dub-v1" if compact else "pronunciation-dub-v5"
+                            key = "compact-dub-v1" if compact else (
+                                "rephrase-dub-v5" if stage == "rephrase-dub" else "pronunciation-dub-v5")
                             return self._cloud_cache([key, stage, rows, context], schema,
                                 lambda: get_model().translation_stage(stage, rows, context, schema),
                                 trace=repair_trace)[0]
 
                         if compact:
-                            text = coverage.compact_dub(repair_block, request, available_seconds=available_end-turn["start"])
+                            candidates = (coverage.compact_dub(repair_block, request,
+                                          available_seconds=available_end-turn["start"]),)
                         else:
-                            text = coverage.repair_pronunciation(repair_block, request, error.recognized)
-                        if not text:
-                            raise
-                        shortened = dict(turn, russian=text)
-                        try:
-                            path, spoken, captions = synthesize_turn(shortened)
-                        except editor.DubVerificationError as revised_error:
-                            if compact or revised_error.timing_status == dub_timing.TIMING_REVIEW:
-                                raise
-                            path, spoken, captions = synthesize_turn(shortened, alternate_take=True)
+                            candidates = coverage.pronunciation_candidates(repair_block, request, error.recognized)
+                        failure = error
+                        for text in candidates:
+                            if not text:
+                                continue
+                            revised = dict(turn, russian=text)
+                            try:
+                                path, spoken, captions = synthesize_turn(revised)
+                            except editor.DubVerificationError as revised_error:
+                                failure = revised_error
+                                if compact or revised_error.timing_status == dub_timing.TIMING_REVIEW:
+                                    continue
+                                try:
+                                    path, spoken, captions = synthesize_turn(revised, alternate_take=True)
+                                except editor.DubVerificationError as alternate_error:
+                                    failure = alternate_error
+                                    continue
+                            break
+                        else:
+                            raise failure
                         if block:
                             turn["russian"] = text
                             block.update(previous_adaptation=block["adapted_text"], adapted_text=text)
@@ -1738,7 +1750,9 @@ class Job:
                         if isinstance(error, editor.DubVerificationError):
                             spoken["tail_repair_recognized"] = error.recognized
                 if auto and resolved:
-                    advance = dub_timing.bounded_advance(resolved[-1], spoken, source_speech)
+                    same_voice = (data.get("manual_mode") and not ad and resolved[-1]["role"] == spoken["role"])
+                    advance = dub_timing.bounded_advance(resolved[-1], spoken, source_speech,
+                                                        manual_same_voice=bool(same_voice))
                     if split is not None and spoken["start"] >= split:
                         advance = min(advance, spoken["start"]-split)
                     if advance:

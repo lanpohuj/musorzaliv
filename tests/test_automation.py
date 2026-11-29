@@ -132,11 +132,39 @@ class CompactDubbingTests(unittest.TestCase):
             if stage == "pronunciation-dub":
                 return schema(lines=[dict(id="line", text=original)])
             if stage == "rephrase-dub":
+                self.assertIn({"expected": "потратьте", "heard": "потратите"}, context["wording_mismatches"])
                 return schema(lines=[dict(id="line", text=revised)])
             return schema(lines=[dict(id="line", status="equivalent", source_quote="", reason="")])
 
-        self.assertEqual(coverage.repair_pronunciation(block, request, "Обязательно потратите каждый цент."), revised)
+        self.assertEqual(list(coverage.pronunciation_candidates(
+            block, request, "Обязательно потратите каждый цент.")), [revised])
         self.assertEqual(stages, ["pronunciation-dub", "rephrase-dub", "audit-rephrase-dub"])
+
+    def test_second_pronunciation_candidate_has_distinct_wording_and_separate_audit(self):
+        from pipeline import translation_coverage as coverage
+
+        original = "Ты получишь задание «Как я выгляжу?»."
+        first = "Ты получишь миссию «Как я выгляжу?»."
+        second = "Тебе станет доступна миссия под названием «Как я выгляжу?»."
+        block = dict(id="line", source_text="You get the mission How do I look?",
+                     translated_text=original, adapted_text=original)
+        stages = []
+
+        def request(stage, rows, context, schema):
+            stages.append(stage)
+            if stage.startswith("audit-"):
+                return schema(lines=[dict(id="line", status="equivalent", source_quote="", reason="")])
+            if stage == "rephrase-dub":
+                self.assertEqual(context["rejected_wording"], first)
+                self.assertNotIn("full", rows[0])
+                self.assertNotIn("russian", rows[0])
+            return schema(lines=[dict(id="line", text=first if stage == "pronunciation-dub" else second)])
+
+        candidates = coverage.pronunciation_candidates(block, request, "Ты получишь задания.")
+        self.assertEqual(next(candidates), first)
+        self.assertEqual(stages, ["pronunciation-dub", "audit-pronunciation-dub"])
+        self.assertEqual(list(candidates), [second])
+        self.assertEqual(stages[-2:], ["rephrase-dub", "audit-rephrase-dub"])
 
     def test_shorter_translation_requires_independent_equivalence(self):
         from pipeline import translation_coverage as coverage
@@ -316,6 +344,40 @@ class DiarizationTests(unittest.TestCase):
 
 
 class DialoguePlacementTests(unittest.TestCase):
+    def test_manual_same_voice_can_use_short_pause_without_overlapping_pcm(self):
+        from pipeline.dub_timing import bounded_advance
+
+        previous = dict(start=14.06, end=18.151, heard_words=[dict(start=0., end=4.06)])
+        current = dict(start=20.4, end=27.865, heard_words=[dict(start=0., end=.2)])
+        advance = bounded_advance(previous, current, [[14.06, 20.08], [20.4, 32.68]], manual_same_voice=True)
+        self.assertAlmostEqual(current["start"]-advance-previous["start"]-4.06, 1.50)
+        self.assertGreater(current["start"]-advance, previous["end"])
+        self.assertEqual(bounded_advance(previous, current, [[14.06, 19.8], [20.4, 32.68]],
+                                         manual_same_voice=True), 0.)
+
+    def test_manual_continuous_dialogue_uses_available_room_without_losing_words(self):
+        from pipeline.dub_timing import bounded_advance, uncovered_speech
+
+        previous = {"start": 25.44, "end": 38.024, "heard_words": [{"start": 0, "end": 12.46}]}
+        current = {"start": 40.04, "end": 44.916, "heard_words": [{"start": 0, "end": 4.6}]}
+        source = [[33.86, 43.9]]
+        advance = bounded_advance(previous, current, source, manual_same_voice=True)
+        current.update(start=current["start"]-advance, end=current["end"]-advance)
+        self.assertGreaterEqual(current["start"], previous["end"]+.025)
+        self.assertEqual(uncovered_speech(source, [previous, current]), [])
+
+    def test_manual_dialogue_closes_gap_at_quantized_short_source_pause(self):
+        from pipeline.dub_timing import bounded_advance, uncovered_speech
+
+        previous = {"start": 65.36, "end": 70.316, "heard_words": [{"start": 0, "end": 4.78}]}
+        current = {"start": 72.54, "end": 76.02, "heard_words": [{"start": 0, "end": 3.4}]}
+        source = [[65.36, 72.18], [72.54, 75.]]
+        advance = bounded_advance(previous, current, source, manual_same_voice=True)
+        current.update(start=current["start"]-advance, end=current["end"]-advance)
+        self.assertGreaterEqual(current["start"], previous["end"]+.025)
+        self.assertLess(advance, 1.)
+        self.assertEqual(uncovered_speech(source, [previous, current]), [])
+
     def test_small_advance_closes_gap_and_preserves_nonoverlap(self):
         from pipeline.dub_timing import bounded_advance
 

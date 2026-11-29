@@ -185,16 +185,23 @@ def pace_trailing_gap(raw_seconds, tempo, slot_seconds, active_seconds):
     return max(.80, min(tempo, raw_seconds/desired))
 
 
-def bounded_advance(previous, current, source, minimum=SPEECH_GAP_SECONDS):
+def bounded_advance(previous, current, source, minimum=SPEECH_GAP_SECONDS, *, manual_same_voice=False):
     if not previous.get("heard_words") or not current.get("heard_words"):
         return 0.
     left = previous["start"] + previous["heard_words"][-1]["end"]
     right = current["start"] + current["heard_words"][0]["start"]
     gap = right-left
-    if gap < minimum or not any(lo <= left < right <= hi for lo, hi in source):
+    if gap < minimum:
         return 0.
+    continuous = any(lo <= left < right <= hi for lo, hi in source)
+    short_pause = manual_same_voice and any(
+        lo <= left <= stop and 0 <= start-stop <= .40 and start <= right <= hi
+        for (lo, stop), (start, hi) in zip(source, source[1:]))
+    if not (continuous or short_pause):
+        return 0.
+    maximum = .95 if manual_same_voice else .25
     room = current["start"]-previous["end"]-.025
-    return max(0., min(room, .25, gap-minimum+.05))
+    return max(0., min(room, maximum, gap-minimum+.05))
 
 
 def uncovered_speech(spans, timeline, minimum=SPEECH_GAP_SECONDS):

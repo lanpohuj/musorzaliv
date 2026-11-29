@@ -1,6 +1,7 @@
 """Indexed translation evidence for Studio. All times are clip-relative."""
 from collections import Counter
 from contextlib import contextmanager
+from difflib import SequenceMatcher
 import math
 
 from pydantic import BaseModel, Field
@@ -64,12 +65,17 @@ def source_blocks(identity, transcript):
         speaker = row.get("speaker") or row.get("role")
         for start, end, text in split_row(row):
             previous = blocks[-1] if blocks else None
-            if (previous and previous["source_speaker"] == speaker
+            previous_speaker = previous["source_speaker"] if previous else None
+            compatible = (previous_speaker == speaker or previous_speaker in {None, "unknown"}
+                          or speaker in {None, "unknown"})
+            if (previous and compatible
                     and 0 <= start-previous["source_end"] <= .28
                     and len(previous["source_text"])+len(text) < 280
                     and previous["source_text"][-1] not in ".?!"):
                 previous["source_text"] += " " + text
                 previous["source_end"] = end
+                if previous_speaker in {None, "unknown"} and speaker not in {None, "unknown"}:
+                    previous["source_speaker"] = speaker
                 if previous["source_rows"][-1] != index:
                     previous["source_rows"].append(index)
             else:
@@ -384,24 +390,37 @@ def compact_dub(block, call, *, available_seconds):
     return repair_dub_text(block, call, "compact-dub", dict(available_seconds=round(available_seconds, 2)))
 
 
-def repair_pronunciation(block, call, recognized):
+def pronunciation_candidates(block, call, recognized):
     context = dict(recognized=recognized)
     repaired = repair_dub_text(block, call, "pronunciation-dub", context)
-    if repaired is None:
-        repaired = repair_dub_text(block, call, "rephrase-dub", context)
-    return repaired
+    if repaired:
+        yield repaired
+        context["rejected_wording"] = repaired
+    expected_words, heard_words = tokens(block["adapted_text"]), tokens(recognized)
+    matcher = SequenceMatcher(None, expected_words, heard_words, autojunk=False)
+    context["wording_mismatches"] = [
+        {"expected": " ".join(expected_words[i:j]), "heard": " ".join(heard_words[k:l])}
+        for operation, i, j, k, l in matcher.get_opcodes() if operation != "equal"
+    ][:6]
+    rewritten = repair_dub_text(block, call, "rephrase-dub", context)
+    if rewritten:
+        yield rewritten
 
 
 def repair_dub_text(block, call, stage, context):
     """Use a candidate only when an independent audit confirms the full source meaning."""
     full = block["adapted_text"] if block.get("coverage_status") == "human_verified" else block["translated_text"]
     row = dict(id=block["id"], source=block["source_text"], full=full, russian=block["adapted_text"])
-    candidates = unique_lines(call(stage, [row], context, AdaptedBatch).lines, {row["id"]})
+    # Only the semantic audit needs the full Russian draft. A fresh paraphrase
+    # should start from the source so it doesn't copy the rejected structure.
+    request_row = {key: row[key] for key in ("id", "source")} if stage == "rephrase-dub" else row
+    candidates = unique_lines(call(stage, [request_row], context, AdaptedBatch).lines, {row["id"]})
     candidate = candidates.get(row["id"])
     if candidate is None or not usable_text(candidate.text):
         return None
     # A punctuation-only edit cannot resolve a mismatch in the spoken tokens.
-    if tokens(candidate.text) == tokens(row["russian"]):
+    candidate_words = tokens(candidate.text)
+    if candidate_words in (tokens(row["russian"]), tokens(context.get("rejected_wording", ""))):
         return None
     if stage == "compact-dub" and len(candidate.text.strip()) >= len(row["russian"]):
         return None

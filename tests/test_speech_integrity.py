@@ -14,6 +14,22 @@ def line(at, text):
 
 
 class SpeechIntegrityTests(TestCase):
+    def test_same_game_name_and_loanword_survive_russian_asr_spellings(self):
+        self.assertTrue(same_unsubtitled_speech("Катсцена, и Lucía прыгнет.", "Катсцена, и Лусия прыгнет."))
+        self.assertTrue(same_unsubtitled_speech("После Girls Trip.", "После Гёрлз Трип."))
+        self.assertTrue(same_unsubtitled_speech("Нельзя быть topless.", "Нельзя быть топлис."))
+        self.assertTrue(same_unsubtitled_speech("Для гоунеров.", "Для гонеров."))
+        self.assertTrue(same_unsubtitled_speech("Вы получаете topless Лусию.", "Вы получаете топлислусию."))
+        self.assertFalse(same_unsubtitled_speech("Вы получаете topless Лусию.", "Вы получаете топлис Джейсона."))
+        self.assertFalse(same_unsubtitled_speech("Катсцена, и Lucía прыгнет.", "Катсцена, и Джейсон прыгнет."))
+        self.assertFalse(same_unsubtitled_speech("Нельзя быть topless.", "Можно быть топлис."))
+        self.assertTrue(same_unsubtitled_speech('И потом на «Снять текущую».', "И потом наснять текущую."))
+        self.assertFalse(same_unsubtitled_speech('И потом на «Снять текущую».', "И потом надеть текущую."))
+        self.assertTrue(same_unsubtitled_speech('Нельзя вернуться в мотель «Старлет».', "Нельзя вернуться в мотель Starlet."))
+        self.assertFalse(same_unsubtitled_speech('Нельзя вернуться в мотель «Старлет».', "Можно вернуться в мотель Starlet."))
+        self.assertTrue(same_unsubtitled_speech("Вся оплата за Викки.", "Вся оплата за Вики."))
+        self.assertFalse(same_unsubtitled_speech("Вся оплата за Викки.", "Вся оплата за Лусию."))
+
     def test_numeric_asr_notation_is_accepted_without_accepting_a_different_amount(self):
         words = [{"word": value, "start": i*.2, "end": (i+1)*.2}
                  for i, value in enumerate(("заработай", "5", "тысяч", "и", "сохрани", "50", "тысяч"))]

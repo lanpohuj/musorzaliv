@@ -829,7 +829,16 @@ class EditingModel:
             "rephrase-dub": "Write an independent spoken Russian translation from the English source. Change the "
                             "sentence structure compared with the rejected Russian wording. If ASR confused a "
                             "command with a prediction or a singular with a plural, express that distinction with "
-                            "clearly audible words. The recognized text is evidence of a problem, not the source. "
+                            "clearly audible words. Replace the disputed construction identified in wording_mismatches, "
+                            "including changing its grammatical role if the endings sound alike. When English names a "
+                            "single game mission, introduce the translated title in its own clause with singular "
+                            "grammar. Do not add a number or an exclusivity claim. When ASR omitted quotation marks "
+                            "around the title, identify the actual title from the words after the phrase 'the mission' "
+                            "in the English source. The noun 'mission' or 'task' is a descriptor, not the title. "
+                            "Break an overloaded sentence into shorter sentences with clear grammatical attachment. "
+                            "Do not present the uncertain recognized Russian text as authoritative. "
+                            "Do not reuse rejected_wording. "
+                            "The recognized text is evidence of a problem, not the source. "
                             "Preserve every claim, constraint, time reference and number.",
             "compact-dub": "Offer one clearly shorter, natural spoken Russian version. Preserve every source claim, "
                            "negation, name, number, gaming term and joke. Return the original if there is no safe shortening.",
@@ -1285,15 +1294,13 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
              alternate_take: bool = False) -> tuple[Path, dict, list[dict]]:
     from .speech_integrity import russian_fish_text
     text = russian_fish_text(turn["russian"]) if russian_pronunciation else turn["russian"]
-    parameters = [DUB_VERSION, fish.model, voice_id, turn, available_end, source_speech_seconds, speech.provenance("ru", False)]
+    common = [DUB_VERSION, fish.model, voice_id, turn, available_end, source_speech_seconds, speech.provenance("ru", False)]
     take_key = ["alternate-take-v1"] if alternate_take else []
-    parameters.extend(take_key)
-    if text != turn["russian"]:
-        parameters.append(text)
+    pronunciation_key = [text] if text != turn["russian"] else []
+    parameters = [*common, *take_key, *pronunciation_key]
     base_identity = stable_id(parameters)
-    if extend_clauses:
-        parameters.append("clause-pause-v1")
-    identity = stable_id([*parameters, "continuous-speech-tail-v3"]) if pace_tail else stable_id(parameters)
+    timing_key = (["clause-pause-v1"] if extend_clauses else []) + (["continuous-speech-tail-v3"] if pace_tail else [])
+    identity = stable_id([*parameters, *timing_key])
     target = work / f"{identity}.wav"
     meta = work / f"{identity}.json"
     previous = read_json(meta)
@@ -1305,6 +1312,11 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
             if tempo and raw_seconds and tempo == dub_timing.pace_trailing_gap(
                     raw_seconds, tempo, turn["end"]-turn["start"], source_speech_seconds):
                 previous, target = base_meta, work / f"{base_identity}.wav"
+    if previous is None and not alternate_take:
+        verified_take = stable_id([*common, "alternate-take-v1", *pronunciation_key, *timing_key])
+        previous = read_json(work / f"{verified_take}.json")
+        if previous is not None:
+            target = work / f"{verified_take}.wav"
     if (previous and target.is_file() and previous.get("wav_sha256") == source_hash(target)
             and not (build_captions and previous["turn"].get("tts_phrase_anchors"))):
         spoken = previous["turn"]

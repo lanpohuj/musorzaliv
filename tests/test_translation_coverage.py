@@ -4,6 +4,18 @@ from pipeline import translation_coverage as tc
 
 
 class TranslationCoverageTests(unittest.TestCase):
+    def test_uncertain_diarization_does_not_split_an_unfinished_sentence(self):
+        from pipeline import translation_coverage as coverage
+
+        rows = [dict(start=40.04, end=43.68, text="I'll show you how to get this outfit in", speaker="streamer"),
+                dict(start=43.68, end=44.9, text="free roam.", speaker="unknown")]
+        block, = coverage.source_blocks("manual-clip", rows)
+        self.assertEqual(block["source_text"], "I'll show you how to get this outfit in free roam.")
+        self.assertEqual(block["source_rows"], [0, 1])
+        self.assertEqual(block["source_speaker"], "streamer")
+        rows[1]["speaker"] = "guest"
+        self.assertEqual(len(coverage.source_blocks("manual-clip", rows)), 2)
+
     def test_contiguous_controller_sentence_survives_asr_row_and_duration_boundary(self):
         rows = [
             dict(start=7.86, end=13.76, text="In this game you press R2 to put a coffee table together with your sweetie, press L2 to feel"),
@@ -331,6 +343,33 @@ class TranslationCoverageTests(unittest.TestCase):
                                          build_captions=False, alternate_take=True)
             self.assertNotEqual(normal[0], alternate[0])
             self.assertEqual(resumed[0], alternate[0])
+            self.assertEqual(fish.synthesize.call_count, 2)
+
+    def test_resuming_prefers_a_verified_alternate_when_primary_failed(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from pipeline import twitch_editor as editor, twitch_media as media
+
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            fixture = work/"source.wav"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=d=0.5", str(fixture))
+            fish = Mock(model="fixture")
+            fish.synthesize.return_value = fixture.read_bytes()
+            speech = Mock()
+            speech.provenance.return_value = {"model": "fixture"}
+            turn = dict(start=0., end=1., russian="Пример", emotion="neutral")
+            evidence = ([{"words": [dict(word="Пример", start=.1, end=.2)]}], [], None)
+            error = editor.DubVerificationError("Primary take failed")
+            with patch.object(editor, "verified_dub_words", side_effect=[error, evidence]) as verify:
+                with self.assertRaises(editor.DubVerificationError):
+                    editor.dub_turn(turn, "voice", work, fish, None, speech, build_captions=False)
+                alternate = editor.dub_turn(turn, "voice", work, fish, None, speech,
+                                            build_captions=False, alternate_take=True)
+                resumed = editor.dub_turn(turn, "voice", work, fish, None, speech, build_captions=False)
+            self.assertEqual(resumed[0], alternate[0])
+            self.assertEqual(verify.call_count, 2)
             self.assertEqual(fish.synthesize.call_count, 2)
 
     def test_audio_only_verification_accepts_rdr_spelling_and_tokenization_without_losing_meaning(self):
