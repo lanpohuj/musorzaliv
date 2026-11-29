@@ -232,6 +232,39 @@ class ContradictoryStoryTests(unittest.TestCase):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_restart_resumes_source_preparation_for_submitted_job(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from pipeline.twitch_workflow import Job, Jobs
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            manager = Jobs(root/"jobs", root/"out")
+            job = manager.create("", "Saved source")
+            job.update(status="loading", start_when_ready=True, automatic_mode="highlights", budget_usd=.25)
+            with (patch.object(Job, "prepare_source", lambda row: row.update(status="source_ready")),
+                  patch.object(manager, "start_automatic") as start):
+                manager.recover()
+                manager.worker.shutdown(wait=True)
+                self.assertEqual(start.call_count, 1)
+                self.assertEqual(start.call_args.args[0].id, job.id)
+                self.assertEqual(start.call_args.kwargs["budget_usd"], .25)
+
+    def test_retry_only_prepares_failed_target(self):
+        from unittest.mock import Mock
+        from pipeline import automation
+
+        worker = Mock()
+        worker.read.return_value = {"auto_retry_clip": "failed", "clips": [
+            {"id": "ready", "selected": True}, {"id": "other", "selected": True},
+            {"id": "failed", "selected": True},
+        ]}
+        worker.exportable_preview.return_value = False
+        self.assertIsNone(automation.preview_selected(worker))
+        worker.update.assert_called_once_with(preview_focus="failed")
+        worker.preview.assert_called_once_with()
+
     def test_restart_from_script_does_not_repeat_source_analysis(self):
         from unittest.mock import patch
 
@@ -295,6 +328,13 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(state["status"], "done", state.get("error"))
                 self.assertIsNone(state["budget_usd"])
                 self.assertEqual(len(state["files"]), 1)
+                result, = state["exports"]
+                self.assertEqual((result["title"], result["duration"]), ("Конкретный сюжет", 2.))
+                playable = client.get(path + "/exports/" + result["file"], headers={"Range": "bytes=0-63"})
+                self.assertEqual(playable.status_code, 206)
+                self.assertEqual(len(playable.content), 64)
+                forbidden = client.post(path + "/open?file=../job.json", headers=headers)
+                self.assertEqual(forbidden.status_code, 404)
                 report_path = (Path(state["output"]) / state["files"][0]).with_suffix(".sync.json")
                 report = __import__("json").loads(report_path.read_text())
                 self.assertGreater(report["overlay_qa"]["title_events"], 0)

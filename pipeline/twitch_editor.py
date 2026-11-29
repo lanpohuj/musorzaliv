@@ -582,7 +582,7 @@ def remote_call(name: str, operation, *, usage_from_response=None, endpoint=None
                 raise EditError(f"{name}: ответ потерян или обработка не подтверждена "
                                 f"({status or type(error).__name__}). Возможна оплата запроса.") from error
             if status == 402:
-                raise EditError(f"{name}: проверьте баланс или тариф.") from error
+                raise EditError(f"{name}: требуется оплата. Проверьте баланс или тариф.") from error
             if status == 404 and name == "Fish Audio":
                 raise EditError("Fish Audio: проверьте доступность выбранного голоса.") from error
             raise EditError(f"{name}: запрос завершился ошибкой ({status or type(error).__name__}). "
@@ -1144,6 +1144,11 @@ class LocalSpeech:
                 return self.read(path, language, vad_filter=vad_filter)
 
 
+class FishSynthesisUncertain(EditError):
+    def __init__(self):
+        super().__init__("Fish Audio: результат запроса неизвестен. Проверьте запрос у провайдера.")
+
+
 class FishVoices:
     def __init__(self):
         self._client = None
@@ -1162,6 +1167,30 @@ class FishVoices:
     def close(self):
         if self._client is not None:
             self._client.close()
+
+    @staticmethod
+    def credit_balance():
+        from decimal import Decimal, InvalidOperation
+        import httpx
+
+        key = os.environ.get("FISH_API_KEY")
+        if not key:
+            raise EditError("Fish Audio: настройте API-ключ.")
+
+        def fetch():
+            response = httpx.get("https://api.fish.audio/wallet/self/api-credit",
+                                 headers={"Authorization": f"Bearer {key}"}, timeout=10)
+            response.raise_for_status()
+            return response.json()
+
+        data = remote_call("Fish Audio", fetch, max_attempts=1)
+        try:
+            balance = Decimal(str(data["credit"]))
+        except (KeyError, TypeError, InvalidOperation):
+            raise EditError("Fish Audio: баланс API недоступен.") from None
+        if not balance.is_finite():
+            raise EditError("Fish Audio: баланс API недоступен.")
+        return format(balance, "f")
 
     def voices(self, query: str, page: int) -> dict:
         # Fish's public catalog and samples are queried only when the UI asks for them.
@@ -1184,6 +1213,8 @@ class FishVoices:
         return {"voices": voices, "more": page * 15 < response.total}
 
     def synthesize(self, voice_id: str, russian: str, tone: str) -> bytes:
+        import httpx
+
         tag = f"[{tone}] " if tone != "neutral" else ""
         from .automation import active_budget, FISH_RATES
         budget = active_budget.get()
@@ -1191,9 +1222,21 @@ class FishVoices:
             rate = FISH_RATES.get(self.model)
             amount = len((tag + russian).encode()) * rate / 1_000_000 if rate is not None else None
             reservation = budget.reserve("Fish Audio", amount)
-        audio = remote_call("Fish Audio", lambda: self.client.tts.convert(
-            text=tag + russian, reference_id=voice_id, format="wav", latency="normal", model=self.model,
-        ), max_attempts=1)
+        try:
+            audio = remote_call("Fish Audio", lambda: self.client.tts.convert(
+                text=tag + russian, reference_id=voice_id, format="wav", latency="normal", model=self.model,
+            ), max_attempts=1)
+        except EditError as error:
+            cause = error.__cause__
+            response = getattr(cause, "response", None)
+            status = getattr(cause, "status", None) or getattr(response, "status_code", None)
+            refused = status in {400, 401, 402, 403, 404, 413, 422, 429}
+            connection_failed = isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+            if cause is not None and not (refused or connection_failed):
+                raise FishSynthesisUncertain() from error
+            if budget:
+                budget.release(reservation)
+            raise
         if budget:
             budget.settle(reservation, amount)
         return audio
@@ -1338,6 +1381,9 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     try:
         if not raw.is_file():
             pending = raw.with_suffix(".partial")
+            dispatch = raw.with_suffix(".request")
+            if dispatch.exists():
+                raise FishSynthesisUncertain()
             budget = os.environ.get("TWITCH_FISH_JOB_MAX_BYTES")
             if budget:
                 ledger = raw_root / "usage.json"
@@ -1349,9 +1395,21 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                     raise RiverAnalysisStop("Достигнут утверждённый лимит Fish Audio. Кеш сохранён.")
                 write_json(ledger, {"bytes": usage["bytes"]+spoken_bytes, "requests": usage["requests"]+1})
             try:
-                pending.write_bytes(fish.synthesize(voice_id, text, result["emotion"]))
+                dispatch.touch(exist_ok=False)
+            except FileExistsError:
+                raise FishSynthesisUncertain() from None
+            try:
+                try:
+                    audio = fish.synthesize(voice_id, text, result["emotion"])
+                except FishSynthesisUncertain:
+                    raise
+                except EditError:
+                    dispatch.unlink()
+                    raise
+                pending.write_bytes(audio)
                 probe(pending, require_video=False)
                 pending.replace(raw)
+                dispatch.unlink()
             finally:
                 pending.unlink(missing_ok=True)
         ffmpeg("-i", str(raw), "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(trimmed))

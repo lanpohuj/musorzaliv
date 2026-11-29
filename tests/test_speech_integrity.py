@@ -14,6 +14,33 @@ def line(at, text):
 
 
 class SpeechIntegrityTests(TestCase):
+    def test_fish_credit_displays_only_finite_provider_value(self):
+        response = Mock()
+        with (patch.dict("os.environ", FISH_API_KEY="fixture"),
+              patch("httpx.get", return_value=response) as call):
+            response.json.return_value = {"credit": "1.250", "user_id": "private"}
+            self.assertEqual(editor.FishVoices.credit_balance(), "1.250")
+            self.assertTrue(call.call_args.args[0].endswith("/wallet/self/api-credit"))
+            response.json.return_value = {"credit": "NaN"}
+            with self.assertRaisesRegex(media.EditError, "баланс API недоступен"):
+                editor.FishVoices.credit_balance()
+
+    def test_ambiguous_fish_request_survives_retry_without_resubmission(self):
+        import httpx
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            fish = editor.FishVoices()
+            fish._client = Mock()
+            fish._client.tts.convert.side_effect = httpx.ReadTimeout("response lost")
+            speech = Mock()
+            speech.provenance.return_value = {"model": "test"}
+            turn = line(0., "Speech.").model_dump()
+            for _ in range(2):
+                with self.assertRaisesRegex(media.EditError, "результат.*неизвестен"):
+                    editor.dub_turn(turn, "voice", work, fish, None, speech)
+            self.assertEqual(fish._client.tts.convert.call_count, 1)
+
     def test_same_game_name_and_loanword_survive_russian_asr_spellings(self):
         self.assertTrue(same_unsubtitled_speech("Катсцена, и Lucía прыгнет.", "Катсцена, и Лусия прыгнет."))
         self.assertTrue(same_unsubtitled_speech("После Girls Trip.", "После Гёрлз Трип."))

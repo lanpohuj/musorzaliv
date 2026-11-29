@@ -78,6 +78,8 @@ def preview_selected(worker):
     state = worker.read()
     blocked = None
     for clip in state["clips"]:
+        if state.get("auto_retry_clip") and clip["id"] != state["auto_retry_clip"]:
+            continue
         if not clip["selected"] or state.get("dubbing") and not clip.get("scripted"):
             continue
         if worker.exportable_preview(state, clip):
@@ -151,6 +153,8 @@ def run(job):
         if job.read()["auto_stage"] == "script":
             try:
                 if state.get("dubbing") and any(c["selected"] for c in job.read()["clips"]):
+                    if state.get("auto_retry_clip"):
+                        worker.update(translation_focus=state["auto_retry_clip"])
                     worker.script()
             except BudgetExceeded as error:
                 blocked = error
@@ -178,7 +182,7 @@ def run(job):
         notice = f"Требуют внимания: {len(issues)}" if issues else None
         if not files and not issues:
             notice = "Не найдено эпизодов, прошедших редакционную проверку."
-        job.update(status="review" if issues else "done", auto_stage="finished", export_focus_ids=None,
+        job.update(status="review" if issues else "done", auto_stage="finished", export_focus_ids=None, auto_retry_clip=None,
                    auto_issues=issues, files=files, error=notice, progress=None)
     except BudgetExceeded as error:
         job.update(status="paused", error=str(error), progress=None)

@@ -29,7 +29,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .status-pill { border: 1px solid var(--line); color: var(--muted); padding: 5px 9px; font-size: .78rem; border-radius: 7px; }
 .status-pill.ready { color: var(--green); }
 .shell { display: grid; min-height: calc(100vh - 72px); grid-template-columns: 238px minmax(0, 1fr); }
-.sidebar { border-right: 1px solid var(--line); background: #15161d; padding: 24px 18px; }
+.sidebar { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow-y: auto; overscroll-behavior: contain; border-right: 1px solid var(--line); background: #15161d; padding: 24px 18px; }
 .sidebar h2 { color: var(--muted); font-size: .76rem; letter-spacing: .07em; text-transform: uppercase; margin: 29px 7px 10px; }
 .sidebar nav { display: grid; gap: 5px; }
 .job { text-align: left; display: grid; gap: 2px; width: 100%; color: var(--ink); padding: 9px 10px; background: transparent; border: 1px solid transparent; border-radius: 8px; }
@@ -113,8 +113,8 @@ progress { display: block; width: 100%; accent-color: var(--purple); height: 11p
 .turn .turn-source { color: var(--muted); font-size: .82rem; }
 .turn textarea { resize: vertical; }
 .turn label { margin-bottom: 3px; }
-#exports p { margin-top: 8px; overflow-wrap: anywhere; }
-#exports ul { overflow-wrap: anywhere; padding-left: 20px; }
+#exports ul { display: grid; gap: 10px; padding: 0; list-style: none; }
+#exports li { display: grid; justify-items: start; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
 @media (max-width: 990px) {
   .shell { grid-template-columns: 174px minmax(0, 1fr); }
   main { padding: 30px 22px 50px; }
@@ -125,7 +125,7 @@ progress { display: block; width: 100%; accent-color: var(--purple); height: 11p
   .masthead { height: auto; min-height: 58px; padding: 9px 12px; }
   .brand-studio { display: none; }
   .shell { display: block; }
-  .sidebar { padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .sidebar { position: static; max-height: none; padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--line); }
   .sidebar .full { width: auto; }
   .sidebar h2 { display: none; }
   .sidebar nav { display: flex; margin-top: 6px; overflow-x: auto; }

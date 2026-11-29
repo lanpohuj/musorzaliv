@@ -58,6 +58,7 @@ class TitleSettings(BaseModel):
 class NewJob(BaseModel):
     automatic_mode: Literal["stories", "highlights", "manual"] | None = None
     start_when_ready: bool = False
+    budget_usd: FiniteFloat | None = Field(default=None, ge=0)
     preset: str = Field(default="TikTok Yellow Bold", max_length=70)
     overlay_mode: OverlayMode = DEFAULT_MODE
     dubbing: bool = False
@@ -473,6 +474,11 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             "jobs": manager.all(),
         }, headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/fish/credit", dependencies=write)
+    def fish_credit():
+        return JSONResponse({"credit": editor.FishVoices.credit_balance()},
+                            headers={"Cache-Control": "no-store"})
+
     @app.post("/api/jobs", dependencies=write)
     def new_job(options: NewJob):
         url = media.youtube_url(options.url) or options.url.strip()
@@ -488,7 +494,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if not appearance:
                 raise media.EditError("Пресет оформления недоступен.")
             job.update(automatic_mode=options.automatic_mode, appearance=appearance,
-                       start_when_ready=options.start_when_ready,
+                       start_when_ready=options.start_when_ready, budget_usd=options.budget_usd,
                        analysis_mode="stories" if options.automatic_mode == "manual" else options.automatic_mode)
         return manager.start(job, "load") if options.url.strip() else job.read()
 
@@ -508,6 +514,17 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     def read_job(job_id: str):
         job = manager.get(job_id)
         state = job.read()
+        if state.get("files"):
+            manifest = (editor.read_json(job.output / "manifest.json") or {}).get("clips", {})
+            clips = {clip["id"]: clip for clip in state["clips"]}
+            by_file = {entry["file"]: (clips.get(clip_id), entry.get("key"))
+                       for clip_id, entry in manifest.items()}
+            state["exports"] = []
+            for file in state["files"]:
+                clip, key = by_file.get(file, (None, None))
+                title = ((clip.get("overlay_title") or {}).get("text") or clip["title"]) if clip else Path(file).stem
+                duration = clip["end"] - clip["start"] if clip else None
+                state["exports"].append(dict(file=file, title=title, duration=duration, key=key))
         for clip in state["clips"]:
             coverage.refresh_review_counts(clip)
         if state["status"] == "preview" and any(effective(state, c) for c in state["clips"]):
@@ -714,7 +731,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if job.id != source_job.id:
                 source_job.update(manual_imports={**state.get("manual_imports", {}), key: job.id})
             if clips and state.get("start_when_ready") and job.id == source_job.id:
-                return manager.start_automatic(job)
+                return manager.start_automatic(job, budget_usd=state.get("budget_usd"))
             return updated
 
     @app.get("/api/jobs/{job_id}/manual-annotations", dependencies=write)
@@ -937,6 +954,21 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         rows = [dict(text=r["text"], start=round(offset+r["start"],3), end=round(offset+r["end"],3))
                 for r in saved or [] if offset+r["start"] < hi+3 and offset+r["end"] > lo-3][:80]
         return {"rows": rows}
+
+    @app.post("/api/jobs/{job_id}/retry-clip/{clip_id}", dependencies=write)
+    def retry_clip(job_id: str, clip_id: str):
+        job = manager.get(job_id)
+        with manager.lock:
+            state = job.read()
+            if (state["status"] != "review" or state.get("auto_stage") != "finished"
+                    or not any(issue["id"] == clip_id for issue in state.get("auto_issues") or [])):
+                raise media.EditError("Повтор этого клипа сейчас недоступен.")
+            clip = next((item for item in state["clips"] if item["selected"] and item["id"] == clip_id), None)
+            if clip is None:
+                raise media.EditError("Клип недоступен.")
+            clip.update(preview_key=None, manual_error=None)
+            return manager.start(job, "automatic", changes=dict(
+                clips=state["clips"], auto_retry_clip=clip_id, auto_stage="script" if state.get("dubbing") else "preview"))
 
     @app.post("/api/jobs/{job_id}/action", dependencies=write)
     def act(job_id: str, options: Action):
@@ -1188,20 +1220,34 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             raise HTTPException(404)
         return FileResponse(path, media_type=mime, headers={"Cache-Control": "no-cache"})
 
+    def exported_file(job, name):
+        if Path(name).name != name or name not in (job.read().get("files") or []):
+            raise HTTPException(404)
+        path = job.output / name
+        if not path.is_file():
+            raise HTTPException(404)
+        return path
+
+    @app.get("/api/jobs/{job_id}/exports/{name}")
+    def export_playback(job_id: str, name: str):
+        return FileResponse(exported_file(manager.get(job_id), name), media_type="video/mp4",
+                            headers={"Cache-Control": "no-cache"})
+
     @app.post("/api/jobs/{job_id}/open", dependencies=write)
-    def open_folder(job_id: str):
+    def open_folder(job_id: str, file: str | None = None):
         job = manager.get(job_id)
         state = job.read()
         partial = state["status"] in {"review", "failed", "paused"} and state.get("files")
         if (state["status"] != "done" and not partial) or not job.output.is_dir():
             raise media.EditError("Папка экспорта ещё недоступна.")
+        path = exported_file(job, file) if file else job.output
         if sys.platform == "darwin":
-            subprocess.Popen(["open", str(job.output)])
+            subprocess.Popen(["open", str(path)])
         elif sys.platform.startswith("win"):
-            os.startfile(str(job.output))
+            os.startfile(str(path))
         else:
-            subprocess.Popen(["xdg-open", str(job.output)])
-        return {"path": str(job.output)}
+            subprocess.Popen(["xdg-open", str(path)])
+        return {"path": str(path)}
 
     return app
 

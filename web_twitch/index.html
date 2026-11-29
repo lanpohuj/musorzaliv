@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>MUSORZALIV Studio</title>
-  <link rel="stylesheet" href="/ui/studio.css">
-  <script src="/ui/studio.js?v=automatic-entry" defer></script>
+  <link rel="stylesheet" href="/ui/studio.css?v=recovery">
+  <script src="/ui/studio.js?v=recovery-2" defer></script>
 </head>
 <body>
   <header class="masthead">
@@ -18,8 +18,8 @@
     <aside class="sidebar">
       <button type="button" id="new" class="button primary full">+ Новая задача</button>
       <button type="button" id="preferences-toggle" class="button secondary full">Мои предпочтения</button>
-      <h2>Задачи</h2>
-      <nav id="jobs" aria-label="Задачи"></nav>
+      <h2>История</h2>
+      <nav id="jobs" aria-label="История"></nav>
     </aside>
 
     <main>
@@ -66,6 +66,15 @@
             <input class="visually-hidden" id="local" type="file" accept=".mp4,.mov,.mkv,.webm,.m4v">
             <span id="local-name" class="muted">MP4, MOV, MKV или WebM</span>
           </div>
+          <details>
+            <summary>Расширенные настройки</summary>
+            <label for="new-budget">Лимит расходов в USD</label>
+            <input id="new-budget" type="number" min="0" step="0.01" placeholder="Без лимита" form="url-form">
+            <div class="controls-row">
+              <button type="button" id="fish-credit" class="button secondary">Проверить баланс Fish Audio</button>
+              <small id="fish-credit-result" aria-live="polite"></small>
+            </div>
+          </details>
         </section>
       </section>
 
@@ -147,8 +156,10 @@
         </section>
         <section id="clips" class="clip-list" aria-label="Подобранные фрагменты" hidden></section>
         </details>
-        <section id="exports" class="panel" hidden><h2>Готовые файлы</h2><p id="folder" class="muted"></p><ul id="files"></ul></section>
-        <details id="story-overview" class="panel" hidden><summary></summary><ol></ol></details>
+        <section id="exports" class="panel" hidden>
+          <div class="controls-row"><h2>Готовые клипы</h2><button id="open-exports" type="button" class="button secondary">Открыть папку</button></div>
+          <ul id="files"></ul>
+        </section>
       </section>
     </main>
   </div>

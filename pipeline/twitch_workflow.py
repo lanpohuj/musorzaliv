@@ -13,7 +13,7 @@ from math import ceil
 import os
 import shutil
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, time
 from pathlib import Path
 import re
 from threading import Lock, RLock
@@ -1199,6 +1199,7 @@ class Job:
             for block in previous:
                 if (block.get("timing_status") in {"tts_review", dub_timing.TIMING_REVIEW}
                         and (block.get("dub_qa_version") != dub_timing.QA_VERSION
+                             or state.get("auto_retry_clip") == clip["id"]
                              or state.get("manual_mode") and not block.get("dub_qa_automatic"))):
                     block["timing_status"] = "ready"
                     block.pop("timing_reason", None)
@@ -2145,12 +2146,17 @@ class Jobs:
         records = []
         for record in self.root.glob("*/job.json"):
             try:
-                modified = record.stat().st_mtime
+                folder_info = record.parent.stat()
             except FileNotFoundError:
                 continue
             state = editor.read_json(record)
             if state and (include_pending or not state.get("live_pending") or state["status"] == "failed"):
-                records.append((modified, {field: state.get(field) for field in ("id", "label", "status")}))
+                created = state.get("created_at") or getattr(folder_info, "st_birthtime", folder_info.st_mtime)
+                summary = {field: state.get(field) for field in ("id", "label", "status")}
+                summary.update(created_at=created, clip_count=len(state.get("files") or []),
+                               auto_finished=state.get("auto_stage") == "finished",
+                               auto_issues=bool(state.get("auto_issues")))
+                records.append((created, summary))
         return [entry for _, entry in sorted(records, key=lambda pair: -pair[0])]
 
     def recover(self) -> None:
@@ -2158,11 +2164,15 @@ class Jobs:
             if state["status"] == "automating":
                 self.worker.submit(self._run, self.get(state["id"]), "automatic")
                 continue
-            if state["status"] == "source_ready":
+            if state["status"] in {"source_ready", "loading"}:
                 job = self.get(state["id"])
                 record = job.read()
-                if record.get("start_when_ready") and record.get("automatic_mode") in {"stories", "highlights"}:
-                    self.worker.submit(self._run, job, "auto-ready", self._continue_after_load)
+                if record.get("start_when_ready"):
+                    if state["status"] == "loading":
+                        self.worker.submit(self._run, job, "load", self._continue_after_load)
+                        continue
+                    if record.get("automatic_mode") in {"stories", "highlights"}:
+                        self.worker.submit(self._run, job, "auto-ready", self._continue_after_load)
             if state["status"] == "watching":
                 self.get(state["id"]).update(status="live_done", error="Наблюдение прервано при закрытии студии.", progress=None)
             elif state["status"] in BUSY.values():
@@ -2206,7 +2216,7 @@ class Jobs:
         root.mkdir(parents=True, mode=0o700)
         job = Job(root, self.outputs)
         editor.write_json(job.record, {"id": job_id, "vod": vod, "label": f"Twitch {vod}" if vod else label,
-                                       "status": "created", "clips": [], "progress": None, "error": None,
+                                       "status": "created", "created_at": time(), "clips": [], "progress": None, "error": None,
                                        "overlay_mode": overlay_mode, "youtube_url": youtube,
                                        **({"dubbing": dubbing} if dubbing is not None else {})})
         return job
@@ -2369,7 +2379,7 @@ class Jobs:
     def _continue_after_load(self, job: Job) -> None:
         state = job.read()
         if state.get("start_when_ready") and state.get("automatic_mode") in {"stories", "highlights"}:
-            self.start_automatic(job)
+            self.start_automatic(job, budget_usd=state.get("budget_usd"))
 
     @staticmethod
     def _run(job: Job, action: str, after_load=None) -> None:
