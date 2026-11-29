@@ -470,9 +470,17 @@ function renderActions() {
     for (const issue of job.auto_issues || []) panel.append(element("p", {textContent: issue.title + " · " + issue.reason}));
     if (job.files?.length) panel.append(button("Открыть готовые MP4", () => perform(() => json(route("/open"), {method:"POST"}))));
   } else if (!job.automatic_mode && job.source_info && ["source_ready", "review", "scripted", "preview", "done"].includes(job.status)) {
-    primary.append(button("Создать нарезки из этого видео", () => perform(async () => {
-      apply(await json(route("/rescan?automatic=true"), {method:"POST"}));
-    }), "primary"));
+    if (job.manual_mode && job.clips.some(clip => clip.selected)) {
+      primary.append(button("Создать нарезки", () => perform(async () => {
+        apply(await json(route("/action"), {method:"POST", json:{
+          action:"automatic", dubbing:job.dubbing !== false, confirm_manual_cost:true,
+        }}));
+      }), "primary"));
+    } else if (!job.manual_mode) {
+      primary.append(button("Создать нарезки из этого видео", () => perform(async () => {
+        apply(await json(route("/rescan?automatic=true"), {method:"POST"}));
+      }), "primary"));
+    }
     if (job.files?.length) primary.append(button("Открыть готовые MP4", () => perform(() => json(route("/open"), {method:"POST"}))));
   } else if (job.status === "watching") {
     primary.append(button("Завершить наблюдение", () =>

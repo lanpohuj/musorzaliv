@@ -294,3 +294,41 @@ class ManualAnnotationTests(unittest.TestCase):
             self.assertEqual(outputs[0]["title"]["text"], "Мой заголовок для первого эпизода")
             profile = editorial_preferences.Preferences(editorial_preferences.profile_path(jobs.root))
             self.assertEqual((profile.summary()["likes"], profile.summary()["dislikes"]), (12, 0))
+class AutomaticManualRecoveryTests(unittest.TestCase):
+    def test_saved_manual_translation_retries_legacy_tts_without_visual_search(self):
+        from unittest.mock import patch
+        from pipeline import asr_review, translation_coverage as coverage, dub_timing
+        from pipeline.twitch_workflow import Jobs
+        from pipeline import twitch_editor as editor
+
+        class CachedEditor:
+            def translation_stage(self, *args):
+                raise AssertionError("Verified translation must come from the saved project")
+
+            def close(self):
+                pass
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            job = Jobs(root/"jobs", root/"outputs").create("", "Saved")
+            rows = asr_review.SpeechRows([dict(start=0., end=2., text="This game works.")],
+                                        dict(status="success", intervals=[], language="en"))
+            block = coverage.source_blocks(["fingerprint", 0., 3.], rows)[0]
+            block.update(translated_text="Эта игра работает.", adapted_text="Эта игра работает.",
+                         speaker="unknown", emotion="neutral", coverage_status="human_verified",
+                         timing_status="tts_review", dub_qa_version=dub_timing.QA_VERSION,
+                         timing_reason="Previous TTS reading failed")
+            clip = dict(id="clip", selected=True, title="Saved episode", start=0., end=3.,
+                        translation_blocks=[block], turns=[])
+            job.update(status="automating", source="source.mp4", source_info=dict(duration=3., audio=True),
+                       manual_mode=True, automatic_mode="manual", dubbing=True, clips=[clip])
+            job.source.touch()
+            transcript = job.folder/"clip"/"speech.json"
+            with (patch.object(job, "_clip_speech", return_value=("script", "fingerprint", {}, transcript, rows, "other")),
+                  patch.object(job, "_manual_content", side_effect=AssertionError("Visual search forbidden")),
+                  patch.object(editor, "create_editor", return_value=CachedEditor())):
+                job.script()
+            result = job.read()["clips"][0]
+            self.assertTrue(result["scripted"])
+            self.assertEqual(result["turns"][0]["voice_assignment"], "default")
+            self.assertEqual((result["start"], result["end"]), (0., 3.))

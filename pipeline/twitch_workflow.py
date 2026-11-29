@@ -1191,14 +1191,15 @@ class Job:
             return value
 
         previous = clip.get("translation_blocks", [])
-        if clip.get("editorial_end_repair"):
+        if clip.get("editorial_end_repair") or state.get("manual_mode") and state.get("status") == "automating":
             available = {old["id"] for old in previous}
             previous = [*previous, *(row for row in coverage.reuse_trimmed_translation(blocks, previous)
                                       if row["id"] not in available)]
         if state.get("status") == "automating":
             for block in previous:
                 if (block.get("timing_status") in {"tts_review", dub_timing.TIMING_REVIEW}
-                        and block.get("dub_qa_version") != dub_timing.QA_VERSION):
+                        and (block.get("dub_qa_version") != dub_timing.QA_VERSION
+                             or state.get("manual_mode") and not block.get("dub_qa_automatic"))):
                     block["timing_status"] = "ready"
                     block.pop("timing_reason", None)
                     block.pop("tts_recognized", None)
@@ -1217,7 +1218,9 @@ class Job:
         start, end = clip["start"], clip["end"]
         identity, fingerprint, provenance, transcript_path, transcript, detected = (
             speech_data or self._clip_speech(clip, speech, has_audio))
-        if self.read().get("status") == "automating" and manual_trace is None:
+        state = self.read()
+        automatic = state.get("status") == "automating"
+        if automatic and not state.get("manual_mode") and manual_trace is None:
             refined_end = dub_timing.unfinished_transition_end(clip, transcript)
             if refined_end is not None:
                 clip.update(end=refined_end, editorial_end_repair=dict(previous_end=end, end=refined_end,
@@ -1249,7 +1252,7 @@ class Job:
             clip["speech_warnings"] = [f"{w['source_start']:.2f} с · {w['message']}" for w in warnings]
             if manual_trace is not None:
                 clip["translation_reviewed"] = True
-            if not clip.get("story_id"):
+            if not clip.get("story_id") and not (automatic and state.get("manual_mode")):
                 clip["ad_at"] = media.choose_ad_point(clip)
             return True
 
@@ -1286,7 +1289,7 @@ class Job:
                     speech_warnings=warnings, speech_reviewed=bool(clip.get("speech_reviewed") and not warnings))
         if manual_trace is not None:
             clip["translation_reviewed"] = True
-        if not clip.get("story_id"):
+        if not clip.get("story_id") and not (automatic and state.get("manual_mode")):
             clip["ad_at"] = media.choose_ad_point(clip)
         return True
 
@@ -1309,7 +1312,7 @@ class Job:
             return model
 
         trace = (SelectionTrace(self.folder, source_hash(self.source), data["source_info"]["duration"], "manual-script")
-                 if data.get("manual_mode") else None)
+                 if data.get("manual_mode") and data["status"] != "automating" else None)
         translation_trace = trace or SelectionTrace(
             self.folder, source_hash(self.source), data["source_info"].get("duration", 0), "translation")
         self.update(translation_trace=translation_trace.path.name,
@@ -1381,7 +1384,7 @@ class Job:
             proxy.unlink(missing_ok=True)
         clip.update(cameras=editor.camera_spans(result.cameras, start, end-start), camera_review=key)
 
-    def _overlay_title(self, clip, model, transcript, work, used, *, trace=None):
+    def _overlay_title(self, clip, model, transcript, work, used, *, trace=None, allow_remote=True):
         bounds = [clip["start"], clip["end"]]
         previous = clip.get("overlay_title") or {}
         regenerate = clip.get("regenerate_title", False)
@@ -1397,6 +1400,8 @@ class Job:
         prompt = TITLE_PROMPT + "\n" + json.dumps(context, ensure_ascii=False)
         fallback = clip["title"] if not previous or previous.get("bounds") == bounds else clip.get("reason", "")
         answer = title_result(None, fallback, used=used, start=clip["start"])
+        if not allow_remote:
+            return dict(answer, bounds=bounds)
         if clip.get("manual_content"):
             if not callable(getattr(model, "query", None)):
                 raise media.EditError("Настройте провайдера, чтобы подготовить AI-заголовки, или введите заголовок вручную.")
@@ -1453,11 +1458,12 @@ class Job:
         speech = self.local_speech
         model = fish = None
         trace = (SelectionTrace(self.folder, source_hash(self.source), data["source_info"]["duration"], "manual-preview")
-                 if data.get("manual_mode") else None)
+                 if data.get("manual_mode") and data["status"] != "automating" else None)
         if trace:
             self.update(manual_trace=trace.path.name)
         failures = []
         auto = data.get("status") == "automating"
+        original_manual = auto and data.get("manual_mode") and not dubbing
         repair_trace = None
 
         def get_model():
@@ -1501,7 +1507,7 @@ class Job:
                 previous_end = turn["end"]
             work = self.folder / clip["id"]
             work.mkdir(exist_ok=True)
-            if mode != "title_only" and clip.get("camera_mode") == "auto":
+            if not original_manual and mode != "title_only" and clip.get("camera_mode") == "auto":
                 if model is None:
                     model = editor.create_editor()
                 self._review_camera(clip, model, work)
@@ -1521,7 +1527,8 @@ class Job:
             needs_ad_check = bool(from_story_map and data.get("ad") and clip.get("ad_enabled", True))
             if not dubbing:
                 needs_speech = bool(data["source_info"]["audio"] and (
-                    captions_enabled or needs_title or needs_ad_check or (title_enabled and not from_story_map)))
+                    captions_enabled or needs_ad_check or
+                    not original_manual and (needs_title or title_enabled and not from_story_map)))
                 provenance = speech.provenance(source_language, False) if needs_speech else None
                 clip["original_asr"] = provenance
                 if needs_speech:
@@ -1549,11 +1556,12 @@ class Job:
             if needs_ad_check and not dubbing and split is not None and any(row["start"] < split < row["end"] for row in transcript):
                 raise media.EditError(f"Реклама в клипе «{clip['title']}» прерывает исходную реплику.")
             if title_enabled:
-                if trace and not clip.get("manual_content"):
+                if trace and not original_manual and not clip.get("manual_content"):
                     self._manual_content(clip, speech, data["source_info"]["audio"], get_model, trace)
-                if needs_title and model is None and editor.analysis_config()[2]:
+                if not original_manual and needs_title and model is None and editor.analysis_config()[2]:
                     model = editor.create_editor()
-                clip["overlay_title"] = self._overlay_title(clip, model, transcript, work, used_titles, trace=trace)
+                clip["overlay_title"] = self._overlay_title(clip, model, transcript, work, used_titles, trace=trace,
+                                                           allow_remote=not original_manual)
                 used_titles.add(clip["overlay_title"]["text"].casefold())
                 self.update(clips=clips)
             title = clip["overlay_title"]["text"] if title_enabled else ""
@@ -1658,7 +1666,7 @@ class Job:
                                 block["timing_status"] = error.timing_status
                                 block["timing_reason"] = str(error)
                                 block["tts_recognized"] = error.recognized
-                                block["dub_qa_version"] = dub_timing.QA_VERSION
+                                block.update(dub_qa_version=dub_timing.QA_VERSION, dub_qa_automatic=auto)
                         clip.update(translation_status=coverage.NEEDS_REVIEW, scripted=False, preview_key=None,
                                     dub_status=error.timing_status)
                         raise coverage.ReviewRequired(f"«{clip['title']}», {turn['start']:.2f} с. {error}") from error
@@ -2188,7 +2196,9 @@ class Jobs:
         with self.lock:
             state = original.read()
             completed = {"source_ready", "review", "scripted", "preview", "done"} if automatic else {"review", "scripted", "preview", "done"}
-            if (state.get("manual_mode") and not automatic or state["status"] not in completed
+            if state.get("manual_mode"):
+                raise media.EditError("Запустите нарезку по меткам в существующей задаче.")
+            if (state["status"] not in completed
                     or original.id in self.uploading):
                 raise media.EditError("Дождитесь завершения текущего этапа.")
             if not state.get("source_info") or not state.get("source") or not original.source.is_file():

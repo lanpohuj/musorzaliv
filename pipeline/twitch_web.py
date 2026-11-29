@@ -943,13 +943,24 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if state["status"] == "analyzing" and action in {"analyze", "retry", "more"}:
                 return dict(state, pause_requested=job.pause_marker.exists())
             if action == "automatic":
-                if not options.confirm_manual_cost or not state.get("automatic_mode"):
+                mode = "manual" if state.get("manual_mode") else state.get("automatic_mode")
+                dubbing = state.get("dubbing", True) if options.dubbing is None else options.dubbing
+                if not options.confirm_manual_cost or not mode:
                     raise media.EditError("Подтвердите общий бюджет задачи.")
                 if state.get("auto_stage") == "finished" or not state.get("source_info"):
                     raise media.EditError("Обработка недоступна для этого состояния задачи.")
-                if state.get("automatic_mode") == "manual" and not state.get("clips"):
+                if mode == "manual" and (not state.get("manual_mode") or not any(c["selected"] for c in state["clips"])):
                     raise media.EditError("Добавьте ручную разметку.")
-                if editor.analysis_config()[0] != "River":
+                if mode == "manual":
+                    if not state.get("source") or not job.source.is_file():
+                        raise media.EditError("Исходное видео для ручных меток недоступно.")
+                    fingerprint = state.get("editorial_source")
+                    if fingerprint and fingerprint != source_hash(job.source):
+                        raise media.EditError("Исходное видео изменилось. Выберите исходник этой разметки.")
+                    duration = state["source_info"]["duration"]
+                    if any(not 0 <= c["start"] < c["end"] <= duration+.001 for c in state["clips"] if c["selected"]):
+                        raise media.EditError("Одна из ручных меток выходит за границы исходника.")
+                if (mode != "manual" or dubbing) and editor.analysis_config()[0] != "River":
                     raise media.EditError("Для автоматической обработки с учётом расходов настройте River.")
                 voices = state.get("voices")
                 if not voices:
@@ -958,11 +969,15 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                         if all(editor.VOICE_ID.fullmatch(saved.get(role) or "") for role in ("streamer", "guest")):
                             voices = saved
                             break
+                initial_stage = "analysis"
+                if mode == "manual":
+                    initial_stage = "script" if dubbing else "preview"
                 return manager.start(job, action, river_confirmation=options.river_confirmation,
-                                     changes=dict(auto_stage=state.get("auto_stage") or "analysis",
+                                     changes=dict(automatic_mode=mode, dubbing=dubbing,
+                                                  auto_stage=state.get("auto_stage") or initial_stage,
                                                   budget_usd=options.budget_usd,
                                                   voices=voices or dict(streamer=None, guest=None),
-                                                  story_visual=state.get("analysis_mode") == "stories"))
+                                                  story_visual=mode == "stories"))
             if action == "pause":
                 return manager.pause_analysis(job)
             if action == "asr-retry":

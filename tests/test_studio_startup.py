@@ -14,6 +14,49 @@ from pipeline.twitch_workflow import Jobs
 
 
 class StudioStartupTests(unittest.TestCase):
+    def test_saved_manual_job_exports_original_sound_in_place_without_providers(self):
+        from dataclasses import asdict
+        from pipeline import twitch_media as media
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = Jobs(root/"jobs", root/"out")
+            job = self.fixture(manager, "Saved marks")
+            media.ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=3",
+                         "-f", "lavfi", "-i", "sine=f=441:r=48000:d=3",
+                         "-c:v", "libx264", "-c:a", "aac", str(job.source))
+            clips = [dict(id=str(i), title=f"Эпизод {i}", start=lo, end=hi,
+                          selected=True, turns=[], camera_mode="off")
+                     for i, (lo, hi) in enumerate([(0., 1.5), (1.4, 3.)], 1)]
+            job.update(status="review", manual_mode=True, overlay_mode="title_only", dubbing=True,
+                       source_info=asdict(media.probe(job.source)), clips=clips)
+            with (patch.object(editor, "create_editor", side_effect=AssertionError("Cloud analysis forbidden")),
+                  patch.object(editor, "FishVoices", side_effect=AssertionError("Fish forbidden")),
+                  TestClient(create_app(manager), base_url="http://localhost") as client):
+                headers = {"x-twitch-token": client.get("/api/status").json()["token"]}
+                action = f"/api/jobs/{job.id}/action"
+                options = dict(action="automatic", dubbing=False, confirm_manual_cost=True)
+                job.update(editorial_source="a"*64)
+                self.assertEqual(client.post(action, headers=headers, json=options).status_code, 400)
+                job.update(editorial_source=editor.source_hash(job.source))
+                response = client.post(action, headers=headers, json=options)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["id"], job.id)
+                self.assertEqual(response.json()["auto_stage"], "preview")
+                deadline = time.monotonic()+60
+                while job.read()["status"] == "automating" and time.monotonic() < deadline:
+                    time.sleep(.05)
+            state = job.read()
+            self.assertEqual(state["status"], "done", state.get("error"))
+            self.assertEqual(len(state["files"]), 2)
+            manifest = editor.read_json(job.output/"manifest.json")["clips"]
+            for clip in clips:
+                row = manifest[clip["id"]]
+                self.assertEqual((row["source_start"], row["source_end"]), (clip["start"], clip["end"]))
+                info = media.probe(job.output/row["file"])
+                self.assertTrue(info.audio)
+                self.assertEqual((info.width, info.height), (1080, 1920))
+
     def test_saved_source_can_start_an_automatic_copy_without_running_analysis(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

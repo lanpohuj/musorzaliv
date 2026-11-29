@@ -113,7 +113,7 @@ def dependent_boundary(previous, following):
 
 def _near(sorted_times, at, radius):
     index = bisect_left(sorted_times, at-radius)
-    return index < len(sorted_times) and sorted_times[index] <= at+radius
+    return index < len(sorted_times) and bool(sorted_times[index] <= at+radius)
 
 
 def _candidates(speech, markers, scenes, duration):

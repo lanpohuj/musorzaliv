@@ -9,6 +9,17 @@ def dialogue(start, end, theme):
 
 
 class FullStoryTests(unittest.TestCase):
+    def test_story_map_serializes_in_memory_numpy_asr_times_with_scene_evidence(self):
+        import json
+        import numpy as np
+        from pipeline import narrative
+
+        speech = [dict(start=np.float64(0.1), end=np.float64(12.0), text="We finished the first plan."),
+                  dict(start=np.float64(14.0), end=np.float64(24.0), text="Now let's talk about the next job.")]
+        story = narrative.build("fixture", 30., dict(speech=speech, scenes=[14.]))
+        self.assertIs(story["boundary_candidates"][0]["visual_cut"], True)
+        json.dumps(story, allow_nan=False)
+
     def test_complete_partition_keeps_long_story_and_interlude(self):
         speech = dialogue(0, 76, "engine cylinder spark") + dialogue(90, 250, "lake kayak rowing")
         evidence = dict(speech=speech, markers=[{"at": 76, "text": "Interlude"}, {"at": 90, "text": "Kayak"}],
