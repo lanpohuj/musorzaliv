@@ -1,0 +1,186 @@
+"""Persistent spending reservations for an automatic Studio job."""
+from contextvars import ContextVar
+import math
+from threading import Lock
+from uuid import uuid4
+
+from .river_analysis_state import RiverAnalysisStop
+from .speech_integrity import write_json
+from .twitch_editor import read_json
+
+active_budget = ContextVar("studio_job_budget", default=None)
+ledger_lock = Lock()
+FISH_RATES = {"s2.1-pro": 15., "s2.1-pro-free": 0., "s2-pro": 15.}
+
+
+class BudgetExceeded(RiverAnalysisStop):
+    pass
+
+
+class Budget:
+    def __init__(self, folder, limit):
+        self.path = folder / "automation-spend.json"
+        self.limit = limit
+
+    def entries(self):
+        if not self.path.exists():
+            return {}
+        entries = read_json(self.path)
+        if not isinstance(entries, dict):
+            raise BudgetExceeded("Не удалось прочитать журнал расходов.")
+        return entries
+
+    def reserve(self, provider, amount):
+        if amount is None or not math.isfinite(amount) or amount < 0:
+            raise BudgetExceeded(f"Неизвестен тариф {provider}.")
+        with ledger_lock:
+            entries = self.entries()
+            spent = sum(row["usd"] for row in entries.values())
+            if self.limit is not None and round(spent + amount, 9) > self.limit:
+                raise BudgetExceeded("Достигнут общий лимит River и Fish Audio.")
+            key = uuid4().hex
+            entries[key] = dict(provider=provider, usd=amount, status="reserved")
+            write_json(self.path, entries)
+            return key
+
+    def settle(self, key, amount):
+        with ledger_lock:
+            entries = self.entries()
+            entries[key].update(usd=amount, status="estimated")
+            write_json(self.path, entries)
+
+
+    def release(self, key):
+        with ledger_lock:
+            entries = self.entries()
+            if entries.get(key, {}).get("status") == "reserved":
+                del entries[key]
+                write_json(self.path, entries)
+
+
+def story_clip(state, row):
+    from .twitch_web import curated_clip
+    proposal = dict(row, candidate_id=row["story_id"], peak=row.get("payoff_time") or (row["start"]+row["end"])/2,
+                    kind="story", reason=row["recommendation_reason"], evidence=row["payoff"])
+    clip = curated_clip(state, row["start"], row["end"], row["title"], proposal)
+    clip.update(start=row["start"], end=row["end"])
+    point = row["recommended_ad_point"]
+    if point is None:
+        clip["ad_enabled"] = False
+    else:
+        clip["ad_at"] = round(point-row["start"], 6)
+    return clip
+
+
+def preview_selected(worker):
+    from .twitch_media import EditError
+
+    state = worker.read()
+    blocked = None
+    for clip in state["clips"]:
+        if not clip["selected"] or state.get("dubbing") and not clip.get("scripted"):
+            continue
+        if worker.exportable_preview(state, clip):
+            continue
+        worker.update(preview_focus=clip["id"])
+        try:
+            worker.preview()
+        except BudgetExceeded as error:
+            blocked = error
+        except RiverAnalysisStop:
+            raise
+        except EditError as error:
+            current = worker.read()["clips"]
+            item = next(c for c in current if c["id"] == clip["id"])
+            item.update(manual_error=str(error), preview_key=None)
+            worker.update(clips=current)
+    return blocked
+
+
+def publish_ready(worker):
+    from .twitch_media import EditError
+
+    state = worker.read()
+    ready_ids = [c["id"] for c in state["clips"] if c["selected"] and worker.exportable_preview(state, c)
+                 and not c.get("dub_gaps") and not c.get("manual_error")]
+    if not ready_ids:
+        return state, {}
+    worker.update(export_focus_ids=ready_ids)
+    try:
+        worker.export()
+    except RiverAnalysisStop:
+        raise
+    except EditError:
+        if not any(c.get("manual_error") for c in worker.read()["clips"] if c["id"] in ready_ids):
+            raise
+    state = worker.read()
+    manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
+    exported = {c["id"]: manifest[c["id"]]["file"] for c in state["clips"]
+                if c["id"] in ready_ids and c["id"] in manifest and not c.get("manual_error")}
+    return state, exported
+
+
+def run(job):
+    """Each checkpoint advances only after the preceding operation persisted its artifacts."""
+    from .twitch_workflow import Job
+
+    class Worker(Job):
+        def update(self, **changes):
+            if "status" in changes:
+                changes["stage_status"] = changes.pop("status")
+            return super().update(**changes)
+
+    worker = Worker(job.folder, job.output.parent)
+    state = job.read()
+    scope = active_budget.set(Budget(job.folder, state["budget_usd"]))
+    try:
+        if state["auto_stage"] == "analysis":
+            if not state.get("manual_mode"):
+                worker.analyze()
+            state = job.read()
+            if state.get("analysis_mode") == "stories" and not state.get("manual_mode"):
+                parts = state["story_map"]["parts"]
+                clips = [story_clip(state, row) for row in parts if row["category"] == "recommended"
+                         and row.get("narrative", {}).get("status") == "VERIFIED"]
+                from .twitch_editor import stable_id
+                for clip in clips:
+                    clip["id"] = stable_id(["automatic-story", clip["story_id"], clip["start"], clip["end"]])
+                worker.update(clips=clips)
+            worker.update(auto_stage="script")
+        blocked = None
+        if job.read()["auto_stage"] == "script":
+            try:
+                if state.get("dubbing") and any(c["selected"] for c in job.read()["clips"]):
+                    worker.script()
+            except BudgetExceeded as error:
+                blocked = error
+            if blocked is None:
+                worker.update(auto_stage="preview")
+        if job.read()["auto_stage"] in {"script", "preview"}:
+            blocked = preview_selected(worker) or blocked
+            if blocked is None:
+                worker.update(auto_stage="export")
+        state, exported = publish_ready(worker)
+        files = list(exported.values())
+        if blocked is not None:
+            job.update(status="paused", files=files, export_focus_ids=None, error=str(blocked), progress=None)
+            return
+        issues = [dict(id=row["story_id"], title=row["title"], status="NEEDS_ATTENTION", reason=row["review_error"])
+                  for row in state.get("story_map", {}).get("parts", []) if row.get("review_error")]
+        for clip in state["clips"]:
+            if not clip["selected"] or clip["id"] in exported:
+                continue
+            gaps = clip.get("dub_gaps")
+            reason = clip.get("manual_error") or (f"Разрыв озвучки в интервалах {gaps}" if gaps
+                                                  else "Клип не прошёл подготовку к экспорту.")
+            status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
+            issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
+        notice = f"Требуют внимания: {len(issues)}" if issues else None
+        if not files and not issues:
+            notice = "Не найдено эпизодов, прошедших редакционную проверку."
+        job.update(status="review" if issues else "done", auto_stage="finished", export_focus_ids=None,
+                   auto_issues=issues, files=files, error=notice, progress=None)
+    except BudgetExceeded as error:
+        job.update(status="paused", error=str(error), progress=None)
+    finally:
+        active_budget.reset(scope)

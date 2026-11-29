@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import json
 import logging
+from math import ceil
 import os
 import shutil
 from tempfile import TemporaryDirectory
@@ -35,6 +37,7 @@ JOB_ID = re.compile(r"[a-f0-9]{12}")
 CLIP_ID = re.compile(r"[a-f0-9]{20}")
 
 BUSY = {
+    "automatic": "automating",
     "load": "loading",
     "analyze": "analyzing",
     "manual-asr": "transcribing",
@@ -45,6 +48,7 @@ BUSY = {
     "export": "exporting",
 }
 NEXT = {
+    "automatic": {"source_ready", "review", "failed", "paused"},
     "load": {"created"},
     "analyze": {"source_ready"},
     "manual-asr": {"review"},
@@ -89,6 +93,18 @@ class Job:
 
     def progress(self, message: str, done: int, total: int) -> None:
         self.update(progress={"message": message, "done": done, "total": total})
+
+    @cached_property
+    def local_speech(self):
+        return editor.LocalSpeech()
+
+    @cached_property
+    def source_verifier(self):
+        path = os.environ.get("TWITCH_SOURCE_VERIFIER_PATH") or os.environ.get("TWITCH_TTS_VERIFIER_PATH")
+        if path and (Path(path) / "model.bin").is_file():
+            settings = dict(self.local_speech._resolve_transcriber_cfg(), model_size=path)
+            return editor.LocalSpeech({"whisper": settings})
+        return None
 
     def prepare_source(self) -> None:
         state = self.read()
@@ -791,7 +807,7 @@ class Job:
                 for pos in range(0, len(nominated), concurrency):
                     progress("Редакторская проверка", pos, len(nominated))
                     batch = nominated[pos:pos+concurrency]
-                    futures = [workers.submit(review_one, seed) for seed in batch]
+                    futures = [workers.submit(copy_context().run, review_one, seed) for seed in batch]
                     for seed, future in zip(batch, futures):
                         item, spent, rejection = future.result()
                         collect(spent)
@@ -934,6 +950,27 @@ class Job:
         transcript_path = folder / f"speech-{identity}.json"
         transcript = self._reviewed_speech(speech, folder, has_audio, start, end, None, False,
                                            fingerprint=fingerprint, provenance=provenance)
+        automatic = self.read().get("status") == "automating"
+        if automatic and has_audio and transcript.review["intervals"]:
+            repaired = self._retry_clip_speech(clip, speech, transcript, fingerprint)
+            if repaired is not transcript:
+                identity = editor.stable_id([identity, repaired])
+                transcript_path = folder / f"speech-{identity}.json"
+                transcript = repaired
+        if automatic and has_audio and transcript and not transcript.review["intervals"]:
+            from . import speaker_diarization
+            try:
+                speaker_map = speaker_diarization.diarize(self.source, folder, start, end, fingerprint)
+            except (media.EditError, RuntimeError, OSError) as error:
+                LOG.warning("speaker diarization unavailable for clip %s (%s)", clip["id"], type(error).__name__)
+                speaker_map = None
+            if speaker_map:
+                assigned = speaker_diarization.assign_rows(transcript, speaker_map["spans"])
+                labeled = asr_review.SpeechRows(assigned, dict(transcript.review, speaker_map=speaker_map["id"]))
+                labeled.cache_name = transcript.cache_name
+                transcript = labeled
+                identity = editor.stable_id([identity, speaker_map["id"], assigned])
+                transcript_path = folder / f"speech-{identity}.json"
         russian_only = bool(transcript) and all(
             not tokens(row["text"]) or sum("а" <= ch <= "я" or ch == "ё" for ch in row["text"].casefold())
             >= sum("a" <= ch <= "z" for ch in row["text"].casefold()) for row in transcript)
@@ -942,6 +979,64 @@ class Job:
         if editor.read_json(transcript_path) != transcript:
             editor.write_json(transcript_path, transcript)
         return identity, fingerprint, provenance, transcript_path, transcript, detected
+
+    def _retry_clip_speech(self, clip, speech, transcript, fingerprint):
+        """Retry a few unresolved source intervals and adopt only independently timed speech."""
+        folder = self.folder / clip["id"]
+        issues = sorted(transcript.review["intervals"], key=lambda issue:
+                        issue["source_end"] - issue["source_start"], reverse=True)
+        verifier = self.source_verifier
+        retries = 0
+        for issue in issues:
+            lo, hi = issue["source_start"], issue["source_end"]
+            if (issue["reason"] not in {"vad_without_asr", "unconfirmed_retry", "retry_failed"}
+                    or not clip["start"] <= lo < hi <= clip["end"]
+                    or hi-lo > asr_review.MAX_RETRY_SECONDS):
+                continue
+            if retries >= 2 * asr_review.MAX_RETRIES:
+                break
+            retries += 1
+            recognizer = verifier or speech
+            retry_provenance = recognizer.provenance(None, False)
+            window_start = max(clip["start"], lo-1.35)
+            window_end = min(clip["end"], hi+1.35)
+            retry = self._reviewed_speech(recognizer, folder, True, window_start, window_end, None, False,
+                                          fingerprint=fingerprint, provenance=retry_provenance)
+            merged = asr_review.merge_verified_retry(transcript, retry, clip["start"], lo, hi, retry_start=window_start)
+            method = "words_added"
+            if (merged is None and verifier and issue["reason"] == "vad_without_asr"
+                    and asr_review.confirm_boundary_agreement(transcript, retry, clip["start"], lo, hi, window_start)):
+                remaining = [row for row in transcript.review["intervals"] if row is not issue]
+                merged = asr_review.SpeechRows(transcript, dict(transcript.review, intervals=remaining,
+                                                               status="uncertain" if remaining else "success"))
+                method = "independent_boundary_agreement"
+            if merged is not None:
+                merged.cache_name = transcript.cache_name
+                merged.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []),
+                    dict(bounds=[lo, hi], cache_name=retry.cache_name, asr=retry_provenance, method=method)]
+                transcript = merged
+        pending = transcript.review["intervals"]
+        if (verifier and 0 < len(pending) <= 4 and all(
+                row["reason"] == "vad_without_asr" and row["source_end"]-row["source_start"] <= .7
+                for row in pending)):
+            language = transcript.review.get("language")
+            provenance = verifier.provenance(language, False)
+            alternate = self._reviewed_speech(
+                verifier, folder, True, clip["start"], clip["end"], language, False,
+                fingerprint=fingerprint, provenance=provenance,
+            )
+            resolved = [row for row in pending if asr_review.confirm_contextual_coverage(
+                transcript, alternate, clip["start"], row["source_start"], row["source_end"])]
+            if resolved:
+                remaining = [row for row in pending if row not in resolved]
+                evidence = [dict(bounds=[row["source_start"], row["source_end"]], cache_name=alternate.cache_name,
+                                 asr=provenance, method="full_clip_boundary_agreement") for row in resolved]
+                cache_name = transcript.cache_name
+                transcript = asr_review.SpeechRows(transcript, dict(
+                    transcript.review, intervals=remaining, status="uncertain" if remaining else "success",
+                    automatic_retries=[*transcript.review.get("automatic_retries", []), *evidence]))
+                transcript.cache_name = cache_name
+        return transcript
 
     def _reviewed_speech(self, speech, folder, has_audio, start, end, language, vad, *,
                          fingerprint=None, provenance=None, refresh=False):
@@ -1096,6 +1191,17 @@ class Job:
             return value
 
         previous = clip.get("translation_blocks", [])
+        if clip.get("editorial_end_repair"):
+            available = {old["id"] for old in previous}
+            previous = [*previous, *(row for row in coverage.reuse_trimmed_translation(blocks, previous)
+                                      if row["id"] not in available)]
+        if state.get("status") == "automating":
+            for block in previous:
+                if (block.get("timing_status") in {"tts_review", dub_timing.TIMING_REVIEW}
+                        and block.get("dub_qa_version") != dub_timing.QA_VERSION):
+                    block["timing_status"] = "ready"
+                    block.pop("timing_reason", None)
+                    block.pop("tts_recognized", None)
         try:
             coverage.process(blocks, previous, call, before=before, after=after)
         finally:
@@ -1111,6 +1217,15 @@ class Job:
         start, end = clip["start"], clip["end"]
         identity, fingerprint, provenance, transcript_path, transcript, detected = (
             speech_data or self._clip_speech(clip, speech, has_audio))
+        if self.read().get("status") == "automating" and manual_trace is None:
+            refined_end = dub_timing.unfinished_transition_end(clip, transcript)
+            if refined_end is not None:
+                clip.update(end=refined_end, editorial_end_repair=dict(previous_end=end, end=refined_end,
+                            reason="Cut-off lead-in followed the verified conclusion"),
+                            scripted=False, preview_key=None, speech_reviewed=False)
+                if clip.get("ad_at") is not None and clip["ad_at"] >= refined_end-start:
+                    clip.update(ad_at=None, ad_enabled=False)
+                return self._script_clip(clip, model, speech, has_audio, translation_trace=translation_trace)
         if transcript.review["intervals"] and not clip.get("speech_reviewed"):
             clip.update(scripted=False, preview_key=None)
             raise asr_review.ReviewRequired("Проверьте отмеченные участки исходной речи перед переводом и дубляжом.")
@@ -1176,6 +1291,8 @@ class Job:
         return True
 
     def script(self) -> None:
+        from .automation import BudgetExceeded
+
         data = self.read()
         clips = data["clips"]
         focus = data.get("translation_focus")
@@ -1183,7 +1300,7 @@ class Job:
         if not data.get("dubbing", True):
             raise media.EditError("Включите русский дубляж, чтобы подготовить перевод.")
         model = None
-        speech = editor.LocalSpeech()
+        speech = self.local_speech
 
         def get_model():
             nonlocal model
@@ -1198,6 +1315,7 @@ class Job:
         self.update(translation_trace=translation_trace.path.name,
                     **({"manual_trace": trace.path.name} if trace else {}))
         failures = []
+        budget_stop = None
         used = set()
         try:
             for n, clip in enumerate(selected, 1):
@@ -1220,6 +1338,8 @@ class Job:
                                                                        self.folder / clip["id"], used, trace=trace)
                             used.add(clip["overlay_title"]["text"].casefold())
                     clip.pop("manual_error", None)
+                except BudgetExceeded as error:
+                    budget_stop = error
                 except RiverAnalysisStop:
                     self.update(clips=clips)
                     raise
@@ -1230,6 +1350,8 @@ class Job:
         finally:
             if model:
                 model.close()
+        if budget_stop:
+            raise budget_stop
         needs_review = failures or any(c["selected"] and not c.get("scripted") for c in clips)
         self.update(status="review" if needs_review else "scripted", progress=None, translation_focus=None,
                     error="Некоторые клипы требуют проверки. Выполненные результаты сохранены." if failures else None,
@@ -1302,6 +1424,8 @@ class Job:
                 for _ in range(2 if regenerate and previous else 1):
                     try:
                         result, _ = model.query(prompt, editor.OverlayTitles, proxy)
+                    except RiverAnalysisStop:
+                        raise
                     except media.EditError:
                         LOG.info("Title model unavailable for clip %s", clip["id"])
                         break
@@ -1324,14 +1448,17 @@ class Job:
         mode = data.get("overlay_mode", "subtitles_only")
         captions_enabled, title_enabled = layers(mode)
         dubbing = data.get("dubbing", True)
-        used_titles = set()
-        speech = editor.LocalSpeech()
+        used_titles = {other["overlay_title"]["text"].casefold() for other in clips
+                       if focus and other["id"] != focus and other.get("preview_key") and other.get("overlay_title")}
+        speech = self.local_speech
         model = fish = None
         trace = (SelectionTrace(self.folder, source_hash(self.source), data["source_info"]["duration"], "manual-preview")
                  if data.get("manual_mode") else None)
         if trace:
             self.update(manual_trace=trace.path.name)
         failures = []
+        auto = data.get("status") == "automating"
+        repair_trace = None
 
         def get_model():
             nonlocal model
@@ -1340,14 +1467,26 @@ class Job:
             return model
 
         def render_one(clip):
-            nonlocal model, fish
+            nonlocal model, fish, repair_trace
             self._ad(data, clip)
             if dubbing and clip.get("translation_status") == coverage.NEEDS_REVIEW:
                 raise coverage.ReviewRequired(f"«{clip['title']}»: подтвердите полный перевод и времена перед дубляжом.")
-            if dubbing and ((clip.get("asr_review") or {}).get("intervals") or clip.get("speech_warnings")) and not clip.get("speech_reviewed"):
+            if dubbing and asr_review.blocks_dubbing(clip, automatic=auto):
                 raise asr_review.ReviewRequired("Сверьте отмеченные места с оригиналом и подтвердите проверку в редакторе.")
             if dubbing and not clip.get("dub_original") and not clip.get("turns"):
                 raise coverage.ReviewRequired("Подготовьте и подтвердите перевод всех реплик этого клипа.")
+            if (auto and clip.get("story_id") and clip.get("transcript_file")
+                    and clip.get("visual_lead_start") != clip["start"]):
+                rows = editor.read_json(self.folder / clip["id"] / clip["transcript_file"]) or []
+                head = min(3., clip["end"]-clip["start"])
+                clip.update(visual_lead_start=clip["start"], visual_lead_frames=0)
+                if (len(rows) >= 2 and rows[1]["start"] <= head
+                        and dub_timing.editorial_intro_start(rows, max(.5, rows[0]["end"])) is not None):
+                    runs = media.black_frame_runs(self.source, head, source_start=clip["start"])
+                    if runs and runs[0][0] <= 1/media.FPS:
+                        _, black_end = runs[0]
+                        if dub_timing.editorial_intro_start(rows, black_end) is not None:
+                            clip["visual_lead_frames"] = ceil(black_end*media.FPS)+1
             if self.reuse_appearance(data, clip):
                 if clip.get("overlay_title"):
                     used_titles.add(clip["overlay_title"]["text"].casefold())
@@ -1428,37 +1567,98 @@ class Job:
                         self.update(clips=clips)
                     return
             parts, cues, resolved = [], [], []
+            clip.pop("delivery_issue", None)
             if trace:
                 clip.pop("tts_issues", None)
             if captions_enabled and not synthesize:
                 cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
-            for i, turn in enumerate(clip["turns"] if synthesize else []):
+            turns = clip["turns"] if synthesize else []
+            delivery = dub_timing.delivery_turns(turns, split) if auto else turns
+            tail_attempts = 0
+            tail_budget = max(2, min(8, ceil((clip["end"]-clip["start"])/60)))
+            for i, turn in enumerate(delivery):
                 role = turn["role"]
                 if clip.get("ad_at") is not None and ad:
                     point = media.frames(clip["ad_at"]) / media.FPS
                     if turn["start"] < point < turn["end"]:
                         raise media.EditError(f"Реклама в клипе «{clip['title']}» прерывает реплику. "
                                               "Выберите паузу между репликами.")
-                next_start = clip["turns"][i+1]["start"] if i+1 < len(clip["turns"]) else clip["end"]-clip["start"]
+                next_start = delivery[i+1]["start"] if i+1 < len(delivery) else clip["end"]-clip["start"]
                 available_end = min(next_start, split) if split is not None and turn["end"] <= split else next_start
                 if fish is None:
                     fish = editor.FishVoices()
+                def synthesize_turn(line, *, extend_clauses=False, alternate_take=False):
+                    return editor.dub_turn(
+                        line, data["voices"][role], work, fish, None, speech,
+                        available_end=available_end,
+                        source_speech_seconds=dub_timing.speech_seconds(source_speech, line["start"], line["end"]),
+                        **({"raw_root": self.folder / "fish-raw"} if trace or auto else {}),
+                        **({"pace_tail": not ad, "russian_pronunciation": True} if auto else {}),
+                        **({"extend_clauses": True} if extend_clauses else {}),
+                        **({"alternate_take": True} if alternate_take else {}),
+                        **({} if captions_enabled else {"build_captions": False}),
+                    )
+
+                block = next((item for item in clip.get("translation_blocks", [])
+                              if item["id"] == turn.get("translation_id")), None)
+                repair_block = (block or coverage.delivery_repair_block(turn, clip.get("translation_blocks", []))) if auto else None
                 try:
-                    path, spoken, captions = editor.dub_turn(turn, data["voices"][role], work, fish, None, speech,
-                                                             available_end=available_end,
-                                                             source_speech_seconds=dub_timing.speech_seconds(
-                                                                 source_speech, turn["start"], turn["end"]),
-                                                             **({"raw_root": self.folder / "fish-raw"} if trace else {}),
-                                                             **({} if captions_enabled else {"build_captions": False}))
+                    try:
+                        path, spoken, captions = synthesize_turn(turn)
+                    except editor.DubVerificationError as error:
+                        if repair_block is None:
+                            raise
+                        compact = error.timing_status == dub_timing.TIMING_REVIEW
+                        repair_flag = "compact_dub_repaired" if compact else "pronunciation_dub_repaired"
+                        if repair_block.get(repair_flag) or (not compact and not error.recognized):
+                            raise
+                        if repair_trace is None:
+                            repair_trace = SelectionTrace(self.folder, fingerprint, data["source_info"]["duration"],
+                                                          "compact-dub")
+                            self.update(dub_repair_trace=repair_trace.path.name)
+
+                        def request(stage, rows, context, schema):
+                            key = "compact-dub-v1" if compact else "pronunciation-dub-v5"
+                            return self._cloud_cache([key, stage, rows, context], schema,
+                                lambda: get_model().translation_stage(stage, rows, context, schema),
+                                trace=repair_trace)[0]
+
+                        if compact:
+                            text = coverage.compact_dub(repair_block, request, available_seconds=available_end-turn["start"])
+                        else:
+                            text = coverage.repair_pronunciation(repair_block, request, error.recognized)
+                        if not text:
+                            raise
+                        shortened = dict(turn, russian=text)
+                        try:
+                            path, spoken, captions = synthesize_turn(shortened)
+                        except editor.DubVerificationError as revised_error:
+                            if compact or revised_error.timing_status == dub_timing.TIMING_REVIEW:
+                                raise
+                            path, spoken, captions = synthesize_turn(shortened, alternate_take=True)
+                        if block:
+                            turn["russian"] = text
+                            block.update(previous_adaptation=block["adapted_text"], adapted_text=text)
+                            block[repair_flag] = True
+                            self.update(clips=clips)
+                        else:
+                            spoken["delivery_repair"] = dict(original=turn["russian"], full=repair_block["translated_text"],
+                                                             method=repair_flag)
                 except RiverAnalysisStop:
                     raise
                 except editor.DubVerificationError as error:
+                    if turn.get("semantic_ids"):
+                        clip["delivery_issue"] = dict(semantic_ids=turn["semantic_ids"],
+                            clip_relative_s=turn["start"], reason=str(error), recognized=error.recognized,
+                            synthesis_text=turn["russian"])
+                        self.update(clips=clips)
                     if turn.get("translation_id"):
                         for block in clip.get("translation_blocks", []):
                             if block["id"] == turn["translation_id"]:
                                 block["timing_status"] = error.timing_status
                                 block["timing_reason"] = str(error)
                                 block["tts_recognized"] = error.recognized
+                                block["dub_qa_version"] = dub_timing.QA_VERSION
                         clip.update(translation_status=coverage.NEEDS_REVIEW, scripted=False, preview_key=None,
                                     dub_status=error.timing_status)
                         raise coverage.ReviewRequired(f"«{clip['title']}», {turn['start']:.2f} с. {error}") from error
@@ -1470,6 +1670,74 @@ class Job:
                     continue
                 except media.EditError as error:
                     raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
+                tail_gap = dub_timing.source_tail_gap(spoken, source_speech, available_end)
+                if auto and not ad and tail_gap >= dub_timing.SPEECH_GAP_SECONDS:
+                    try:
+                        paced_path, paced, paced_captions = synthesize_turn(
+                            dict(turn, russian=spoken["russian"]), extend_clauses=True)
+                        paced_gap = dub_timing.source_tail_gap(paced, source_speech, available_end)
+                        if paced_gap + .05 < tail_gap:
+                            if spoken.get("delivery_repair"):
+                                paced["delivery_repair"] = spoken["delivery_repair"]
+                            path, spoken, captions, tail_gap = paced_path, paced, paced_captions, paced_gap
+                    except RiverAnalysisStop:
+                        raise
+                    except editor.DubVerificationError:
+                        # The original synthesis already passed the wording checks.
+                        pass
+                if repair_block and not ad and tail_gap >= dub_timing.SPEECH_GAP_SECONDS and tail_attempts < tail_budget:
+                    tail_attempts += 1
+                    if repair_trace is None:
+                        repair_trace = SelectionTrace(self.folder, fingerprint, data["source_info"]["duration"],
+                                                      "dub-repair")
+                        self.update(dub_repair_trace=repair_trace.path.name)
+
+                    def request_expansion(stage, rows, context, schema):
+                        return self._cloud_cache(["expand-dub-v3", stage, rows, context], schema,
+                            lambda: get_model().translation_stage(stage, rows, context, schema),
+                            trace=repair_trace)[0]
+
+                    try:
+                        desired = spoken["tts_seconds"] + tail_gap-1.25
+                        characters = round(len(turn["russian"]) * desired/max(.2, spoken["tts_seconds"]))
+                        expanded = coverage.repair_dub_text(repair_block, request_expansion, "expand-dub", dict(
+                            requested_seconds=round(desired, 2),
+                            character_range=[max(len(turn["russian"])+1, characters-8), characters+16],
+                            previous=delivery[i-1]["english"] if i else "",
+                            following=delivery[i+1]["english"] if i+1 < len(delivery) else ""))
+                        if expanded:
+                            alternate_path, alternate, alternate_captions = synthesize_turn(
+                                dict(turn, russian=expanded), extend_clauses=True)
+                            new_gap = dub_timing.source_tail_gap(alternate, source_speech, available_end)
+                            if dub_timing.SPEECH_GAP_SECONDS <= new_gap < tail_gap-.15:
+                                try:
+                                    retry_path, retry, retry_captions = synthesize_turn(
+                                        dict(turn, russian=expanded), extend_clauses=True, alternate_take=True)
+                                    retry_gap = dub_timing.source_tail_gap(retry, source_speech, available_end)
+                                    if retry_gap < new_gap:
+                                        alternate_path, alternate, alternate_captions, new_gap = (
+                                            retry_path, retry, retry_captions, retry_gap)
+                                except editor.DubVerificationError:
+                                    pass
+                            if new_gap+.15 < tail_gap:
+                                path, spoken, captions = alternate_path, alternate, alternate_captions
+                                spoken["delivery_repair"] = dict(original=turn["russian"], full=repair_block["translated_text"],
+                                                                 method="expand-dub", gap_before=tail_gap, gap_after=new_gap)
+                    except RiverAnalysisStop:
+                        raise
+                    except media.EditError as error:
+                        spoken["tail_repair_warning"] = str(error)
+                        if isinstance(error, editor.DubVerificationError):
+                            spoken["tail_repair_recognized"] = error.recognized
+                if auto and resolved:
+                    advance = dub_timing.bounded_advance(resolved[-1], spoken, source_speech)
+                    if split is not None and spoken["start"] >= split:
+                        advance = min(advance, spoken["start"]-split)
+                    if advance:
+                        spoken = dict(spoken, start=spoken["start"]-advance, end=spoken["end"]-advance,
+                                      automatic_advance_s=round(advance, 4))
+                        captions = [dict(cue, start=cue["start"]-advance, end=cue["end"]-advance)
+                                    for cue in captions]
                 parts.append({"start": spoken["start"], "end": spoken["end"], "path": path})
                 cues.extend(captions)
                 shift = media.frames(ad_info.duration) / media.FPS if ad and spoken["start"] >= split else 0
@@ -1493,6 +1761,7 @@ class Job:
             dialogue = (dict(source_speech=source_speech, clip_source_start=clip["start"],
                              audition_gaps=dub_timing.uncovered_speech(source_speech, resolved))
                         if voice else None)
+            identity = self.preview_identity(data, clip)
             duration = media.render(self.source, clip, data["source_info"]["audio"], work, target,
                                     voice=voice, cues=cues, ad=ad, ad_info=ad_info, preview=True,
                                     title=title, title_settings=data.get("title_settings"),
@@ -1543,9 +1812,12 @@ class Job:
     @staticmethod
     def media_parameters(data, clip):
         fields = ("preview_source_sha256", "original_asr", "source_sha256", "asr", "script_key", "dub_original", "start", "end", "turns", "camera_mode", "camera_box", "cameras", "ad_at", "ad_enabled")
+        clip_params = {field: clip.get(field) for field in fields}
+        if data.get("auto_stage") and data.get("dubbing", True):
+            clip_params["automatic_alignment_version"] = dub_timing.QA_VERSION
         return [editor.analysis_config()[:2], data.get("voices"), data.get("ad"), editor.asr_settings(),
                 data.get("dubbing", True), data.get("overlay_mode", "subtitles_only"),
-                os.environ.get("TWITCH_FISH_MODEL", editor.FISH_MODEL), {field: clip.get(field) for field in fields}]
+                os.environ.get("TWITCH_FISH_MODEL", editor.FISH_MODEL), clip_params]
 
     @classmethod
     def media_identity(cls, data, clip):
@@ -1561,6 +1833,10 @@ class Job:
             key.append(effective(data, clip))
             if effective(data, clip) and GROUPED_NUMBER.search((clip.get("overlay_title") or {}).get("text", "")):
                 key.append("keep-number-groups")
+        if version >= 7 and params[5] == "title_only":
+            key.append("uncropped-source-frame")
+        if clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
+            key.append(["visible-opening-frame", clip["visual_lead_frames"]])
         return editor.stable_id(key)
 
     @staticmethod
@@ -1594,7 +1870,7 @@ class Job:
             return None
         key = self.media_identity(data, clip)
         if prepared.get("media_key") is None and any(
-                prepared["key"] == self.preview_identity(data, clip, version=v) for v in (5, media.LAYOUT_VERSION)):
+                prepared["key"] == self.preview_identity(data, clip, version=v) for v in (5, 6, media.LAYOUT_VERSION)):
             prepared["media_key"] = key
             if migrate:
                 editor.write_json(file, prepared)
@@ -1656,7 +1932,8 @@ class Job:
     def valid_voice_evidence(data, clip, prepared, voice):
         if data.get("dubbing", True) and not clip.get("dub_original"):
             if (not clip.get("turns") or not voice or clip.get("translation_status") == coverage.NEEDS_REVIEW
-                    or len(prepared.get("timeline", ())) != len(clip["turns"]) or not prepared.get("dialogue")):
+                    or not dub_timing.covers_delivery(prepared.get("timeline", ()), clip["turns"])
+                    or not prepared.get("dialogue")):
                 return False
         return not voice or (voice.is_file() and prepared.get("voice_sha256") == source_hash(voice))
 
@@ -1670,12 +1947,13 @@ class Job:
 
     def export(self) -> None:
         data = self.read()
-        clips = [clip for clip in data["clips"] if clip["selected"]]
+        focus = data.get("export_focus_ids") if data.get("status") == "automating" else None
+        clips = [clip for clip in data["clips"] if clip["selected"] and (focus is None or clip["id"] in focus)]
         # Stage and verify every MP4 on the output volume before exposing the job folder.
         font_variant = "-obelix" if media.LOCAL_CAPTION_FONT.is_file() else ""
         staging = self.output.with_name(f".{self.output.name}.layout-{media.LAYOUT_VERSION}{font_variant}.partial")
         staging.mkdir(parents=True, exist_ok=True)
-        incremental = bool(data.get("dubbing", True) or data.get("manual_mode") or any(effective(data, clip) for clip in clips))
+        incremental = bool(focus or data.get("dubbing", True) or data.get("manual_mode") or any(effective(data, clip) for clip in clips))
         if incremental:
             self.output.mkdir(parents=True, exist_ok=True)
         files = []
@@ -1714,9 +1992,20 @@ class Job:
             report = output.with_suffix(".sync.json")
             evidence = editor.read_json(report)
             if (output.is_file() and evidence and evidence.get("key") == prepared["key"]
+                    and (focus is None or evidence.get("overlay_qa") is not None)
                     and evidence.get("voice_sha256") == prepared.get("voice_sha256")
                     and evidence.get("mp4_sha256") == source_hash(output)):
                 media.verify_export(output, (1080, 1920), prepared["duration"])
+                refreshed = False
+                if focus is not None and not evidence.get("visual_qa"):
+                    evidence["visual_qa"] = media.verify_visual_export(output, prepared["duration"])
+                    refreshed = True
+                if focus is not None and voice and not evidence.get("final_speech"):
+                    evidence["final_speech"] = dub_timing.inspect_final_speech(output, work, prepared["timeline"],
+                                                                              prepared["duration"], self.local_speech)
+                    refreshed = True
+                if refreshed:
+                    editor.write_json(report, evidence)
                 if incremental:
                     if output == target:
                         target.replace(existing)
@@ -1728,18 +2017,28 @@ class Job:
             if incremental:
                 output = target
                 report = target.with_suffix(".sync.json")
+            overlay_qa = {} if focus is not None else None
             media.render(self.source, clip, data["source_info"]["audio"], work, target,
                          voice=voice, cues=prepared["cues"], ad=ad, ad_info=ad_info,
                          title=prepared.get("title", ""), title_settings=data.get("title_settings"),
                          preserve_frame=prepared.get("overlay_mode") == "title_only", dialogue=prepared.get("dialogue"),
+                         **({"overlay_qa": overlay_qa} if overlay_qa is not None else {}),
                          **self.appearance_args(data, clip, prepared.get("timed_words", [])))
             measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []
+            visual_qa = media.verify_visual_export(target, prepared["duration"]) if focus is not None else None
+            if visual_qa is not None and clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
+                visual_qa["held_lead_frames"] = clip["visual_lead_frames"]
+            final_speech = (dub_timing.inspect_final_speech(target, work, prepared["timeline"], prepared["duration"], self.local_speech)
+                            if focus is not None and voice else None)
             editor.write_json(report, {"key": prepared["key"], "mp4_sha256": source_hash(output),
                                        "source_start": clip["start"], "source_end": clip["end"],
                                        "event_id": clip.get("annotation_event_id"), "timeline": prepared["timeline"],
                                        "asr": prepared["asr"], "source_sha256": prepared["source_sha256"],
                                        "speech_reviewed": clip.get("speech_reviewed", False),
-                                       "live_origin": data.get("live_origin"), "measurements": measurements,
+                                       "speech_warnings": clip.get("speech_warnings", []),
+                                       "asr_retries": (clip.get("asr_review") or {}).get("automatic_retries", []),
+                                       "live_origin": data.get("live_origin"), "measurements": measurements, "visual_qa": visual_qa,
+                                       "overlay_qa": overlay_qa, "final_speech": final_speech,
                                        "dialogue": prepared.get("dialogue"), "voice_sha256": prepared.get("voice_sha256"),
                                        "overlay_mode": prepared.get("overlay_mode"),
                                        "overlay_title": clip.get("overlay_title")})
@@ -1834,6 +2133,9 @@ class Jobs:
 
     def recover(self) -> None:
         for state in self.all(include_pending=True):
+            if state["status"] == "automating":
+                self.worker.submit(self._run, self.get(state["id"]), "automatic")
+                continue
             if state["status"] == "watching":
                 self.get(state["id"]).update(status="live_done", error="Наблюдение прервано при закрытии студии.", progress=None)
             elif state["status"] in BUSY.values():
@@ -1964,7 +2266,7 @@ class Jobs:
                     raise RiverUncertain(pending)
                 changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
                 job.pause_marker.unlink(missing_ok=True)
-            if action == "script" or (state.get("manual_mode") and action == "preview"):
+            if action in {"automatic", "script"} or (state.get("manual_mode") and action == "preview"):
                 pending = state.get("river_uncertain")
                 if pending and pending["token"] != river_confirmation:
                     raise RiverUncertain(pending)
@@ -1986,7 +2288,11 @@ class Jobs:
             operations = {"load": job.prepare_source, "analyze": job.analyze, "manual-asr": job.manual_asr, "script": job.script,
                           "preview": job.preview, "restyle": job.restyle, "export": job.export,
                           "asr-retry": job.retry_asr_interval}
-            operations[action]()
+            if action == "automatic":
+                from .automation import run
+                run(job)
+            else:
+                operations[action]()
         except AnalysisPaused:
             job.update(status="paused", error=None, progress=None)
         except RiverUncertain as error:

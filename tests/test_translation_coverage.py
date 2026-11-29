@@ -4,6 +4,25 @@ from pipeline import translation_coverage as tc
 
 
 class TranslationCoverageTests(unittest.TestCase):
+    def test_contiguous_controller_sentence_survives_asr_row_and_duration_boundary(self):
+        rows = [
+            dict(start=7.86, end=13.76, text="In this game you press R2 to put a coffee table together with your sweetie, press L2 to feel"),
+            dict(start=13.76, end=18.62, text="a pregnant mommy's tummy, and press X to go pick up flowers for your girlfriend."),
+        ]
+        expected = " ".join(row["text"] for row in rows)
+        blocks = tc.source_blocks("clip", rows)
+        self.assertEqual([b["source_text"] for b in blocks], [expected])
+        self.assertEqual(blocks[0]["source_rows"], [0, 1])
+        words = expected.split()
+        long_row = dict(start=7.86, end=21.46, text=expected,
+                        words=[dict(start=7.86+i*.4, end=8.26+i*.4, word=w) for i,w in enumerate(words)])
+        self.assertEqual([b["source_text"] for b in tc.source_blocks("clip", [long_row])], [expected])
+
+    def test_empty_translation_cannot_be_published_as_verified(self):
+        clip = dict(start=0, end=9)
+        tc.publish(clip, [])
+        self.assertFalse(clip["scripted"])
+
     def test_source_ids_survive_repeated_timestamps_and_include_the_last_line(self):
         rows = [dict(start=0., end=2., text="I thought he was hilarious.", speaker="streamer"),
                 dict(start=0., end=1., text="And I do not like her.", speaker="guest"),
@@ -163,7 +182,7 @@ class TranslationCoverageTests(unittest.TestCase):
         self.assertTrue(clip["scripted"])
         self.assertEqual(clip["turns"][0]["russian"], "Я в ловушке и уйти не могу.")
 
-    def test_overlap_unknown_speaker_and_bad_offset_are_not_ready_for_tts(self):
+    def test_overlap_and_bad_offset_are_not_ready_for_tts(self):
         blocks = tc.source_blocks("clip", [
             dict(start=1., end=4., text="First.", speaker="streamer"),
             dict(start=2., end=3., text="Other.", speaker="guest"),
@@ -174,8 +193,22 @@ class TranslationCoverageTests(unittest.TestCase):
             b.update(coverage_status="equivalent", translated_text="Реплика", adapted_text="Реплика", emotion="neutral")
         blocks[-1].update(start=11, end=12)
         tc.timing(blocks, 15)
-        self.assertEqual([b["timing_status"] for b in blocks], ["overlap", "overlap", "unknown_speaker", "misaligned"])
+        self.assertEqual([b["timing_status"] for b in blocks], ["overlap", "overlap", "ready", "misaligned"])
         self.assertFalse(tc.ready(blocks))
+
+    def test_unknown_source_uses_default_voice_only_after_semantic_qa(self):
+        blocks = tc.source_blocks("clip", [dict(start=0., end=2., text="Let's go.")])
+        block = blocks[0]
+        block.update(translated_text="Поехали.", adapted_text="Поехали.", emotion="excited", coverage_status="equivalent")
+        clip = dict(start=0., end=2.)
+        tc.publish(clip, blocks)
+        self.assertTrue(clip["scripted"])
+        self.assertEqual(block["speaker"], "unknown")
+        self.assertEqual(clip["turns"][0]["role"], "streamer")
+        self.assertEqual(clip["turns"][0]["voice_assignment"], "default")
+        block["coverage_status"] = "suspected"
+        tc.publish(clip, blocks)
+        self.assertFalse(clip["scripted"])
 
     def test_manual_confirmation_is_tied_to_exact_current_text(self):
         from pipeline.twitch_web import TranslationEdit
@@ -221,13 +254,13 @@ class TranslationCoverageTests(unittest.TestCase):
             with patch.object(editor, "analysis_config", return_value=("Fixture", "fixture", True)):
                 with self.assertRaises(tc.ReviewRequired):
                     job._translate_blocks(clip, "identity", rows, p, None)
-                self.assertEqual(p.calls, ["full", "adapt", "audit"])
+                self.assertEqual(p.calls, ["full", "adapt", "audit", "audit-missing"])
                 job.update(clips=[clip])
                 resumed = Job(job.folder, root/"output")
                 reloaded = resumed.read()["clips"][0]
                 with self.assertRaises(tc.ReviewRequired):
                     resumed._translate_blocks(reloaded, "identity", rows, p, None)
-                self.assertEqual(p.calls, ["full", "adapt", "audit"])
+                self.assertEqual(p.calls, ["full", "adapt", "audit", "audit-missing"])
                 self.assertEqual(resumed.read()["story_map"], original)
                 self.assertEqual(reloaded["translation_status"], tc.NEEDS_REVIEW)
 
@@ -273,6 +306,32 @@ class TranslationCoverageTests(unittest.TestCase):
                 editor.dub_turn(turn("a","Первая"), "voice", work, fish, model, speech, build_captions=False)
                 editor.dub_turn(turn("b","Исправлена"), "voice", work, fish, model, speech, build_captions=False)
             self.assertEqual([c.args[1] for c in fish.synthesize.call_args_list], ["Первая", "Вторая", "Исправлена"])
+
+    def test_alternate_fish_take_has_its_own_reusable_evidence(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from pipeline import twitch_editor as editor, twitch_media as media
+
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            wave = work / "test.wav"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=d=0.5", str(wave))
+            fish = Mock(model="voice-fixture")
+            fish.synthesize.return_value = wave.read_bytes()
+            speech = Mock()
+            speech.provenance.return_value = {"model": "fixture"}
+            turn = dict(start=0., end=1., russian="Пример", emotion="neutral")
+            heard = [{"words": [dict(word="Пример", start=.1, end=.2)]}]
+            with patch.object(editor, "verified_dub_words", return_value=(heard, [], None)):
+                normal = editor.dub_turn(turn, "voice", work, fish, None, speech, build_captions=False)
+                alternate = editor.dub_turn(turn, "voice", work, fish, None, speech,
+                                           build_captions=False, alternate_take=True)
+                resumed = editor.dub_turn(turn, "voice", work, fish, None, speech,
+                                         build_captions=False, alternate_take=True)
+            self.assertNotEqual(normal[0], alternate[0])
+            self.assertEqual(resumed[0], alternate[0])
+            self.assertEqual(fish.synthesize.call_count, 2)
 
     def test_audio_only_verification_accepts_rdr_spelling_and_tokenization_without_losing_meaning(self):
         from pipeline.speech_integrity import same_unsubtitled_speech
@@ -333,3 +392,79 @@ class TranslationCoverageTests(unittest.TestCase):
         tc.refresh_review_counts(clip)
         self.assertEqual(clip["translation_pending"], 1)
         self.assertEqual(clip["translation_suspicions"], 0)
+
+
+class SpokenNumberCoverageTests(unittest.TestCase):
+    def test_chapter_ordinals_and_whisper_grouping_keep_numbers(self):
+        examples = [
+            ("Do not finish Chapter 1.", "Не заканчивайте первую главу."),
+            ("before Chapter 1 finishes", "до завершения первой главы"),
+            ("put $5 ,000 into savings and move into Chapter 2", "положите 5000 долларов перед второй главой"),
+            ("put $10,000 into savings", "положите 10 000 долларов в сбережения"),
+            ("put $5,000 into savings", "положите пять тысяч долларов в сбережения"),
+            ("you have 25 minutes", "у вас двадцать пять минут"),
+            ("a 20 minute police chase", "двадцатиминутная погоня с полицией"),
+        ]
+        for source, russian in examples:
+            with self.subTest(source=source):
+                self.assertIsNone(tc.surface_issue(dict(source_text=source, adapted_text=russian)))
+
+    def test_wrong_ordinal_amount_and_cardinal_are_rejected(self):
+        examples = [
+            ("finish Chapter 2", "закончите первую главу"),
+            ("put $5 ,000 into savings", "положите 500 долларов в сбережения"),
+            ("I need 1 dollar", "Мне нужен первый доллар"),
+            ("put $5 into savings", "положите пять тысяч долларов в сбережения"),
+        ]
+        for source, russian in examples:
+            with self.subTest(source=source):
+                self.assertEqual(tc.surface_issue(dict(source_text=source, adapted_text=russian))["structural_kind"], "number")
+
+    def test_incomplete_batch_audit_retries_only_the_omitted_block(self):
+        source = [dict(start=0., end=3., text="Good morning."),
+                  dict(start=4., end=7., text="Keep going.")]
+        blocks = tc.source_blocks("audit-retry", source)
+        retried = []
+
+        def provider(stage, rows, context, schema):
+            if stage == "full":
+                return schema(lines=[dict(id=row["id"], text=text, speaker="streamer", emotion="neutral")
+                                     for row, text in zip(rows, ("Доброе утро.", "Продолжайте."))])
+            if stage == "adapt":
+                return schema(lines=[])
+            if stage == "audit":
+                rows = rows[:1]
+            if stage == "audit-missing":
+                retried.extend(row["id"] for row in rows)
+            return schema(lines=[dict(id=row["id"], status="equivalent", source_quote="", reason="") for row in rows])
+
+        tc.process(blocks, [], provider)
+        self.assertEqual(retried, [blocks[1]["id"]])
+        self.assertTrue(tc.ready(blocks))
+
+    def test_merged_delivery_repair_requires_all_original_verified_units(self):
+        blocks = [dict(id="a", source_text="Guess what?", translated_text="Угадайте, что?",
+                       coverage_status="equivalent"),
+                  dict(id="b", source_text="They cannot hear you.", translated_text="Они не могут вас услышать.",
+                       coverage_status="human_verified")]
+        delivery = dict(semantic_ids=["a", "b"], russian="Угадайте, что? Они не могут вас услышать.")
+        merged = tc.delivery_repair_block(delivery, blocks)
+        self.assertEqual(merged["source_text"], "Guess what? They cannot hear you.")
+        self.assertEqual(merged["adapted_text"], delivery["russian"])
+        self.assertIsNone(tc.delivery_repair_block(delivery, blocks[:1]))
+        blocks[1]["coverage_status"] = "suspected"
+        self.assertIsNone(tc.delivery_repair_block(delivery, blocks))
+
+    def test_retiming_reuses_verified_text_only_for_identical_source_words(self):
+        saved = [dict(id="old", source_text="The gun is on the map.", source_start=1.0, source_end=4.0,
+                      translated_text="Оружие на карте.", adapted_text="На карте есть оружие.",
+                      coverage_status="equivalent", emotion="neutral", speaker="streamer"),
+                 dict(id="old-2", source_text="Do not fire.", source_start=5.0, source_end=6.0,
+                      translated_text="Не стреляй.", adapted_text="Не стреляй.",
+                      coverage_status="equivalent", emotion="neutral", speaker="streamer")]
+        newer = tc.source_blocks("trimmed", [dict(start=1.02, end=3.97, text="The gun is on the map."),
+                                             dict(start=5.0, end=6.0, text="Do fire.")])
+        reused = tc.reuse_trimmed_translation(newer, saved)
+        self.assertEqual([block["id"] for block in reused], [newer[0]["id"]])
+        self.assertEqual(reused[0]["source_start"], 1.02)
+        self.assertEqual(reused[0]["adapted_text"], "На карте есть оружие.")

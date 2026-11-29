@@ -200,23 +200,86 @@ def _timed_retry(row):
             all(w.get("probability", 0.) >= .7 and w["end"] > w["start"] for w in words))
 
 
-def merge_verified_retry(original, retry, offset, start, end):
+def confirm_boundary_agreement(original, retry, offset, start, end, retry_start):
+    """Two word-timed reads agree on the neighbors of a short VAD discrepancy."""
+    if not 0 < end-start <= .7 or retry.review["status"] != "success":
+        return False
+    words = [w for row in original for w in row.get("words", []) if tokens(w["word"])]
+    left = next((w for w in reversed(words) if 0 <= start-offset-w["end"]+.002 <= .15), None)
+    right = next((w for w in words if 0 <= w["start"]-end+offset+.002 <= .15), None)
+    if not left or not right:
+        return False
+    alternate = [w for row in retry for w in row.get("words", []) if tokens(w["word"])]
+    pairs = [(a, b) for a, b in zip(alternate, alternate[1:])
+             if tokens(a["word"]) == tokens(left["word"]) and tokens(b["word"]) == tokens(right["word"])
+             and a.get("probability", 0) >= .8 and b.get("probability", 0) >= .8
+             and abs(a["end"]+retry_start-start) <= .45 and abs(b["start"]+retry_start-end) <= .45]
+    if len(pairs) != 1:
+        return False
+    a, b = pairs[0]
+    # At least one alternate word reaches into the interval. The downstream
+    # VAD gap rule must already have accepted this independent contextual read.
+    return a["end"]+retry_start > start+.025 or b["start"]+retry_start < end-.025
+
+
+def confirm_contextual_coverage(original, alternate, offset, start, end):
+    """Reconcile a short VAD edge when a complete independent read heard the same six words."""
+    if alternate.review["status"] != "success" or not 0 < end-start <= .7:
+        return False
+    lo, hi = start-offset, end-offset
+    words = [word for row in original for word in row.get("words", []) if tokens(word["word"])]
+    left = [word for word in words if lo-2 <= word["end"] <= lo+.02][-3:]
+    right = [word for word in words if hi-.02 <= word["start"] <= hi+2][:3]
+    if len(left) != 3 or len(right) != 3 or lo-left[-1]["end"] > .25 or right[0]["start"]-hi > .30:
+        return False
+    anchor = left + right
+    expected = [tokens(word["word"]) for word in anchor]
+    neighborhood = [word for row in alternate for word in row.get("words", [])
+                    if lo-3 <= word["start"] < hi+3 and tokens(word["word"])]
+    matching = 0
+    for index in range(len(neighborhood)-5):
+        part = neighborhood[index:index+6]
+        if [tokens(word["word"]) for word in part] != expected:
+            continue
+        if all(word.get("probability", 0.) >= .8 and abs(word["end"]-old["end"]) <= .55
+               for word, old in zip(part, anchor, strict=True)):
+            matching += 1
+    return matching == 1
+
+
+def merge_verified_retry(original, retry, offset, start, end, *, retry_start=None):
     """Keep accepted lines; a retry can fill a gap but cannot erase or overwrite a line."""
-    if retry.review["status"] != "success" or end-start > MAX_RETRY_SECONDS:
+    if end-start > MAX_RETRY_SECONDS:
         return None
+    if retry.review["status"] != "success":
+        target_unresolved = any(issue["source_start"] < end and issue["source_end"] > start
+                                for issue in retry.review.get("intervals", []))
+        if retry_start is None or retry.review["status"] != "uncertain" or target_unresolved:
+            return None
     if not any((issue["source_start"], issue["source_end"]) == (start, end)
                for issue in original.review["intervals"]):
         return None
     new = []
-    shift = start-offset
+    shift = (start if retry_start is None else retry_start)-offset
     for row in retry:
-        lo, hi = row["start"]+shift, row["end"]+shift
+        if retry_start is None and not _timed_retry(row):
+            continue
+        words = [dict(w, start=w["start"]+shift, end=w["end"]+shift) for w in row.get("words", [])]
+        if retry_start is not None:
+            words = [w for w in words if start <= offset+(w["start"]+w["end"])/2 < end
+                     and any(a < w["end"]+offset and b > w["start"]+offset
+                             for a, b in retry.review.get("vad_spans", []))]
+        if not words or (retry_start is not None and
+                         any(w.get("probability", 0.) < .7 or w["end"] <= w["start"] for w in words)):
+            continue
+        lo = words[0]["start"] if retry_start is not None else row["start"]+shift
+        hi = words[-1]["end"] if retry_start is not None else row["end"]+shift
         if not any(a < hi+offset and b > lo+offset for a, b in retry.review.get("vad_spans", [])):
             continue
-        if not _timed_retry(row) or any(r["start"] < hi and r["end"] > lo for r in original):
+        if any(r["start"] < hi and r["end"] > lo for r in [*original, *new]):
             continue
-        words = [dict(w, start=w["start"]+shift, end=w["end"]+shift) for w in row["words"]]
-        new.append(dict(row, start=lo, end=hi, words=words))
+        text = " ".join(w["word"].strip() for w in words) if retry_start is not None else row["text"]
+        new.append(dict(row, start=lo, end=hi, words=words, text=text))
     if not new or list(_gaps([(start-offset, end-offset)], new)):
         return None
     issues = [issue for issue in original.review["intervals"]
@@ -269,6 +332,12 @@ def cached(path: Path, start, end, generate, *, language=None, refresh=False):
         return SpeechRows(previous, dict(rows.review, intervals=previous.review["intervals"] + rows.review["intervals"]))
     write_json(path, dict(rows=rows, review=rows.review))
     return rows
+
+
+def blocks_dubbing(clip, *, automatic):
+    if clip.get("speech_reviewed"):
+        return False
+    return bool((clip.get("asr_review") or {}).get("intervals") or (not automatic and clip.get("speech_warnings")))
 
 
 def warnings(review):

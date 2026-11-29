@@ -56,6 +56,8 @@ class TitleSettings(BaseModel):
 
 
 class NewJob(BaseModel):
+    automatic_mode: Literal["stories", "highlights", "manual"] | None = None
+    preset: str = Field(default="TikTok Yellow Bold", max_length=70)
     overlay_mode: OverlayMode = DEFAULT_MODE
     dubbing: bool = False
     url: str = Field(default="", max_length=600)
@@ -114,7 +116,8 @@ class Action(BaseModel):
     overlay_mode: OverlayMode | None = None
     title_settings: TitleSettings | None = None
     dubbing: bool | None = None
-    action: Literal["load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "story-local", "asr-retry"]
+    budget_usd: FiniteFloat | None = Field(default=None, ge=0)
+    action: Literal["automatic", "load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "story-local", "asr-retry"]
     voices: Voices | None = None
     confirm_manual_cost: bool = False
     river_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -304,8 +307,8 @@ def stored_library(job, state):
 
 
 def fish_price():
+    from .automation import FISH_RATES as rates
     model = os.environ.get("TWITCH_FISH_MODEL", editor.FISH_MODEL)
-    rates = {"s2.1-pro": 15., "s2.1-pro-free": 0., "s2-pro": 15.}
     return {"model": model, "usd_per_million_utf8_bytes": rates.get(model)}
 
 
@@ -479,6 +482,12 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             return live.start(channel, overlay_mode=options.overlay_mode, dubbing=options.dubbing)
         job = manager.create(url, Path(options.label).name,
                              overlay_mode=options.overlay_mode, dubbing=options.dubbing)
+        if options.automatic_mode:
+            appearance = appearance_presets().get(options.preset)
+            if not appearance:
+                raise media.EditError("Пресет оформления недоступен.")
+            job.update(automatic_mode=options.automatic_mode, appearance=appearance,
+                       analysis_mode="stories" if options.automatic_mode == "manual" else options.automatic_mode)
         return manager.start(job, "load") if options.url.strip() else job.read()
 
     @app.post("/api/jobs/{job_id}/rescan", dependencies=write)
@@ -696,7 +705,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                                  editorial_source=digest, editorial_genre=state.get("editorial_genre") or "other",
                                  editorial_algorithm="manual-annotation-v1", manual_import_key=key, manual_mode=True,
                                  annotation_file="manual-annotations.json" if raw else None,
-                                 overlay_mode="title_only", dubbing=True, clips=clips, voices=state.get("voices"),
+                                 overlay_mode=state["overlay_mode"] if state.get("automatic_mode") else "title_only",
+                                 dubbing=state["dubbing"] if state.get("automatic_mode") else True, clips=clips, voices=state.get("voices"),
                                  title_settings=state.get("title_settings"), error=None, progress=None)
             if job.id != source_job.id:
                 source_job.update(manual_imports={**state.get("manual_imports", {}), key: job.id})
@@ -827,16 +837,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             clips = list(state["clips"])
 
             def as_clip(row):
-                proposal = dict(row, candidate_id=row["story_id"], peak=row.get("payoff_time") or (row["start"]+row["end"])/2,
-                                kind="story", reason=row["recommendation_reason"], evidence=row["payoff"])
-                clip = curated_clip(state, row["start"], row["end"], row["title"], proposal)
-                clip.update(start=row["start"], end=row["end"])
-                point = row["recommended_ad_point"]
-                if point is not None:
-                    clip["ad_at"] = round(point-row["start"], 6)
-                else:
-                    clip["ad_enabled"] = False
-                return clip
+                from .automation import story_clip
+                return story_clip(state, row)
 
             if request.action == "queue":
                 row = parts.get(request.story_id)
@@ -939,6 +941,27 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             action = options.action
             if state["status"] == "analyzing" and action in {"analyze", "retry", "more"}:
                 return dict(state, pause_requested=job.pause_marker.exists())
+            if action == "automatic":
+                if not options.confirm_manual_cost or not state.get("automatic_mode"):
+                    raise media.EditError("Подтвердите общий бюджет задачи.")
+                if state.get("auto_stage") == "finished" or not state.get("source_info"):
+                    raise media.EditError("Обработка недоступна для этого состояния задачи.")
+                if state.get("automatic_mode") == "manual" and not state.get("clips"):
+                    raise media.EditError("Добавьте ручную разметку.")
+                if editor.analysis_config()[0] != "River":
+                    raise media.EditError("Для автоматической обработки с учётом расходов настройте River.")
+                voices = state.get("voices")
+                if not voices:
+                    for entry in manager.all():
+                        saved = manager.get(entry["id"]).read().get("voices") or {}
+                        if all(editor.VOICE_ID.fullmatch(saved.get(role) or "") for role in ("streamer", "guest")):
+                            voices = saved
+                            break
+                return manager.start(job, action, river_confirmation=options.river_confirmation,
+                                     changes=dict(auto_stage=state.get("auto_stage") or "analysis",
+                                                  budget_usd=options.budget_usd,
+                                                  voices=voices or dict(streamer=None, guest=None),
+                                                  story_visual=state.get("analysis_mode") == "stories"))
             if action == "pause":
                 return manager.pause_analysis(job)
             if action == "asr-retry":
@@ -1144,6 +1167,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 media.render(job.source, clip, state["source_info"]["audio"], work, frame, preview=True,
                              ad=ad, ad_info=info, cues=prepared.get("cues", []) if captions else [],
                              title=clean_title(draft_title) if title_enabled else "",
+                             preserve_frame=state.get("overlay_mode") == "title_only",
                              appearance=options.appearance.model_dump(), timed_words=timed,
                              frame_at=duration*options.position/100)
                 return Response(frame.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
@@ -1180,7 +1204,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     def open_folder(job_id: str):
         job = manager.get(job_id)
         state = job.read()
-        partial = state["status"] in {"review", "failed"} and state.get("files")
+        partial = state["status"] in {"review", "failed", "paused"} and state.get("files")
         if (state["status"] != "done" and not partial) or not job.output.is_dir():
             raise media.EditError("Папка экспорта ещё недоступна.")
         if sys.platform == "darwin":

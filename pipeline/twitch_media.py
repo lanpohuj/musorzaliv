@@ -23,7 +23,7 @@ ASR_SAMPLE_RATE = 16000
 FPS = 30
 RATE = 48000
 SAMPLES_PER_FRAME = RATE // FPS
-LAYOUT_VERSION = 6
+LAYOUT_VERSION = 7
 CAPTION_BAND = 24
 CAPTION_FONT = Path(__file__).resolve().parents[1] / "assets/fonts/DelaGothicOne-Regular.ttf"
 LOCAL_CAPTION_FONT = CAPTION_FONT.with_name("ObelixPro.ttf")
@@ -496,6 +496,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def verify_overlay_script(path, expect_title, expect_captions):
+    styles = [line.split(",", 4)[3] for line in path.read_text(encoding="utf-8").splitlines()
+              if line.startswith("Dialogue: ")]
+    title_events = styles.count("HookTitle")
+    caption_events = styles.count("Subtitle")
+    if bool(title_events) != expect_title or bool(caption_events) != expect_captions:
+        raise EditError("Слои заголовка и субтитров в рендере не совпадают с настройками.")
+    return dict(title_events=title_events, caption_events=caption_events)
+
+
 def _styled_title_events(title, style, duration, positions, split, ad_length, safe):
     if not title or style["timing"] == "hidden":
         return []
@@ -575,18 +585,29 @@ def build_ducking_volume_expr(intervals: list[tuple[float, float]], base_vol: fl
             merged.append([float(s), float(e)])
 
     diff = base_vol - duck_vol
-    expr = f"{base_vol:.2f}"
-    for s, e in reversed(merged):
+    baseline = f"{base_vol:.2f}"
+
+    def interval_expr(s, e):
         s_fade = max(0.0, s - fade)
         e_fade = e + fade
         ramp_down = f"({base_vol:.2f}-{diff:.2f}*(t-{s_fade:.3f})/{fade:.3f})"
         ramp_up = f"({duck_vol:.2f}+{diff:.2f}*(t-{e:.3f})/{fade:.3f})"
-        expr = (
+        return (
             f"if(between(t,{s_fade:.3f},{s:.3f}),{ramp_down},"
             f"if(between(t,{s:.3f},{e:.3f}),{duck_vol:.2f},"
-            f"if(between(t,{e:.3f},{e_fade:.3f}),{ramp_up},{expr})))"
+            f"if(between(t,{e:.3f},{e_fade:.3f}),{ramp_up},{baseline})))"
         )
-    return expr
+
+    def partition(lo, hi):
+        if hi-lo == 1:
+            return interval_expr(*merged[lo])
+        mid = (lo+hi)//2
+        split = max(0., merged[mid][0]-fade)
+        return f"if(lt(t,{split:.3f}),{partition(lo, mid)},{partition(mid, hi)})"
+
+    # Ducking windows are disjoint after merging. A balanced tree keeps
+    # FFmpeg's expression depth logarithmic even for long dialogue.
+    return partition(0, len(merged))
 
 
 def _fit_stream(graph: list[str], source: str, output: str, width: int, height: int, video) -> None:
@@ -686,12 +707,14 @@ def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
 def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target: Path,
            *, voice: Path | None = None, cues: list[dict] | None = None, ad: Path | None = None,
            ad_info: Media | None = None, preview: bool = False, title="", title_settings=None, preserve_frame=False,
-           appearance=None, timed_words=(), frame_at=None, dialogue=None) -> float:
+           appearance=None, timed_words=(), frame_at=None, dialogue=None, overlay_qa=None) -> float:
     work.mkdir(parents=True, exist_ok=True)
     size = (540, 960) if preview else (1080, 1920)
     width, height = size
     total = frames(clip["end"] - clip["start"])
     seconds = total / FPS
+    lead_hold = (min(total-1, clip.get("visual_lead_frames", 0))
+                 if clip.get("visual_lead_start") == clip["start"] else 0)
     inputs = ["-ss", str(clip["start"]), "-threads", "2", "-i", str(source)]
     if voice:
         inputs.extend(["-i", str(voice)])
@@ -704,6 +727,10 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         raise EditError("Укажите точку рекламной паузы внутри клипа.")
     graph: list[str] = []
     video = (appearance or Appearance().model_dump())["video"]
+    if preserve_frame:
+        # A zoom or a split camera panel can cut captions baked into the frame.
+        video = {**video, "zoom": min(1., video["zoom"])}
+        clip = {**clip, "camera_mode": "off"}
     styling = appearance["title"] if appearance else None
     seam_height = CAPTION_BAND
     if title and styling and styling["placement"] == "seam" and styling["timing"] != "hidden":
@@ -713,6 +740,8 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
 
     def add_overlay(input_label):
         if not (cues or title or timed_words):
+            if overlay_qa is not None:
+                overlay_qa.update(title_events=0, caption_events=0)
             return input_label
         fonts = work / "caption-fonts"
         fonts.mkdir(exist_ok=True)
@@ -727,15 +756,19 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         write_ass(work / "captions.ass", cues or [], split / FPS if split is not None else None, ad_frames / FPS,
                   positions=positions, title=title, title_settings=title_settings, duration=seconds,
                   appearance=appearance, title_positions=title_positions, timed_words=timed_words)
+        if overlay_qa is not None:
+            expect_title = bool(title) and (not styling or styling["timing"] != "hidden")
+            overlay_qa.update(verify_overlay_script(work / "captions.ass", expect_title, bool(cues or timed_words)))
         graph.append(f"[{input_label}]ass=captions.ass:fontsdir=caption-fonts[out]")
         return "out"
 
     if frame_at is not None and split is None:
         point = min(total-1, max(0, frames(frame_at)))
-        camera = next(box for lo, hi, box in camera_layout(clip, total) if lo <= point < hi)
+        source_point = max(point, lead_hold)
+        camera = next(box for lo, hi, box in camera_layout(clip, total) if lo <= source_point < hi)
         graph.clear()
         one_clip = dict(clip, camera_mode="manual" if camera else "off", camera_box=camera)
-        _layout(graph, one_clip, 1, width, height, probe(source), video, seam_height, sample_frame=point)
+        _layout(graph, one_clip, 1, width, height, probe(source), video, seam_height, sample_frame=source_point)
         graph.append(f"[base]setpts=PTS+{point}/{FPS}/TB[clock]")
         rendered = add_overlay("clock")
         ffmpeg(*inputs, "-filter_complex_threads", "2", "-filter_complex", ";".join(graph),
@@ -760,13 +793,17 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     else:
         graph.append("[original]anull[mix]")
     v, a = "base", "mix"
+    if lead_hold:
+        graph.append(f"[base]trim=start_frame={lead_hold},setpts=PTS-STARTPTS,"
+                     f"tpad=start={lead_hold}:start_mode=clone[lead]")
+        v = "lead"
     if split is not None:
         at = split * SAMPLES_PER_FRAME
         ad_audio = (f"[{ad_index}:a]asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=9,"
                     if ad_info.audio else "anullsrc=r=48000:cl=stereo,")
         max_w, max_h = int(width * 0.78) // 2 * 2, int(height * 0.62) // 2 * 2
         graph.extend([
-            "[base]split=3[before][freeze][after]",
+            f"[{v}]split=3[before][freeze][after]",
             f"[before]trim=end_frame={split},setpts=PTS-STARTPTS[v0]",
             f"[freeze]trim=start_frame={split-1}:end_frame={split},setpts=PTS-STARTPTS,"
             f"tpad=stop_mode=clone:stop={ad_frames-1}[hold]",
@@ -820,6 +857,34 @@ def verify_export(path: Path, size: tuple[int, int], duration: float) -> None:
         raise EditError("Часть видео или звука не прошла проверку длительности и формата.")
     ffmpeg("-xerror", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-",
            timeout=max(180, duration * 2))
+
+
+def black_frame_runs(path: Path, duration: float, *, source_start=None):
+    inputs = ["-i", str(path)]
+    if source_start is not None:
+        inputs = ["-ss", str(source_start), *inputs, "-t", str(duration)]
+    report = ffmpeg("-xerror", *inputs, "-map", "0:v:0", "-an", "-vf",
+                    "blackdetect=d=0:pic_th=0.97:pix_th=0.07,metadata=mode=print:file=-",
+                    "-f", "null", "-", timeout=max(180, duration * 2))
+    runs = []
+    start = None
+    for edge, stamp in re.findall(r"lavfi\.black_(start|end)=([0-9.]+)", report):
+        at = float(stamp)
+        if edge == "start":
+            start = at
+        elif start is not None:
+            runs.append((start, at))
+            start = None
+    if start is not None:
+        runs.append((start, duration))
+    return runs
+
+
+def verify_visual_export(path: Path, duration: float) -> dict:
+    for start, end in black_frame_runs(path, duration):
+        if end - start >= .5:
+            raise EditError(f"В MP4 обнаружены чёрные кадры на {start:.2f}–{end:.2f} с.")
+    return {"version": 1, "minimum_black_run_seconds": .5}
 
 
 def measure_dub_sync(mp4: Path, voice: Path, timeline: list[dict]) -> list[dict]:

@@ -809,6 +809,30 @@ class EditingModel:
             "missing-repair": "Translate the single requested block completely. Context is for understanding only.",
             "adapt": "Provide spoken Russian phrasing. Keep the full translation when compression risks meaning. "
                      "No character-per-second target. Allow longer speech when needed.",
+            "expand-dub": "Rephrase the exact source meaning in a natural, slightly fuller Russian sentence for a longer "
+                          "speech slot. Keep the same emphasis, facts, names and negation. Preserve an unfinished ending "
+                          "if the next block completes it. Do not add commentary, repetitions, explanations or facts. "
+                          "Develop the verified conversational Russian wording in the russian field without copying "
+                          "literal syntax from the English or full draft. Keep a cross-block comparison attached to "
+                          "the next line. Use a fuller conversational construction at clause boundaries and aim for the "
+                          "requested character range. Return exactly one line for the requested ID.",
+            "pronunciation-dub": "Rewrite for reliable Russian pronunciation. Render foreign proper names as a natural "
+                                 "Cyrillic transliteration when needed. Preserve the exact name, meaning, facts and numbers. "
+                                 "Treat the imperfect ASR result only as phonetic evidence. Do not copy errors from it. "
+                                 "Compare the requested wording with the recognized reading and locate the disputed phrase. "
+                                 "Use an idiomatic paraphrase around those words, with a different construction when endings "
+                                 "are confused. Keep the same grammatical number when it changes the source claim. "
+                                 "For a Latin-script name, mission or equipment title, write its Cyrillic pronunciation. "
+                                 "For an abbreviation that is not a proper name, spell out its meaning in natural Russian. "
+                                 "The result must change the spoken wording. If no equivalent repair is possible, return "
+                                 "an empty text. Punctuation and capitalization changes alone cannot repair pronunciation.",
+            "rephrase-dub": "Write an independent spoken Russian translation from the English source. Change the "
+                            "sentence structure compared with the rejected Russian wording. If ASR confused a "
+                            "command with a prediction or a singular with a plural, express that distinction with "
+                            "clearly audible words. The recognized text is evidence of a problem, not the source. "
+                            "Preserve every claim, constraint, time reference and number.",
+            "compact-dub": "Offer one clearly shorter, natural spoken Russian version. Preserve every source claim, "
+                           "negation, name, number, gaming term and joke. Return the original if there is no safe shortening.",
             "semantic-repair": "Repair the single block, retaining its whole meaning. Check the reported issue against "
                                "the source and context first, then restore any lost proposition in natural Russian.",
         }
@@ -1152,9 +1176,18 @@ class FishVoices:
 
     def synthesize(self, voice_id: str, russian: str, tone: str) -> bytes:
         tag = f"[{tone}] " if tone != "neutral" else ""
-        return remote_call("Fish Audio", lambda: self.client.tts.convert(
+        from .automation import active_budget, FISH_RATES
+        budget = active_budget.get()
+        if budget:
+            rate = FISH_RATES.get(self.model)
+            amount = len((tag + russian).encode()) * rate / 1_000_000 if rate is not None else None
+            reservation = budget.reserve("Fish Audio", amount)
+        audio = remote_call("Fish Audio", lambda: self.client.tts.convert(
             text=tag + russian, reference_id=voice_id, format="wav", latency="normal", model=self.model,
         ), max_attempts=1)
+        if budget:
+            budget.settle(reservation, amount)
+        return audio
 
 
 class DubVerificationError(EditError):
@@ -1169,6 +1202,8 @@ def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, bu
     actual = [word for segment in heard for word in segment.get("words", []) if tokens(word["word"])]
     recognized = " ".join(w["word"].strip() for w in actual)
     matches = same_spoken_tokens(tokens(turn["russian"]), tokens(recognized))
+    if not matches and turn.get("synthesis_text") and len(tokens(turn["russian"])) == len(tokens(turn["synthesis_text"])):
+        matches = same_spoken_tokens(tokens(turn["synthesis_text"]), tokens(recognized))
     if not matches and not build:
         matches = same_unsubtitled_speech(turn["russian"], recognized)
     if not actual or not matches:
@@ -1212,12 +1247,16 @@ def _audio_only_anchors(heard):
         anchors = []
         for word in segment.get("words", []):
             start = word["start"]
-            if (anchors and tokens(word["word"]) and start == word["end"] == anchors[-1]["end"]
-                    and anchors[-1]["start"] < start and tokens(anchors[-1]["word"])):
-                anchors[-1] = {**anchors[-1], "word": f"{anchors[-1]['word'].rstrip()} {word['word'].lstrip()}",
-                               "shared_boundary": True}
-            else:
-                anchors.append(word)
+            previous = anchors[-1] if anchors else None
+            if previous and tokens(word["word"]) and tokens(previous["word"]):
+                token_pair = f"{previous['word'].rstrip()} {word['word'].lstrip()}"
+                if start == word["end"] == previous["end"] and previous["start"] < start:
+                    anchors[-1] = {**previous, "word": token_pair, "shared_boundary": True}
+                    continue
+                if previous["start"] == previous["end"] == start and start < word["end"]:
+                    anchors[-1] = {**word, "word": token_pair, "shared_boundary": True}
+                    continue
+            anchors.append(word)
         segments.append({**segment, "words": anchors})
     return segments
 
@@ -1231,7 +1270,7 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
     try:
         return validate(speech.read(target, "ru", vad_filter=False), None)
     except DubVerificationError:
-        path = os.environ.get("TWITCH_TTS_VERIFIER_PATH", "")
+        path = os.environ.get("TWITCH_TTS_VERIFIER_PATH") or os.environ.get("TWITCH_SOURCE_VERIFIER_PATH", "")
         if not path or not (Path(path) / "model.bin").is_file():
             raise
         verifier = _dub_verifier(path)
@@ -1241,11 +1280,31 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
 
 def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: EditingModel,
              speech: LocalSpeech, *, available_end: float | None = None, build_captions=True,
-             raw_root: Path | None = None, source_speech_seconds: float = 0.) -> tuple[Path, dict, list[dict]]:
-    identity = stable_id([DUB_VERSION, fish.model, voice_id, turn, available_end, source_speech_seconds, speech.provenance("ru", False)])
+             raw_root: Path | None = None, source_speech_seconds: float = 0., pace_tail: bool = False,
+             russian_pronunciation: bool = False, extend_clauses: bool = False,
+             alternate_take: bool = False) -> tuple[Path, dict, list[dict]]:
+    from .speech_integrity import russian_fish_text
+    text = russian_fish_text(turn["russian"]) if russian_pronunciation else turn["russian"]
+    parameters = [DUB_VERSION, fish.model, voice_id, turn, available_end, source_speech_seconds, speech.provenance("ru", False)]
+    take_key = ["alternate-take-v1"] if alternate_take else []
+    parameters.extend(take_key)
+    if text != turn["russian"]:
+        parameters.append(text)
+    base_identity = stable_id(parameters)
+    if extend_clauses:
+        parameters.append("clause-pause-v1")
+    identity = stable_id([*parameters, "continuous-speech-tail-v3"]) if pace_tail else stable_id(parameters)
     target = work / f"{identity}.wav"
     meta = work / f"{identity}.json"
     previous = read_json(meta)
+    if pace_tail and not extend_clauses and previous is None:
+        base_meta = read_json(work / f"{base_identity}.json")
+        if base_meta:
+            spoken = base_meta["turn"]
+            tempo, raw_seconds = spoken.get("tempo"), spoken.get("raw_tts_seconds")
+            if tempo and raw_seconds and tempo == dub_timing.pace_trailing_gap(
+                    raw_seconds, tempo, turn["end"]-turn["start"], source_speech_seconds):
+                previous, target = base_meta, work / f"{base_identity}.wav"
     if (previous and target.is_file() and previous.get("wav_sha256") == source_hash(target)
             and not (build_captions and previous["turn"].get("tts_phrase_anchors"))):
         spoken = previous["turn"]
@@ -1253,9 +1312,12 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 if build_captions else [])
         return target, spoken, cues
 
+    target = work / f"{identity}.wav"
     limit = turn["end"] - turn["start"]
     result = dict(turn)
-    raw_key = stable_id([fish.model, voice_id, result["russian"], result["emotion"], "wav", "normal"])
+    if text != result["russian"]:
+        result["synthesis_text"] = text
+    raw_key = stable_id([fish.model, voice_id, text, result["emotion"], "wav", "normal", *take_key])
     raw_root = raw_root if raw_root is not None else work / "fish-raw"
     raw_root.mkdir(exist_ok=True)
     raw = raw_root / f"{raw_key}.wav"
@@ -1269,13 +1331,13 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 ledger = raw_root / "usage.json"
                 usage = read_json(ledger) or {"bytes": 0, "requests": 0}
                 tone = result["emotion"]
-                spoken_bytes = len(((f"[{tone}] " if tone != "neutral" else "") + result["russian"]).encode())
+                spoken_bytes = len(((f"[{tone}] " if tone != "neutral" else "") + text).encode())
                 if usage["bytes"] + spoken_bytes > int(budget):
                     from .river_analysis_state import RiverAnalysisStop
                     raise RiverAnalysisStop("Достигнут утверждённый лимит Fish Audio. Кеш сохранён.")
                 write_json(ledger, {"bytes": usage["bytes"]+spoken_bytes, "requests": usage["requests"]+1})
             try:
-                pending.write_bytes(fish.synthesize(voice_id, result["russian"], result["emotion"]))
+                pending.write_bytes(fish.synthesize(voice_id, text, result["emotion"]))
                 probe(pending, require_video=False)
                 pending.replace(raw)
             finally:
@@ -1289,21 +1351,34 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
         usable = max(0.04, limit - .035)
         desired = min(usable, source_speech_seconds * .92)
         tempo = raw_length / usable if raw_length > limit else max(dub_timing.MIN_TEMPO, min(1., raw_length / max(.04, desired)))
+        if pace_tail:
+            tempo = dub_timing.pace_trailing_gap(raw_length, tempo, limit, source_speech_seconds)
         if tempo > dub_timing.MAX_TEMPO:
             raise DubVerificationError("Дубляж не помещается. Расширьте интервал или подтвердите более компактный перевод.",
                                        timing_status=dub_timing.TIMING_REVIEW)
-        filters = ["loudnorm=I=-17:TP=-2:LRA=9"]
-        if tempo != 1:
-            # Preserve the WSOLA analysis window beyond the last phoneme.
-            filters[:0] = ["apad=pad_dur=0.045", f"atempo={tempo:.6f}"]
-        ffmpeg("-i", str(trimmed), "-af", ",".join(filters),
-               "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(tmp))
-        actual = dub_timing.trim_digital_silence(tmp)
+        def render_audio(speed):
+            filters = ["loudnorm=I=-17:TP=-2:LRA=9"]
+            if speed != 1:
+                # Preserve the WSOLA analysis window beyond the last phoneme.
+                filters[:0] = ["apad=pad_dur=0.045", f"atempo={speed:.6f}"]
+            ffmpeg("-i", str(trimmed), "-af", ",".join(filters),
+                   "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(tmp))
+            return dub_timing.trim_digital_silence(tmp)
+
+        actual = render_audio(tempo)
+        if actual > limit and tempo < dub_timing.MAX_TEMPO:
+            # atempo rounds to analysis windows. Rerender from the intact WAV
+            # once using the measured length, with room for that rounding.
+            tempo = min(dub_timing.MAX_TEMPO, tempo * actual / max(.04, limit-.025))
+            actual = render_audio(tempo)
         if not 0 < actual <= limit:
             raise DubVerificationError("Проверенная звуковая фраза не помещается целиком. Расширьте интервал.",
                                        timing_status=dub_timing.TIMING_REVIEW)
         heard, cues, alternate_asr = verified_dub_words(tmp, result, actual, speech, build_captions)
-        heard, pauses = dub_timing.redistribute_pauses(tmp, heard, desired-actual) if desired-actual >= .06 else (heard, [])
+        pause_target = max(desired, min(usable, source_speech_seconds-1.10)) if extend_clauses else desired
+        spare = pause_target-actual
+        heard, pauses = (dub_timing.redistribute_pauses(tmp, heard, spare, include_clauses=extend_clauses)
+                         if spare >= .06 else (heard, []))
         if pauses:
             actual = probe(tmp, require_video=False).duration
             cues = captions_for_turn(result, heard, actual, build=build_captions)
@@ -1316,6 +1391,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                                  for row in heard for w in row["words"] if tokens(w["word"])]
         result.update(end=result["start"]+actual, tts_seconds=actual, raw_tts_seconds=raw_length,
                       tempo=tempo, tts_model=fish.model, redistributed_pauses=pauses)
+        if alternate_take:
+            result["tts_take"] = "alternate"
         tmp.replace(target)
         write_json(meta, {"turn": result, "wav_sha256": source_hash(target)})
         return target, result, cues

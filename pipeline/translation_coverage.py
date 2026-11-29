@@ -66,7 +66,6 @@ def source_blocks(identity, transcript):
             previous = blocks[-1] if blocks else None
             if (previous and previous["source_speaker"] == speaker
                     and 0 <= start-previous["source_end"] <= .28
-                    and end-previous["source_start"] <= 9
                     and len(previous["source_text"])+len(text) < 280
                     and previous["source_text"][-1] not in ".?!"):
                 previous["source_text"] += " " + text
@@ -88,20 +87,18 @@ def split_row(row):
     if not tokens(text):
         return
     words = row.get("words") or []
-    if (len(text) <= 240 and row["end"]-row["start"] <= 11
-            or tokens(" ".join(w["word"] for w in words)) != tokens(text)):
+    if not words or tokens(" ".join(w["word"] for w in words)) != tokens(text):
         yield row["start"], row["end"], text
         return
     chunk = []
-    size = 0
     for word in words:
-        if chunk and (size + len(word["word"]) > 220 or word["end"] - chunk[0]["start"] > 9):
-            yield chunk[0]["start"], chunk[-1]["end"], " ".join(w["word"] for w in chunk)
-            chunk, size = [], 0
+        if chunk and (chunk[-1]["word"].rstrip().endswith((".", "!", "?"))
+                      or word["start"] - chunk[-1]["end"] > .6):
+            yield chunk[0]["start"], chunk[-1]["end"], " ".join(w["word"].strip() for w in chunk)
+            chunk = []
         chunk.append(word)
-        size += len(word["word"])+1
     if chunk:
-        yield chunk[0]["start"], chunk[-1]["end"], " ".join(w["word"] for w in chunk)
+        yield chunk[0]["start"], chunk[-1]["end"], " ".join(w["word"].strip() for w in chunk)
 
 
 def batches(rows):
@@ -132,6 +129,62 @@ ENGLISH_FUNCTION_WORDS = frozenset(
 )
 
 
+ENGLISH_THOUSANDS = re.compile(r"(?<![\w.,])\d{1,3}(?:[ \u00a0]*,[ \u00a0]*\d{3})+(?!\d)")
+RUSSIAN_THOUSANDS = re.compile(r"(?<![\w.,])\d{1,3}(?:[ \u00a0\u202f]+\d{3})+(?!\d)")
+SOURCE_NUMBER = re.compile(r"(?<![\w.,])(?P<number>\d+)(?!(?:[.,]\d|\w))")
+ORDINAL_LABEL = re.compile(r"\b(?:chapter|episode|part|step|stage|level|mistake|number)\s+$", re.I)
+RUSSIAN_ORDINAL_STEMS = ("перв", "втор", "треть", "четверт", "пят", "шест", "седьм",
+                         "восьм", "девят", "десят")
+
+
+RUSSIAN_SCALES = {"тысяча": 1000, "тысячи": 1000, "тысяч": 1000, "тысячу": 1000,
+                  "миллион": 1_000_000, "миллиона": 1_000_000, "миллионов": 1_000_000}
+
+
+def russian_spoken_integers(words):
+    total = group = 0
+    previous = None
+    for word in (*words, ""):
+        if word in RUSSIAN_SCALES:
+            total += (group or 1) * RUSSIAN_SCALES[word]
+            group, previous = 0, None
+            continue
+        item = RUSSIAN_CARDINAL_TOKENS.get(word)
+        value = int(item) if item is not None else None
+        if value is None or (previous is not None and (value >= previous or previous % 10)):
+            if total or group or previous is not None:
+                yield str(total + group)
+            total = group = 0
+        if value is not None:
+            group += value
+        previous = value
+
+
+def spoken_numbers(source, russian):
+    source = ENGLISH_THOUSANDS.sub(lambda match: re.sub(r"\D", "", match[0]), source)
+    russian = RUSSIAN_THOUSANDS.sub(lambda match: re.sub(r"\D", "", match[0]), russian)
+    russian_words = tokens(russian)
+    digits = {match["number"] for match in SOURCE_NUMBER.finditer(russian)}
+    digits.update(russian_spoken_integers(russian_words))
+    ordinal_suffixes = r"(?:ый|ой|ий|ая|яя|ое|ее|ую|юю|ые|ие|ого|его|ому|ему|ым|им|ом|ем|ых|их)"
+    for match in SOURCE_NUMBER.finditer(source):
+        number = match["number"]
+        if number in digits:
+            continue
+        source_duration = re.match(r"[ -]+(second|minute|hour|day)s?\b", source[match.end():], re.I)
+        time_stems = {"second": "секунд", "minute": "минут", "hour": "часов", "day": "днев"}
+        if source_duration:
+            stem = time_stems[source_duration[1].lower()]
+            if any(word.startswith(prefix + stem) for word in russian_words
+                   for prefix, value in RUSSIAN_CARDINAL_TOKENS.items() if value == number):
+                continue
+        index = int(number)-1
+        if (0 <= index < len(RUSSIAN_ORDINAL_STEMS) and ORDINAL_LABEL.search(source[:match.start()])
+                and any(re.fullmatch(RUSSIAN_ORDINAL_STEMS[index] + ordinal_suffixes, word) for word in russian_words)):
+            continue
+        yield number
+
+
 def surface_issue(block):
     """Catch unspoken-English residue and simple numeric losses without requiring literal translation."""
     source = block["source_text"]
@@ -155,12 +208,10 @@ def surface_issue(block):
         if any(w in ENGLISH_FUNCTION_WORDS for w in words):
             return dict(reason="В тексте для озвучки осталась английская фраза.", source_quote=phrase,
                         coverage_status="suspected", grounded=True, structural=True, structural_kind="english")
-    source_tokens = tokens(source)
-    numeric_russian = {RUSSIAN_CARDINAL_TOKENS.get(w, w) for w in tokens(russian)}
-    for word in source_tokens:
-        if re.fullmatch(r"[0-9]{1,3}", word) and int(word) <= 100 and word not in numeric_russian:
-            return dict(reason="Число из оригинала не подтверждено в русском тексте.", source_quote=word,
-                        coverage_status="suspected", grounded=True, structural=True, structural_kind="number")
+    missing = next(spoken_numbers(source, russian), None)
+    if missing is not None:
+        return dict(reason="Число из оригинала не подтверждено в русском тексте.", source_quote=missing,
+                    coverage_status="suspected", grounded=True, structural=True, structural_kind="number")
     for identifier in re.findall(r"\b[A-Z]{1,5}\d{1,2}\b", source):
         compact = re.sub(r"[^\w]", "", russian.casefold())
         aliases = {"R2": ("rdr2", "reddead2", "reddeadredemption2", "рдр2", "реддед2")}
@@ -194,8 +245,6 @@ def timing(blocks, duration):
         if not bounded or not (0 <= start < end <= duration+.001 and end-start >= .17
                                and start <= source_end+.5 and end >= source_start-.5):
             block["timing_status"] = "misaligned"
-        elif block.get("speaker") not in {"streamer", "guest"}:
-            block["timing_status"] = "unknown_speaker"
         elif block.get("timing_status") not in {"tts_review", TIMING_REVIEW}:
             block["timing_status"] = "ready"
     active = []
@@ -213,7 +262,7 @@ def ordered(blocks):
 
 
 def ready(blocks):
-    return all(b["coverage_status"] in {"equivalent", "human_verified"} and b["timing_status"] == "ready"
+    return bool(blocks) and all(b["coverage_status"] in {"equivalent", "human_verified"} and b["timing_status"] == "ready"
                and usable_text(b["adapted_text"]) for b in blocks)
 
 
@@ -280,7 +329,8 @@ def publish(clip, blocks):
     complete = ready(blocks)
     clip.update(translation_blocks=blocks, translation_status="verified" if complete else NEEDS_REVIEW,
                 scripted=complete,
-                turns=[dict(translation_id=b["id"], start=b["start"], end=b["end"], role=b["speaker"],
+                turns=[dict(translation_id=b["id"], start=b["start"], end=b["end"], role=b["speaker"] if b["speaker"] in {"streamer", "guest"} else "streamer",
+                            voice_assignment="default" if b["speaker"] == "unknown" else "assigned",
                             english=b["source_text"], russian=b["adapted_text"], emotion=b["emotion"],
                             source_span=dict(rows=b["source_rows"], start=round(clip["start"]+b["source_start"],3),
                                              end=round(clip["start"]+b["source_end"],3),
@@ -316,13 +366,85 @@ def resumable_batch(batch):
         raise
 
 
+def delivery_repair_block(turn, blocks):
+    ids = turn.get("semantic_ids")
+    if not ids:
+        return None
+    by_id = {block["id"]: block for block in blocks}
+    units = [by_id.get(id_) for id_ in ids]
+    if any(not unit or unit["coverage_status"] not in {"equivalent", "human_verified"} for unit in units):
+        return None
+    from .twitch_editor import stable_id
+
+    return dict(id=stable_id(["delivery", ids]), source_text=" ".join(unit["source_text"] for unit in units),
+                translated_text=" ".join(unit["translated_text"] for unit in units), adapted_text=turn["russian"])
+
+
+def compact_dub(block, call, *, available_seconds):
+    return repair_dub_text(block, call, "compact-dub", dict(available_seconds=round(available_seconds, 2)))
+
+
+def repair_pronunciation(block, call, recognized):
+    context = dict(recognized=recognized)
+    repaired = repair_dub_text(block, call, "pronunciation-dub", context)
+    if repaired is None:
+        repaired = repair_dub_text(block, call, "rephrase-dub", context)
+    return repaired
+
+
+def repair_dub_text(block, call, stage, context):
+    """Use a candidate only when an independent audit confirms the full source meaning."""
+    full = block["adapted_text"] if block.get("coverage_status") == "human_verified" else block["translated_text"]
+    row = dict(id=block["id"], source=block["source_text"], full=full, russian=block["adapted_text"])
+    candidates = unique_lines(call(stage, [row], context, AdaptedBatch).lines, {row["id"]})
+    candidate = candidates.get(row["id"])
+    if candidate is None or not usable_text(candidate.text):
+        return None
+    # A punctuation-only edit cannot resolve a mismatch in the spoken tokens.
+    if tokens(candidate.text) == tokens(row["russian"]):
+        return None
+    if stage == "compact-dub" and len(candidate.text.strip()) >= len(row["russian"]):
+        return None
+    if stage == "expand-dub" and len(candidate.text.strip()) <= len(row["russian"]):
+        return None
+    audited = dict(row, russian=candidate.text.strip())
+    audit_context = {key: context[key] for key in ("previous", "following") if key in context}
+    verdicts = unique_lines(call("audit-"+stage, [audited], audit_context, AuditBatch).lines, {row["id"]})
+    assessment = coverage(dict(block, adapted_text=audited["russian"]), verdicts.get(row["id"]))
+    if assessment["coverage_status"] == "equivalent":
+        return audited["russian"]
+    return None
+
+
+def reuse_trimmed_translation(blocks, previous):
+    """Recover verified text for the same words at the same time after an editorial end trim."""
+    saved = {}
+    for block in previous:
+        if block["coverage_status"] in {"equivalent", "human_verified"}:
+            saved.setdefault(tuple(tokens(block["source_text"])), []).append(block)
+    result = []
+    for block in blocks:
+        matched = [old for old in saved.get(tuple(tokens(block["source_text"])), [])
+                   if abs(old["source_start"]-block["source_start"]) <= .08
+                   and abs(old["source_end"]-block["source_end"]) <= .08]
+        if len(matched) != 1:
+            continue
+        old = matched[0]
+        fields = ("translated_text", "adapted_text", "coverage_status", "emotion", "speaker", "manual_text")
+        result.append(dict(block, **{key: old[key] for key in fields if key in old}, adaptation_done=True, timing_status="ready"))
+    return result
+
+
 def process(blocks, previous, call, *, before="", after=""):
     """Use exact IDs for completeness and bounded repairs; semantic findings remain reviewable evidence."""
     previous = {b["id"]: b for b in previous}
     for block in blocks:
         saved = previous.get(block["id"])
         if saved:
+            source_speaker = block["source_speaker"]
             block.update(saved)
+            if source_speaker and not block.get("manual_text") and block["coverage_status"] != "human_verified":
+                block.update(source_speaker=source_speaker, speaker=source_speaker)
             issue = surface_issue(block) if block["adapted_text"] else None
             if issue and (block["coverage_status"] != "human_verified" or issue["structural_kind"] == "english"):
                 block.update(issue)
@@ -402,6 +524,10 @@ def process(blocks, previous, call, *, before="", after=""):
             verdicts = audit(available, context, "audit")
             for b in available:
                 verdict = verdicts.get(b["id"])
+                if verdict is None and not b.get("missing_audit_attempted"):
+                    b["missing_audit_attempted"] = True
+                    nearby = neighboring(blocks, [b], before, after, with_russian=True)
+                    verdict = audit([b], nearby, "audit-missing").get(b["id"])
                 assessment = coverage(b, verdict)
                 if assessment["coverage_status"] == "suspected" and not b.get("manual_text"):
                     nearby = neighboring(blocks, [b], before, after, with_russian=True)

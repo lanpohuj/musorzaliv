@@ -143,6 +143,28 @@ class DubSyncTests(unittest.TestCase):
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(res.returncode, 0, f"FFmpeg failed with: {res.stderr}")
 
+    def test_ducking_many_intervals_preserves_gain_at_both_ends(self):
+        import wave
+        from array import array
+
+        intervals = [(i + .25, i + .65) for i in range(80)]
+        expr = media.build_ducking_volume_expr(intervals)
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp) / "ducked.wav"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=80",
+                         "-af", f"volume=eval=frame:volume='{expr}'", "-c:a", "pcm_s16le", str(target))
+            with wave.open(str(target)) as audio:
+                def peak(at):
+                    audio.setpos(round(at * 48000))
+                    return max(array("h", audio.readframes(480)))
+
+                for second in (0, 40, 79):
+                    normal = peak(second + .88)
+                    self.assertAlmostEqual(peak(second + .52) / normal, .16/.78, delta=.01)
+                    ramp = peak(second + .21)
+                    self.assertGreater(ramp, peak(second + .52))
+                    self.assertLess(ramp, normal)
+
     def test_voice_bed_never_truncates_even_one_sample_of_speech(self):
         import wave
         with TemporaryDirectory() as tmp:
@@ -237,6 +259,29 @@ class DubSyncTests(unittest.TestCase):
             self.assertAlmostEqual(aligned[0]["words"][1]["start"], .7)
             self.assertAlmostEqual(aligned[0]["words"][1]["end"], 1.2)
 
+    def test_tail_repair_uses_an_actual_quiet_clause_boundary(self):
+        import wave
+        from pipeline import dub_timing
+
+        with TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "voice.wav"
+            pcm = b"\x00\x10" * 300 + b"\0\0" * 200 + b"\x00\x20" * 500
+            with wave.open(str(audio), "wb") as stream:
+                stream.setparams((1, 2, 1000, 0, "NONE", "not compressed"))
+                stream.writeframes(pcm)
+            heard = [{"words": [{"word": "Игры,", "start": 0., "end": .3},
+                                {"word": "и", "start": .5, "end": .6},
+                                {"word": "дальше.", "start": .62, "end": .99}]}]
+            aligned, pauses = dub_timing.redistribute_pauses(audio, heard, .4, include_clauses=True)
+            self.assertEqual(len(pauses), 1)
+            at, duration = pauses[0]
+            self.assertAlmostEqual(duration, .32)
+            self.assertAlmostEqual(aligned[0]["words"][-1]["end"], 1.31)
+            with wave.open(str(audio)) as stream:
+                expanded = stream.readframes(stream.getnframes())
+            index = round(at * 1000) * 2
+            self.assertEqual(expanded, pcm[:index] + b"\0\0" * 320 + pcm[index:])
+
     def test_missing_voice_in_one_clip_does_not_discard_ready_exports(self):
         from pipeline.twitch_workflow import Job
         from pipeline.speech_integrity import source_hash
@@ -286,12 +331,18 @@ class DubSyncTests(unittest.TestCase):
             edited_clips(state, edits, "preview", preview_clip=clips[1]["id"])
 
     def test_dub_turn_fits_longer_audio_without_clipping(self):
+        self._check_dub_turn_fit(440, 2.5)
+
+    def test_dub_turn_corrects_rendered_audio_overrun(self):
+        # FFmpeg's padded atempo output is longer than the calculated duration.
+        self._check_dub_turn_fit(55, 2.04)
+
+    def _check_dub_turn_fit(self, frequency, seconds):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
-            # Create a 2.5s 48kHz mono test tone representing speech
             raw_audio = work / "synth.wav"
-            media.ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-                         "-t", "2.5", "-c:a", "pcm_s16le", str(raw_audio))
+            media.ffmpeg("-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000",
+                         "-t", str(seconds), "-c:a", "pcm_s16le", str(raw_audio))
 
             class MockFish:
                 model = "mock-fish"
@@ -311,7 +362,6 @@ class DubSyncTests(unittest.TestCase):
                     return [{"words": [{"word": w, "start": i*.2, "end": (i+1)*.2}
                                        for i,w in enumerate("Это довольно длинное предложение для озвучки".split())]}]
 
-            # The source slot is 2 seconds and the intact TTS is 2.5 seconds.
             turn = {
                 "start": 1.0,
                 "end": 3.0,
@@ -332,6 +382,7 @@ class DubSyncTests(unittest.TestCase):
             self.assertTrue(target.is_file())
             dur = media.probe(target, require_video=False).duration
             self.assertLessEqual(dur, 2.0)
+            self.assertEqual(res_turn["russian"], turn["russian"])
             self.assertGreater(len(cues), 0)
 
 

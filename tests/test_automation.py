@@ -1,0 +1,544 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from pipeline import automation
+
+
+class BudgetTests(unittest.TestCase):
+    def test_restart_counts_pending_river_against_fish(self):
+        with tempfile.TemporaryDirectory() as folder:
+            budget = automation.Budget(Path(folder), .10)
+            request = budget.reserve("River", .08)
+            resumed = automation.Budget(Path(folder), .10)
+            with self.assertRaises(automation.BudgetExceeded):
+                resumed.reserve("Fish Audio", .03)
+            budget.settle(request, .04)
+            resumed.reserve("Fish Audio", .06)
+            with self.assertRaises(automation.BudgetExceeded):
+                budget.reserve("River", .01)
+
+
+    def test_release_confirmed_rejections_but_keep_completed_charges(self):
+        with tempfile.TemporaryDirectory() as folder:
+            budget = automation.Budget(Path(folder), .10)
+            rejected = budget.reserve("River", .07)
+            budget.release(rejected)
+            completed = budget.reserve("River", .10)
+            budget.settle(completed, .08)
+            with self.assertRaises(automation.BudgetExceeded):
+                budget.reserve("Fish Audio", .03)
+            budget.release(completed)
+            self.assertEqual(budget.entries()[completed]["usd"], .08)
+
+
+class StoryReviewTests(unittest.TestCase):
+    def test_bad_river_reply_stays_on_the_story_card(self):
+        from unittest.mock import Mock, patch
+
+        from pipeline import full_story, full_story_run
+        from pipeline.twitch_river import InvalidRiverResponse, RIVER_MODEL
+
+        evidence = dict(speech=[], scenes=[], markers=[])
+        story = full_story.build("test", 50, evidence)
+        job = Mock()
+        job._cloud_cache.side_effect = InvalidRiverResponse("Invalid structured response")
+        with (patch("pipeline.twitch_editor.analysis_config", return_value=("River", RIVER_MODEL, True)),
+              patch("pipeline.twitch_editor.create_editor")):
+            full_story_run._visual(job, {"auto_stage": "analysis"}, ["test"], story, evidence, Mock(), Mock())
+        self.assertEqual(len(story["parts"]), 1)
+        self.assertEqual(story["parts"][0]["category"], "uncertain")
+        self.assertEqual(story["parts"][0]["review_error"], "Invalid structured response")
+
+    def test_unresolved_story_review_is_reported_when_there_are_no_mp4s(self):
+        from unittest.mock import patch
+        from pipeline.twitch_workflow import Jobs, Job
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            jobs = Jobs(root / "jobs", root / "outputs")
+            self.addCleanup(jobs.close)
+            job = jobs.create("", "fixture")
+            job.update(auto_stage="analysis", analysis_mode="stories", budget_usd=None, dubbing=False,
+                       status="automating")
+            parts = [dict(story_id="story", title="Test", category="uncertain", review_error="Invalid response")]
+            with patch.object(Job, "analyze", lambda self: self.update(story_map={"parts": parts})):
+                automation.run(job)
+            result = job.read()
+            self.assertEqual(result["status"], "review")
+            self.assertEqual(result["files"], [])
+            self.assertEqual(result["auto_issues"][0]["reason"], "Invalid response")
+
+
+class MediaQATests(unittest.TestCase):
+    def test_held_source_opening_removes_black_without_shortening_mp4(self):
+        from pipeline import twitch_media as media
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            source, target = work/"source.mp4", work/"preview.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=black:s=160x90:r=30:d=1", "-f", "lavfi", "-i",
+                         "testsrc2=s=160x90:r=30:d=2", "-f", "lavfi", "-i", "sine=440:r=48000:d=3",
+                         "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]", "-map", "2:a",
+                         "-c:v", "libx264", "-c:a", "aac", str(source))
+            self.assertEqual(media.black_frame_runs(source, 3., source_start=0.), [(0., 1.)])
+            with self.assertRaisesRegex(media.EditError, "чёрные кадры"):
+                media.verify_visual_export(source, 3.)
+            clip = dict(start=0., end=3., camera_mode="off", visual_lead_start=0., visual_lead_frames=31)
+            media.render(source, clip, True, work, target, preview=True)
+            self.assertEqual(media.black_frame_runs(target, 3.), [])
+            self.assertAlmostEqual(media.probe(target).duration, 3.)
+
+    def test_black_video_fails_visual_qa_even_with_valid_streams(self):
+        from pipeline import twitch_media as media
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "black.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=black:size=160x284:rate=30",
+                         "-f", "lavfi", "-i", "sine=1000:sample_rate=48000",
+                         "-t", "2", "-c:v", "libx264", "-c:a", "aac", str(path))
+            media.verify_export(path, (160, 284), 2)
+            with self.assertRaisesRegex(media.EditError, "чёрные кадры"):
+                media.verify_visual_export(path, 2)
+
+
+class CompactDubbingTests(unittest.TestCase):
+    def test_natural_longer_delivery_requires_audit_even_for_a_small_expansion(self):
+        from pipeline import translation_coverage as coverage
+
+        original = "Расходуй все деньги до окончания миссии."
+        revised = "Расходуй все деньги до самого конца миссии."
+        block = dict(id="line", source_text="Spend all the money before the mission ends.",
+                     translated_text=original, adapted_text=original)
+
+        def request(stage, rows, context, schema):
+            if stage == "expand-dub":
+                return schema(lines=[dict(id="line", text=revised)])
+            return schema(lines=[dict(id="line", status="equivalent", source_quote="", reason="")])
+
+        self.assertEqual(coverage.repair_dub_text(block, request, "expand-dub", {}), revised)
+
+    def test_unchanged_pronunciation_repair_tries_independent_wording_and_audit(self):
+        from pipeline import translation_coverage as coverage
+
+        original = "Обязательно потратьте каждый цент до конца миссии."
+        revised = "До конца миссии нужно потратить все деньги до последнего цента."
+        block = dict(id="line", source_text="Make sure you spend every penny before the mission ends.",
+                     translated_text=original, adapted_text=original)
+        stages = []
+
+        def request(stage, rows, context, schema):
+            stages.append(stage)
+            if stage == "pronunciation-dub":
+                return schema(lines=[dict(id="line", text=original)])
+            if stage == "rephrase-dub":
+                return schema(lines=[dict(id="line", text=revised)])
+            return schema(lines=[dict(id="line", status="equivalent", source_quote="", reason="")])
+
+        self.assertEqual(coverage.repair_pronunciation(block, request, "Обязательно потратите каждый цент."), revised)
+        self.assertEqual(stages, ["pronunciation-dub", "rephrase-dub", "audit-rephrase-dub"])
+
+    def test_shorter_translation_requires_independent_equivalence(self):
+        from pipeline import translation_coverage as coverage
+
+        source = "I cannot leave this game."
+        block = dict(id="line", source_text=source, translated_text="Я не могу выйти из этой игры.",
+                     adapted_text="У меня нет возможности выйти из этой игры.")
+
+        def candidate(text, verdict):
+            def call(stage, rows, context, schema):
+                if stage == "compact-dub":
+                    return schema(lines=[dict(id="line", text=text)])
+                return schema(lines=[dict(id="line", status=verdict, source_quote="cannot", reason="")])
+            return call
+
+        self.assertIsNone(coverage.compact_dub(block, candidate("Я могу выйти из игры.", "changed"),
+                                               available_seconds=2))
+        self.assertEqual(coverage.compact_dub(block, candidate("Я не могу выйти из игры.", "equivalent"),
+                                              available_seconds=2), "Я не могу выйти из игры.")
+
+
+class SourceSpeechRepairTests(unittest.TestCase):
+    def test_contextual_retry_keeps_existing_words_and_adopts_only_the_gap(self):
+        from pipeline.asr_review import SpeechRows, merge_verified_retry
+
+        issue = dict(source_start=101., source_end=102., reason="vad_without_asr")
+        original = SpeechRows([dict(start=0., end=1., text="I know.", words=[])],
+                              dict(status="uncertain", intervals=[issue], attempts=1))
+        words = [dict(start=0.2, end=.8, word="know", probability=.24),
+                 dict(start=1.04, end=1.44, word="Keep", probability=.96),
+                 dict(start=1.45, end=1.95, word="going.", probability=.97)]
+        retry = SpeechRows([dict(start=.2, end=1.95, text="know Keep going.", words=words)],
+                           dict(status="uncertain", intervals=[dict(source_start=100., source_end=100.8)],
+                                vad_spans=[(101., 102.)], attempts=1))
+        merged = merge_verified_retry(original, retry, 100., 101., 102., retry_start=100.)
+        self.assertEqual([row["text"] for row in merged], ["I know.", "Keep going."])
+        self.assertEqual(merged.review["intervals"], [])
+        self.assertAlmostEqual(merged[-1]["words"][0]["start"], 1.04)
+
+    def test_overlay_qa_requires_title_and_rejects_accidental_captions(self):
+        from pipeline import twitch_media as media
+
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / "captions.ass"
+            media.write_ass(script, [], title="Конкретный заголовок", duration=4)
+            self.assertEqual(media.verify_overlay_script(script, True, False)["title_events"], 1)
+            media.write_ass(script, [dict(start=0., end=1., text="Лишняя строка")],
+                            title="Конкретный заголовок", duration=4)
+            with self.assertRaises(media.EditError):
+                media.verify_overlay_script(script, True, False)
+
+
+class ContradictoryStoryTests(unittest.TestCase):
+    def test_only_plausible_self_conflicting_recommendations_get_targeted_recheck(self):
+        from types import SimpleNamespace
+        from pipeline.full_story_run import contradictory_review
+
+        verdict = SimpleNamespace(category="recommended", standalone=True, missing_setup=False,
+                                  continues_after=False, hook_at=0., payoff_at=39., final_at=40.,
+                                  score=95, confidence=93, story_completeness="missing_evidence",
+                                  standalone_clarity="unverified", boundary_confidence="verified")
+        self.assertTrue(contradictory_review(verdict))
+        verdict.standalone = False
+        self.assertFalse(contradictory_review(verdict))
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_restart_from_script_does_not_repeat_source_analysis(self):
+        from unittest.mock import patch
+
+        from pipeline.twitch_workflow import Job, Jobs
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manager = Jobs(root / "jobs", root / "outputs")
+            self.addCleanup(manager.close)
+            job = manager.create("", "fixture", dubbing=False)
+            job.update(status="automating", operation="automatic", auto_stage="script", budget_usd=0,
+                       story_map={"parts": []})
+            with patch.object(Job, "analyze", side_effect=AssertionError("analysis repeated")):
+                manager.recover()
+                manager.worker.shutdown(wait=True)
+            self.assertEqual(job.read()["auto_stage"], "finished")
+
+    def test_local_upload_runs_one_automatic_action_to_checked_export(self):
+        import time
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        from pipeline import twitch_media as media
+        from pipeline.twitch_web import create_app, curated_clip
+        from pipeline.twitch_workflow import Job, Jobs
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "fixture.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=256x144:rate=30", "-t", "2",
+                         "-c:v", "libx264", str(source))
+            manager = Jobs(root / "jobs", root / "outputs")
+
+            def discovered(job):
+                clip = curated_clip(job.read(), 0., 2., "Конкретный сюжет")
+                clip.update(camera_mode="off", overlay_title=dict(bounds=[0., 2.], origin="manual",
+                                                                  text="Конкретный сюжет"))
+                job.update(clips=[clip])
+
+            with (patch.object(Job, "analyze", discovered),
+                  patch("pipeline.twitch_editor.analysis_config", return_value=("River", "fixture", True)),
+                  TestClient(create_app(manager), base_url="http://localhost") as client):
+                headers = {"X-Twitch-Token": client.get("/api/status").json()["token"]}
+                response = client.post("/api/jobs", headers=headers, json=dict(
+                    label="fixture", automatic_mode="highlights", overlay_mode="title_only", dubbing=False))
+                self.assertEqual(response.status_code, 200, response.text)
+                path = "/api/jobs/" + response.json()["id"]
+                uploaded = client.put(path + "/asset/source?name=fixture.mp4", content=source.read_bytes(),
+                                      headers={**headers, "Content-Type": "application/octet-stream"})
+                self.assertEqual(uploaded.status_code, 200, uploaded.text)
+
+                def until_finished(busy):
+                    for _ in range(250):
+                        state = client.get(path).json()
+                        if state["status"] != busy:
+                            return state
+                        time.sleep(.05)
+                    self.fail("Job did not advance from " + busy)
+
+                self.assertEqual(until_finished("loading")["status"], "source_ready")
+                started = client.post(path + "/action", headers=headers, json=dict(
+                    action="automatic", confirm_manual_cost=True, budget_usd=0))
+                self.assertEqual(started.status_code, 200, started.text)
+                state = until_finished("automating")
+                self.assertEqual(state["status"], "done", state.get("error"))
+                self.assertEqual(len(state["files"]), 1)
+                report_path = (Path(state["output"]) / state["files"][0]).with_suffix(".sync.json")
+                report = __import__("json").loads(report_path.read_text())
+                self.assertGreater(report["overlay_qa"]["title_events"], 0)
+                self.assertEqual(report["overlay_qa"]["caption_events"], 0)
+                self.assertEqual(report["visual_qa"]["version"], 1)
+
+
+class SpeechBoundaryAgreementTests(unittest.TestCase):
+    def test_matching_boundary_words_can_resolve_jitter_without_inserting_text(self):
+        from pipeline.asr_review import SpeechRows, confirm_boundary_agreement
+
+        left = dict(word="Lucia?", start=1., end=1.4, probability=.97)
+        right = dict(word="So", start=2., end=2.2, probability=.98)
+        original = [dict(words=[left, right])]
+        retry = SpeechRows([dict(words=[dict(left, end=1.6), dict(right, start=1.9)])],
+                           dict(status="success", vad_spans=[[101.1, 102.2]], intervals=[]))
+        self.assertTrue(confirm_boundary_agreement(original, retry, 100., 101.4, 102., 100.))
+        retry[0]["words"].insert(1, dict(word="No!", start=1.65, end=1.8, probability=.98))
+        self.assertFalse(confirm_boundary_agreement(original, retry, 100., 101.4, 102., 100.))
+
+    def test_automatic_dub_distinguishes_low_confidence_from_uncovered_speech(self):
+        from pipeline.asr_review import blocks_dubbing
+
+        clip = dict(asr_review={"intervals": []}, speech_warnings=["Low confidence word"])
+        self.assertFalse(blocks_dubbing(clip, automatic=True))
+        self.assertTrue(blocks_dubbing(clip, automatic=False))
+        clip["asr_review"]["intervals"] = [{"reason": "vad_without_asr"}]
+        self.assertTrue(blocks_dubbing(clip, automatic=True))
+
+
+class DiarizationTests(unittest.TestCase):
+    def test_acoustic_clusters_map_to_profiles_and_leave_overlap_unresolved(self):
+        from pipeline.speaker_diarization import assign_rows
+
+        rows = [dict(start=0., end=5., text="Narrator."), dict(start=6., end=8., text="Another voice."),
+                dict(start=9., end=10., text="Overlapping speech.")]
+        spans = [dict(start=0., end=5., cluster=4), dict(start=6., end=8., cluster=11),
+                 dict(start=9., end=10., cluster=4), dict(start=9., end=10., cluster=11)]
+        assigned = assign_rows(rows, spans)
+        self.assertEqual([row["speaker"] for row in assigned], ["streamer", "guest", "unknown"])
+        self.assertEqual([row["text"] for row in assigned], [row["text"] for row in rows])
+        self.assertEqual(assigned[2]["speaker_evidence"], "ambiguous")
+
+
+class DialoguePlacementTests(unittest.TestCase):
+    def test_small_advance_closes_gap_and_preserves_nonoverlap(self):
+        from pipeline.dub_timing import bounded_advance
+
+        previous = dict(start=40.56, end=45.232, heard_words=[dict(start=4.32, end=4.64)])
+        current = dict(start=46.78, end=53.99, heard_words=[dict(start=0., end=.16)])
+        advance = bounded_advance(previous, current, [[40., 54.]])
+        self.assertGreater(advance, 0)
+        self.assertLessEqual(advance, .25)
+        self.assertGreater(current["start"]-advance, previous["end"])
+        self.assertEqual(bounded_advance(previous, current, [[40.,45.22],[46.78,54.]]), 0.)
+
+    def test_gta_series_roman_numeral_spelling_requires_the_same_game_and_number(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+        self.assertTrue(same_unsubtitled_speech("Прохождение GTA VI.", "Прохождение ГТА шесть."))
+        self.assertFalse(same_unsubtitled_speech("Прохождение GTA VI.", "Прохождение ГТА пять."))
+
+
+class AutomaticBudgetPauseTests(unittest.TestCase):
+    def test_ready_clip_exports_when_another_clip_exceeds_remaining_budget(self):
+        from unittest.mock import patch
+        from pipeline.twitch_workflow import Job, Jobs
+        from pipeline.speech_integrity import write_json
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manager = Jobs(root / "jobs", root / "outputs")
+            self.addCleanup(manager.close)
+            job = manager.create("", "fixture", dubbing=True)
+            clips = [dict(id="needs-synthesis", selected=True, scripted=True, title="missing"),
+                     dict(id="cached-tts", selected=True, scripted=True, title="ready")]
+            job.update(status="automating", operation="automatic", auto_stage="preview", budget_usd=0, clips=clips)
+
+            def preview(worker):
+                state = worker.read()
+                if state["preview_focus"] == "needs-synthesis":
+                    automation.active_budget.get().reserve("Fish Audio", .01)
+                else:
+                    state["clips"][1]["prepared"] = True
+                    worker.update(clips=state["clips"])
+
+            def export(worker):
+                worker.output.mkdir(parents=True, exist_ok=True)
+                ids = worker.read()["export_focus_ids"]
+                self.assertEqual(ids, ["cached-tts"])
+                write_json(worker.output / "manifest.json", {"clips": {"cached-tts": {"file": "ready.mp4"}}})
+
+            with (patch.object(Job, "preview", preview), patch.object(Job, "export", export),
+                  patch.object(Job, "exportable_preview", lambda _, state, clip: clip.get("prepared", False))):
+                automation.run(job)
+            state = job.read()
+            self.assertEqual(state["status"], "paused")
+            self.assertEqual(state["auto_stage"], "preview")
+            self.assertEqual(state["files"], ["ready.mp4"])
+
+
+class FinalSpeechQATests(unittest.TestCase):
+    def test_two_word_cardinal_keeps_exact_frame_rate_in_audio_checks(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+
+        self.assertTrue(same_unsubtitled_speech("До двадцати четырёх кадров", "До 24 кадров"))
+        self.assertFalse(same_unsubtitled_speech("До двадцати четырёх кадров", "До 25 кадров"))
+        self.assertFalse(same_unsubtitled_speech("Счёт двадцать, четыре", "Счёт 24"))
+
+    def test_final_audio_samples_beginning_middle_end_on_output_clock(self):
+        from pipeline.dub_timing import final_speech_windows
+
+        turns = [dict(output_slot_start=5.+index*2, heard_words=[
+            dict(word=str(index), start=.1, end=.9)]) for index in range(9)]
+        windows = final_speech_windows(turns)
+        self.assertEqual([item["expected"] for item in windows], ["0 1", "3 4 5", "7 8"])
+        self.assertAlmostEqual(windows[0]["start"], 5.1)
+        self.assertAlmostEqual(windows[-1]["end"], 21.9)
+
+    def test_one_shared_boundary_connector_does_not_mask_changed_meaning(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+        self.assertTrue(same_unsubtitled_speech("Я не могу передать.", "И я не могу передать."))
+        self.assertFalse(same_unsubtitled_speech("Я не могу передать.", "И я могу передать."))
+        self.assertFalse(same_unsubtitled_speech("Иди сюда.", "И не иди сюда."))
+        self.assertTrue(same_unsubtitled_speech("И так это одна из причин.", "Итак, это одна из причин."))
+        self.assertFalse(same_unsubtitled_speech("Я и так согласен.", "Я, итак, согласен."))
+        self.assertTrue(same_unsubtitled_speech("Он говорил. Я ему верю.", "Он говорил. И я ему верю."))
+        self.assertFalse(same_unsubtitled_speech("Он говорил. Я ему верю.", "Он говорил. И я ему не верю."))
+
+    def test_whole_clip_recheck_requires_matching_words_on_both_sides(self):
+        from pipeline.asr_review import SpeechRows, confirm_contextual_coverage
+
+        words = [dict(word=text, start=start, end=end, probability=.96)
+                 for text, start, end in [("up", .0, .2), ("for", .2, .4), ("Lucia.", .4, 1.),
+                                          ("So", 1.7, 1.8), ("much", 1.8, 2.), ("of", 2., 2.2)]]
+        original = [dict(words=words)]
+        alternate = SpeechRows([dict(words=words.copy())], dict(status="success", intervals=[]))
+        self.assertTrue(confirm_contextual_coverage(original, alternate, 100., 101., 101.65))
+        alternate[0]["words"].insert(3, dict(word="No", start=1.2, end=1.25, probability=.96))
+        self.assertFalse(confirm_contextual_coverage(original, alternate, 100., 101., 101.65))
+
+    def test_duration_compound_and_numeric_asr_are_equivalent_without_hiding_unit_or_value(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+
+        self.assertTrue(same_unsubtitled_speech("в двадцатиминутной погоне", "в 20 -минутной погоне"))
+        self.assertTrue(same_unsubtitled_speech("в двадцатиминутной погоне", "в 20 -ти минутной погоне"))
+        self.assertFalse(same_unsubtitled_speech("в двадцатиминутной погоне", "в 25 -минутной погоне"))
+        self.assertFalse(same_unsubtitled_speech("в двадцатиминутной погоне", "в 25-ти минутной погоне"))
+        self.assertFalse(same_unsubtitled_speech("в двадцатиминутной погоне", "в 20 -секундной погоне"))
+
+    def test_introductory_itak_accepts_split_asr_spelling_only_in_attested_context(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+
+        self.assertTrue(same_unsubtitled_speech("И так, когда я захожу на Metacritic", "Итак, когда я захожу на Metacritic"))
+        self.assertFalse(same_unsubtitled_speech("Мне и так понятно", "Мне итак понятно"))
+
+    def test_long_speech_can_use_bounded_tempo_without_crossing_end(self):
+        from pipeline.dub_timing import pace_trailing_gap
+
+        self.assertAlmostEqual(pace_trailing_gap(7.38, .84, 10.7, 10.7), .80)
+        self.assertGreater(.84, pace_trailing_gap(6.502, .84, 9.4, 9.4))
+        self.assertAlmostEqual(pace_trailing_gap(5.0155, .84, 7.42, 7.42), .80)
+        self.assertEqual(pace_trailing_gap(7.38, .84, 10.7, 4.0), .84)
+        self.assertEqual(pace_trailing_gap(7.38, .84, 9.0, 9.0), .84)
+        self.assertEqual(pace_trailing_gap(10.7, 1.15, 9.5, 9.5), 1.15)
+
+    def test_delivery_groups_short_turn_without_losing_semantic_ids(self):
+        from pipeline.dub_timing import delivery_turns
+
+        left = dict(start=10., end=10.5, english="But guess what?", russian="А теперь угадайте, что?",
+                    role="streamer", emotion="neutral", translation_id="a")
+        right = dict(start=10.57, end=14., english="The gun is free.", russian="Оружие бесплатное.",
+                     role="streamer", emotion="neutral", translation_id="b")
+        result = delivery_turns([left, right])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["semantic_ids"], ["a", "b"])
+        self.assertEqual(result[0]["russian"], "А теперь угадайте, что? Оружие бесплатное.")
+        self.assertEqual(result[0]["end"], 14.)
+        self.assertEqual(delivery_turns([left, right], 10.55), [left, right])
+        self.assertEqual(delivery_turns([left, dict(right, role="guest")]), [left, dict(right, role="guest")])
+
+    def test_fish_input_uses_spoken_game_acronyms_and_preserves_exact_number(self):
+        from pipeline.speech_integrity import russian_fish_text
+        self.assertEqual(russian_fish_text("GTA VI и RPG. GTA V."), "ГТА шесть и РПГ. ГТА пять.")
+        self.assertEqual(russian_fish_text("GTA 4 и RPGs"), "ГТА четыре и RPGs")
+        self.assertEqual(russian_fish_text("GTA III"), "ГТА три")
+        from pipeline.speech_integrity import same_unsubtitled_speech
+        self.assertTrue(same_unsubtitled_speech("GTA III сразу бросает", "ГТА3 сразу бросает"))
+        self.assertFalse(same_unsubtitled_speech("GTA III сразу бросает", "ГТА2 сразу бросает"))
+
+    def test_asr_may_split_locally_attested_name_without_consuming_a_real_conjunction(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+
+        self.assertTrue(same_unsubtitled_speech("Ты покупаешь Люции продукты.", "Ты покупаешь Люци и продукты."))
+        self.assertFalse(same_unsubtitled_speech("Ты покупаешь Люции продукты.", "Ты покупаешь Люци и не продукты."))
+        self.assertFalse(same_unsubtitled_speech("Люци и Джейсон ушли.", "Люции Джейсон ушли."))
+
+    def test_tail_repair_targets_only_gaps_with_sustained_source_speech(self):
+        from pipeline.dub_timing import source_tail_gap
+        spoken = dict(start=9.4, heard_words=[dict(start=4.8, end=5.3)])
+        self.assertAlmostEqual(source_tail_gap(spoken, [[9., 18.2]], 18.08), 3.38)
+        self.assertLess(source_tail_gap(spoken, [[9., 14.71], [17.93, 18.09]], 18.08), .025)
+
+
+class StoryEndingRepairTests(unittest.TestCase):
+    def test_black_lead_with_only_numbered_transition_can_start_at_real_hook(self):
+        from pipeline.dub_timing import editorial_intro_start
+
+        rows = [dict(start=0., end=1.54, text="All right, moving on to point number three,"),
+                dict(start=1.94, end=5.48, text="GTA VI is honestly just really boring.")]
+        self.assertEqual(editorial_intro_start(rows, 1.73), 1.94)
+        self.assertIsNone(editorial_intro_start(rows, .30))
+        self.assertIsNone(editorial_intro_start(rows, 2.05))
+        rows[0]["text"] = "Point number three, the characters are badly written."
+        self.assertIsNone(editorial_intro_start(rows, 1.73))
+
+    def test_verified_ending_keeps_payoff_and_discards_only_cut_off_transition(self):
+        from pipeline.dub_timing import unfinished_transition_end
+        clip = dict(start=182.7, end=238.94, category="recommended",
+                    narrative=dict(status="VERIFIED", conclusion={"end": 238.06}))
+        rows = [dict(start=48.26, end=55.36, text="You can find it right here on the map."),
+                dict(start=55.36, end=56.22, text="And now that you got your -")]
+        self.assertAlmostEqual(unfinished_transition_end(clip, rows), 238.06)
+        rows[1]["text"] = "But it does not -"
+        self.assertIsNone(unfinished_transition_end(clip, rows))
+        rows[1]["text"] = "And now that you got your -"
+        clip["narrative"]["conclusion"]["end"] = 238.6
+        self.assertIsNone(unfinished_transition_end(clip, rows))
+
+    def test_fps_in_cyrillic_is_exact_acronym_readback(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+        self.assertTrue(same_unsubtitled_speech('Низкий FPS в этой игре.', 'Низкий ФПС в этой игре.'))
+        self.assertFalse(same_unsubtitled_speech('Низкий FPS в этой игре.', 'Высокий ФПС в этой игре.'))
+        self.assertTrue(same_unsubtitled_speech("На моём Xbox 24 кадра.", "На моём Иксбокс 24 кадра."))
+        self.assertFalse(same_unsubtitled_speech("На моём Xbox 24 кадра.", "На моём Иксбокс 60 кадров."))
+
+    def test_unsubtitled_anchor_gives_zero_length_preposition_its_confirmed_neighbor(self):
+        from pipeline import twitch_editor as editor
+
+        words = [dict(word="ФПС,", start=.44, end=.94),
+                 dict(word="с", start=1.08, end=1.08),
+                 dict(word="которыми", start=1.08, end=1.36),
+                 dict(word="столкнулся.", start=1.36, end=2.2)]
+        audio_only = editor._audio_only_anchors([dict(words=words)])
+        self.assertEqual(audio_only[0]["words"][1]["word"], "с которыми")
+        self.assertTrue(audio_only[0]["words"][1]["shared_boundary"])
+        editor.captions_for_turn(dict(russian="ФПС, с которыми столкнулся."), audio_only, 2.3, build=False)
+        with self.assertRaises(editor.DubVerificationError):
+            editor.captions_for_turn(dict(russian="ФПС, с которыми не столкнулся."), audio_only, 2.3, build=False)
+
+
+class LocalModelReuseTests(unittest.TestCase):
+    def test_job_reuses_preloaded_local_model_across_clip_stages(self):
+        from unittest.mock import patch
+        from pipeline.twitch_workflow import Job
+
+        job = Job(Path("/test-job"), Path("/test-outputs"))
+        with patch("pipeline.twitch_editor.LocalSpeech") as constructor:
+            self.assertIs(job.local_speech, job.local_speech)
+            constructor.assert_called_once_with()
+
+    def test_exact_mission_name_accepts_cyrillic_spelling_without_changing_chapter(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+        self.assertTrue(same_unsubtitled_speech("Миссия Tourist Trap, глава один.", "Миссия Турист Трэп, глава 1."))
+        self.assertFalse(same_unsubtitled_speech("Миссия Tourist Trap, глава один.", "Миссия Турист Трэп, глава 2."))
+
+    def test_known_creator_name_uses_verified_spoken_spelling(self):
+        from pipeline.speech_integrity import russian_fish_text, same_unsubtitled_speech
+
+        self.assertEqual(russian_fish_text("Окей, Vexys."), "Окей, Вексис.")
+        self.assertTrue(same_unsubtitled_speech("Окей, Vexys.", "Окей, Вексис."))
+        self.assertFalse(same_unsubtitled_speech("Окей, Vexys.", "Окей, в Эксесс."))

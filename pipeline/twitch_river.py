@@ -32,6 +32,10 @@ BOARD_COLUMNS = 3
 BOARD_ROWS = 4
 
 
+class InvalidRiverResponse(EditError):
+    """The paid request returned, but its structured response was unusable."""
+
+
 @contextmanager
 def generation_slot(timeout, checkpoint):
     # Local Studio HTTP, analysis workers and LIVE share two advisory locks.
@@ -276,11 +280,30 @@ class RiverEditor(EditingModel):
                     text_bytes = sum(len(part["text"].encode()) for part in content if part["type"] == "text")
                     estimate = ((image_count * 1600 + text_bytes + 1500) * rates[0]
                                 + payload["max_completion_tokens"] * rates[1]) / 1_000_000
-                record_remote("ai_dispatch", "started", method="POST", payload_bytes=len(body),
-                              input_images=image_count, input_frames=sum(counts), projected_usd=estimate or 0.,
-                              read_timeout=timeout.read)
-                response = self.client.post("chat/completions", content=body, timeout=timeout,
-                                            headers={"Content-Type": "application/json"})
+                from .automation import active_budget
+                budget = active_budget.get()
+                reservation = budget.reserve("River", estimate) if budget else None
+                try:
+                    record_remote("ai_dispatch", "started", method="POST", payload_bytes=len(body),
+                                  input_images=image_count, input_frames=sum(counts), projected_usd=estimate or 0.,
+                                  read_timeout=timeout.read)
+                except Exception:
+                    if budget:
+                        budget.release(reservation)
+                    raise
+                try:
+                    response = self.client.post("chat/completions", content=body, timeout=timeout,
+                                                headers={"Content-Type": "application/json"})
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    if budget:
+                        budget.release(reservation)
+                    raise
+            if budget:
+                usage = reported_usage(response)
+                if usage:
+                    budget.settle(reservation, (usage["input_tokens"] * rates[0] + usage["output_tokens"] * rates[1]) / 1_000_000)
+                elif response.status_code in {400, 401, 402, 403, 404, 413, 422, 429} and not river_request_id(response):
+                    budget.release(reservation)
             if response.is_error:
                 response.raise_for_status()
             return response
@@ -315,5 +338,5 @@ class RiverEditor(EditingModel):
                     continue
                 request_id = river_request_id(response)
                 detail = f" Идентификатор River: {request_id}." if request_id else ""
-                raise EditError(f"River вернул неполный ответ. Повторите этап.{detail}") from None
+                raise InvalidRiverResponse(f"River вернул неполный ответ. Повторите этап.{detail}") from None
         raise AssertionError("unreachable")

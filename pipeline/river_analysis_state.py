@@ -72,7 +72,8 @@ class RiverAnalysisState:
             if stage == "ai_dispatch":
                 amount = metrics.get("projected_usd", 0.)
                 cap = positive_env("TWITCH_RIVER_JOB_BUDGET_USD", 2.)
-                if state["spent"] + amount > cap:
+                from .automation import active_budget
+                if active_budget.get() is None and state["spent"] + amount > cap:
                     raise RiverAnalysisStop(f"River: достигнут лимит оценки расходов ${cap:g} для задачи. "
                                             "Кеш сохранён. Для продолжения увеличьте TWITCH_RIVER_JOB_BUDGET_USD.")
                 state["spent"] += amount

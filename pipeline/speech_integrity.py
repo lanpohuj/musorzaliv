@@ -52,20 +52,64 @@ def same_spoken_tokens(expected, actual):
 
 
 # Whisper often transcribes a spoken button or name using its on-screen spelling.
+GTA_NUMERALS = dict(zip(("I", "II", "III", "IV", "V", "VI"), range(1, 7), strict=True))
 SPOKEN_VIDEO_NAMES = {
-    ("гта",): "gta", ("рдр",): "rdr", ("рпг",): "rpg", ("игрек",): "y",
+    ("гта",): "gta", ("рдр",): "rdr", ("рпг",): "rpg", ("нпс",): "npc", ("фпс",): "fps", ("игрек",): "y",
+    ("иксбокс",): "xbox", ("икс", "бокс"): "xbox",
+    ("tourist", "trap"): "tourist_trap", ("турист", "трэп"): "tourist_trap",
+    ("турист", "треп"): "tourist_trap",
+    ("вексис",): "vexys",
     ("эл", "ти"): "lt", ("эл", "2"): "l2",
     ("райди", "ми"): "rydeme", ("райд", "ми"): "rydeme",
     ("ryde", "mi"): "rydeme", ("ryde", "me"): "rydeme",
     ("в", "начале"): "вначале", ("не", "разлучен"): "неразлучен",
     ("ганадо", "джейсона"): "jason_ganado", ("ганада", "джейсона"): "jason_ganado",
 }
+SPOKEN_VIDEO_NAMES.update({(game, item): f"gta{number}" for game in ("gta", "гта")
+                           for roman, number in GTA_NUMERALS.items() for item in (roman.lower(), str(number))})
+
+
+def russian_fish_text(text):
+    numbers = ("один", "два", "три", "четыре", "пять", "шесть")
+
+    def series_name(match):
+        label = match[1].upper()
+        number = int(label) if label.isdigit() else GTA_NUMERALS[label]
+        return "ГТА " + numbers[number-1]
+
+    text = re.sub(r"\bGTA\s+(III|II|IV|VI|V|I|[1-6])\b", series_name, text, flags=re.I)
+    text = re.sub(r"\bVexys\b", "Вексис", text, flags=re.I)
+    return re.sub(r"\b(?:GTA|RPG|NPC)\b", lambda match: {"GTA": "ГТА", "RPG": "РПГ", "NPC": "НПС"}[match[0].upper()],
+                  text, flags=re.I)
+
+
+DURATION_STEMS = ("секунд", "минут", "часов", "днев")
+DURATION_COMPOUND = re.compile(
+    r"\b(" + "|".join(sorted(RUSSIAN_CARDINAL_TOKENS, key=len, reverse=True)) + r")"
+    r"((?:" + "|".join(DURATION_STEMS) + r")[а-я]+)\b"
+)
+DURATION_NUMERIC_SUFFIX = re.compile(
+    r"\b([0-9]+)\s*-\s*ти[\s-]+((?:" + "|".join(DURATION_STEMS) + r")[а-я]+)\b"
+)
+COMPOUND_CARDINAL = re.compile(
+    r"\b(" + "|".join(word for word, value in RUSSIAN_CARDINAL_TOKENS.items()
+                       if int(value) in range(20, 100, 10)) + r")\s+("
+    + "|".join(word for word, value in RUSSIAN_CARDINAL_TOKENS.items()
+               if 1 <= int(value) <= 9) + r")\b"
+)
 
 
 def same_unsubtitled_speech(expected, actual):
     """Compare equivalent readings without needing a one-to-one caption alignment."""
     def normalized(text):
-        words = tokens(re.sub(r"№\s*(?=\d)", "номер ", text))
+        text = re.sub(r"№\s*(?=\d)", "номер ", text.casefold().replace("ё", "е"))
+        text = re.sub(r"\b(гта|gta)([1-6])\b", r"\1 \2", text)
+        text = re.sub(r"^и так(?=\s+это\b|,\s+когда\b)", "итак", text)
+        text = DURATION_COMPOUND.sub(lambda m: f"{RUSSIAN_CARDINAL_TOKENS[m[1]]} {m[2]}", text)
+        text = DURATION_NUMERIC_SUFFIX.sub(r"\1 \2", text)
+        text = COMPOUND_CARDINAL.sub(lambda m: str(int(RUSSIAN_CARDINAL_TOKENS[m[1]])
+                                                  + int(RUSSIAN_CARDINAL_TOKENS[m[2]])), text)
+        words = tokens(text)
         words = [RUSSIAN_CARDINAL_TOKENS.get(word, word) for word in words]
         result = []
         i = 0
@@ -86,7 +130,19 @@ def same_unsubtitled_speech(expected, actual):
                 i += 1
         return result
 
-    return same_spoken_tokens(normalized(expected), normalized(actual))
+    intended, heard = normalized(expected), normalized(actual)
+    if len(heard) == len(intended)+1 and len(intended) >= 3:
+        boundaries = [0, *(len(normalized(expected[:match.end()])) for match in re.finditer(r"[.!?]+\s+", expected))]
+        for index in boundaries:
+            if index < len(intended) and heard[index:index+1] == ["и"] and same_spoken_tokens(
+                    intended, [*heard[:index], *heard[index+1:]]):
+                return True
+    # The continuous vowel in the attested name can become a separate ASR token.
+    if len(heard) == len(intended)+1:
+        for index, word in enumerate(intended):
+            if word == "люции" and heard[index:index+2] == ["люци", "и"]:
+                return same_spoken_tokens(intended, [*heard[:index], word, *heard[index+2:]])
+    return same_spoken_tokens(intended, heard)
 
 
 def transcript_warnings(transcript, start, end, has_audio):

@@ -240,3 +240,25 @@ class OverlayTests(unittest.TestCase):
         result = edited_clips(job, [edit], "preview")[0]
         self.assertFalse(result.get("regenerate_title", False))
         self.assertEqual(result["overlay_title"]["text"], edit.overlay_title)
+
+
+class PreserveEmbeddedCaptionTests(unittest.TestCase):
+    def test_title_only_keeps_right_edge_with_zoomed_preset(self):
+        from PIL import Image
+        from pipeline.studio_appearance import Appearance
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "source.mp4"
+            twitch_media.ffmpeg("-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=1",
+                "-vf", "drawbox=x=309:y=149:w=11:h=18:color=lime:t=fill", "-c:v", "libx264", str(source))
+            clip = dict(start=0., end=1., camera_mode="off")
+            appearance = Appearance().model_dump()
+            appearance["video"]["zoom"] = 1.6
+            appearance["video"]["blur"] = 18
+            img = root / "frame.png"
+            twitch_media.render(source, clip, False, root, img, frame_at=.5, preserve_frame=True,
+                                appearance=appearance, title="ПРОВЕРКА")
+            frame = Image.open(img).convert("RGB")
+            roi = frame.crop((1044, 1130, 1080, 1225))
+            self.assertGreater(sum(g > 160 and g > 2*r for r,g,b in roi.get_flattened_data()), 100)

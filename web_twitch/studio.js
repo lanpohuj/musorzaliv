@@ -3,13 +3,13 @@
 const $ = (id) => document.getElementById(id);
 const state = { token: "", id: null, job: null, draft: [], jobs: [], busy: false, generation: 0, names: {} };
 const phases = {
-  watching: "Наблюдение за эфиром", live_done: "Наблюдение завершено",
+  automating: "Обработка видео", watching: "Наблюдение за эфиром", live_done: "Наблюдение завершено",
   created: "Подготовка", loading: "Загрузка исходника", source_ready: "Настройка задачи",
   analyzing: "Поиск моментов", review: "Отбор клипов", transcribing: "Распознавание речи", translating: "Адаптация",
   scripted: "Проверка дубляжа", preparing: "Сборка предпросмотра",
   preview: "Предпросмотр", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван", paused: "Анализ на паузе",
 };
-const active = new Set(["watching", "loading", "analyzing", "transcribing", "translating", "preparing", "exporting"]);
+const active = new Set(["automating", "watching", "loading", "analyzing", "transcribing", "translating", "preparing", "exporting"]);
 const editPhases = new Set(["review", "scripted", "preview", "done"]);
 
 function element(tag, properties = {}, children = []) {
@@ -85,6 +85,8 @@ async function catalogStatus() {
     className: "status-pill" + (ok ? " ready" : ""),
     textContent: name + (ok ? " · ключ задан" : " · нужен ключ"),
   })));
+  const presets = await json("/appearance/presets");
+  $("new-preset").replaceChildren(...Object.keys(presets).map(name => new Option(name, name)));
   renderJobs();
 }
 
@@ -135,6 +137,7 @@ function apply(job, keepDraft = false) {
   }
   const voices = same && keepDraft ? getVoices() : job.voices || {};
   if (!same) {
+    $("advanced-editor").open = !job.automatic_mode;
     state.baseOrder = false;
     state.savedOnly = false;
     state.storyBest = false;
@@ -156,14 +159,21 @@ function apply(job, keepDraft = false) {
   localStorage.setItem("twitch-job", job.id);
   $("start").hidden = true;
   $("project").hidden = false;
-  $("phase").textContent = job.status === "analyzing" && job.analysis_mode === "stories"
-    ? "Построение сюжетной карты" : phases[job.status] || job.status;
+  const autoPhases = { analysis: "Поиск сюжетов", script: "Перевод и озвучка", preview: "Монтаж", export: "Проверка качества" };
+  const automaticLabel = job.status === "loading" ? "Анализ видео"
+    : job.status === "automating" ? autoPhases[job.auto_stage]
+    : job.auto_stage === "finished" ? (job.auto_issues?.length ? "Обработка завершена с замечаниями" : "Готово")
+    : null;
+  $("phase").textContent = (job.automatic_mode && automaticLabel) || (job.status === "analyzing" && job.analysis_mode === "stories"
+    ? "Построение сюжетной карты" : phases[job.status] || job.status);
   $("title").textContent = job.label;
   const progress = job.progress;
   $("progress").hidden = !progress;
   if (progress) {
     const counts = progress.total ? " · " + progress.done + "/" + progress.total : "";
-    $("progress-text").textContent = progress.message + counts + analysisProgress(progress);
+    $("progress-text").textContent = job.automatic_mode
+      ? (automaticLabel || progress.message) + counts
+      : progress.message + counts + analysisProgress(progress);
     const bar = $("progress").querySelector("progress");
     bar.max = Math.max(1, progress.total);
     if (job.status === "loading" || !progress.total) bar.removeAttribute("value");
@@ -173,7 +183,7 @@ function apply(job, keepDraft = false) {
   const reserve = job.analysis_remaining || {};
   note.textContent = (job.source_error ? sourceFailure(job.source_error) : job.error) || job.live_summary || (job.status === "review" && (reserve.candidates || reserve.windows)
     ? `В резерве ${reserve.candidates || 0} кандидатов и ${reserve.windows || 0} визуальных окон.` : "");
-  if (["failed", "paused", "review"].includes(job.status) && job.analysis_stats)
+  if (!job.automatic_mode && ["failed", "paused", "review"].includes(job.status) && job.analysis_stats)
     note.textContent = [note.textContent, analysisProgress(job.story_map
       ? {...job.analysis_stats, story_parts: job.story_map.parts.length} : job.analysis_stats).replace(/^ · /, "")]
       .filter(Boolean).join(" · ");
@@ -202,8 +212,8 @@ function apply(job, keepDraft = false) {
   renderJobs();
   renderClips();
   renderActions();
-  $("exports").hidden = job.status !== "done";
-  if (job.status === "done") {
+  $("exports").hidden = !job.files?.length;
+  if (job.files?.length) {
     $("folder").textContent = job.output;
     $("files").replaceChildren(...job.files.map((file) => element("li", { textContent: file })));
   }
@@ -414,6 +424,38 @@ function renderActions() {
   state.actionSignature = actionSignature();
   panel.replaceChildren();
   const add = (label, name, style) => panel.append(button(label, () => action(name), style));
+  if (job.automatic_mode && job.auto_stage !== "finished" && job.source_info && ["review", "source_ready", "failed", "paused"].includes(job.status)) {
+    if (job.automatic_mode === "manual" && !job.clips?.length) {
+      manualActions(panel);
+      return;
+    }
+    const duration = job.source_info.duration;
+    const minutes = duration / 60;
+    const storyReview = job.story_budget?.estimated_per_review;
+    const river = job.automatic_mode === "stories" && storyReview != null ? minutes * 1.5 * storyReview
+      : job.automatic_mode === "highlights" ? job.estimate?.usd || 0 : 0;
+    const fishRate = job.fish_price?.usd_per_million_utf8_bytes;
+    const fish = job.dubbing && fishRate != null ? minutes * 150 * 12 * fishRate / 1e6 : 0;
+    const estimate = river + minutes * (job.dubbing ? .004 : .001) + fish;
+    const suggested = job.budget_usd ?? Math.max(.1, estimate * 1.5);
+    const cap = element("input", {type: "number", min: 0, step: ".01", value: suggested.toFixed(2)});
+    const pending = job.river_uncertain;
+    const label = pending ? "Подтвердить повтор запроса River"
+      : job.auto_stage ? "Подтвердить бюджет и продолжить" : "Подтвердить бюджет и начать";
+    panel.append(element("label", {}, [`Оценка ≈ $${estimate.toFixed(2)} · общий лимит в USD`, cap]),
+      button(label, () => perform(async () => {
+        if (!cap.value || !cap.checkValidity()) throw new Error("Введите общий лимит расходов.");
+        apply(await json(route("/action"), {method:"POST", json:{action:"automatic", confirm_manual_cost:true,
+          budget_usd: Number(cap.value), river_confirmation: pending?.token || null}}));
+      }), "primary"));
+    return;
+  }
+  if (job.status === "automating") return;
+  if (job.auto_stage === "finished") {
+    for (const issue of job.auto_issues || []) panel.append(element("p", {textContent: issue.title + " · " + issue.reason}));
+    if (job.files?.length) panel.append(button("Открыть готовые MP4", () => perform(() => json(route("/open"), {method:"POST"}))));
+    if (!$("advanced-editor").open) return;
+  }
   for (const [id, batch] of Object.entries(job.batches_stats || {})) {
     if (!batch.highlight_trace) continue;
     const link = document.createElement("a");
@@ -511,7 +553,7 @@ function dirty() {
 function newFile(file) {
   perform(async () => {
     const job = state.job?.status === "created" && !state.job?.vod ? state.job
-      : await json("/jobs", { method: "POST", json: { label: file.name, overlay_mode: $("new-overlay").value } });
+      : await json("/jobs", { method: "POST", json: { label: file.name, ...newOptions() } });
     apply(job);
     $("progress").hidden = false;
     $("progress").querySelector("progress").removeAttribute("value");
@@ -1599,14 +1641,29 @@ async function loadCatalog(reset) {
 }
 
 $("new").addEventListener("click", () => openJob(null));
-$("url-form").addEventListener("submit", (event) => {
+let pendingFile = null;
+function newOptions() {
+  return {overlay_mode: $("new-overlay").value, automatic_mode: $("new-mode").value,
+    dubbing: $("new-dub").checked, preset: $("new-preset").value};
+}
+$("advanced-editor").addEventListener("toggle", () => { if (state.job) renderActions(); });
+$("url-form").addEventListener("submit", event => {
   event.preventDefault();
-  perform(async () => { apply(await json("/jobs", { method: "POST", json: { url: $("url").value, overlay_mode: $("new-overlay").value } })); });
+  if (pendingFile) {
+    newFile(pendingFile);
+    pendingFile = null;
+    $("local-name").textContent = "MP4, MOV, MKV или WebM";
+  } else if ($("url").value.trim()) {
+    perform(async () => apply(await json("/jobs", {method:"POST", json:{url:$("url").value, ...newOptions()}})));
+  } else errorMessage("Вставьте ссылку или выберите файл.");
 });
-$("local").addEventListener("change", (event) => {
+$("url").addEventListener("input", () => { pendingFile = null; $("local-name").textContent = "MP4, MOV, MKV или WebM"; });
+$("local").addEventListener("change", event => {
   const file = event.target.files[0];
   event.target.value = "";
-  if (file) newFile(file);
+  if (!file) return;
+  if (state.job?.status === "created") newFile(file);
+  else { pendingFile = file; $("url").value = ""; $("local-name").textContent = file.name; }
 });
 $("ad-file").addEventListener("change", (event) => {
   const file = event.target.files[0];

@@ -45,24 +45,29 @@
         </div>
         <section class="panel source-panel">
           <h2>Исходное видео</h2>
+          <label for="new-mode">Режим нарезки</label>
+          <select id="new-mode"><option value="stories">Полная смысловая нарезка</option><option value="highlights">Лучшие хайлайты</option><option value="manual">Моя ручная разметка</option></select>
           <label for="new-overlay">Оформление клипов</label>
           <select id="new-overlay">
               <option value="subtitles_only">Только субтитры</option>
               <option value="subtitles_and_title" selected>Субтитры + заголовок</option>
               <option value="title_only">Только заголовок</option>
             </select>
+          <label for="new-preset">Пресет оформления</label>
+          <select id="new-preset"><option>TikTok Yellow Bold</option></select>
+          <label class="checkbox"><input type="checkbox" id="new-dub" checked> Русский дубляж</label>
           <form id="url-form">
             <label for="url">Ссылка на YouTube, запись или канал Twitch</label>
             <div class="input-row">
-              <input id="url" type="text" inputmode="url" placeholder="Ссылка на YouTube или Twitch" maxlength="600" required>
-              <button class="button primary" type="submit">Начать</button>
+              <input id="url" type="text" inputmode="url" placeholder="Ссылка на YouTube или Twitch" maxlength="600">
+              <button class="button primary" type="submit">Создать нарезки</button>
             </div>
           </form>
           <p class="muted">Ссылка на канал запускает запись и анализ текущего эфира до остановки.</p>
           <div class="file-row">
             <label class="button secondary file-button" for="local">Выбрать файл</label>
             <input class="visually-hidden" id="local" type="file" accept=".mp4,.mov,.mkv,.webm,.m4v">
-            <span class="muted">MP4, MOV, MKV или WebM</span>
+            <span id="local-name" class="muted">MP4, MOV, MKV или WebM</span>
           </div>
         </section>
       </section>
@@ -77,6 +82,7 @@
           <p id="progress-text" role="status"></p>
           <progress max="1"></progress>
         </div>
+        <details id="advanced-editor"><summary>Дополнительный редактор</summary>
         <section class="setup-grid" id="setup" hidden>
           <div class="panel" id="source-card">
             <h2>Запись</h2>
@@ -142,6 +148,7 @@
           </div>
         </section>
         <section id="clips" class="clip-list" aria-label="Подобранные фрагменты" hidden></section>
+        </details>
         <section id="exports" class="panel" hidden><h2>Готовые файлы</h2><p id="folder" class="muted"></p><ul id="files"></ul></section>
       </section>
     </main>
