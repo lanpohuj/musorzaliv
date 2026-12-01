@@ -180,14 +180,19 @@ class DubSyncTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             src, voice, out = (work / name for name in ("source.mp4", "voice.wav", "out.mp4"))
+            chapters = work / "chapters.txt"
+            chapters.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=6000\ntitle=Source chapter\n")
             media.ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=6",
-                         "-f", "lavfi", "-i", "anullsrc=r=48000", "-t", "6", str(src))
+                         "-f", "lavfi", "-i", "anullsrc=r=48000", "-i", str(chapters),
+                         "-map_chapters", "2", "-t", "6", str(src))
             media.ffmpeg("-f", "lavfi", "-i", "sine=580:r=48000:d=0.2",
                          "-af", "adelay=5700,apad=whole_dur=6", str(voice))
             for ad in (None, src):
                 with self.subTest(ad=bool(ad)):
                     media.render(src, dict(start=0, end=6, camera_mode="off", ad_at=3), True, work, out,
                                  voice=voice, ad=ad, ad_info=media.probe(src) if ad else None)
+                    self.assertEqual(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                        "chapter=start_time", "-of", "csv=p=0", str(out)], text=True).strip(), "")
                     timeline = [dict(start=0, output_slot_start=6 if ad else 0, english="last",
                                      russian="Конец", heard_words=[dict(start=5.72, end=5.89)])]
                     measured = media.measure_dub_sync(out, voice, timeline)
@@ -237,50 +242,6 @@ class DubSyncTests(unittest.TestCase):
         self.assertEqual(spans, [[0, 3], [5, 8]])
         rendered = [{"start": 0, "heard_words": [{"start": 0, "end": 3}, {"start": 7, "end": 8}]}]
         self.assertEqual(uncovered_speech(spans, rendered), [[5, 7]])
-
-    def test_safe_pause_extension_preserves_every_sample_and_speaker_order(self):
-        import wave
-        from pipeline import dub_timing
-
-        with TemporaryDirectory() as tmp:
-            audio = Path(tmp) / "voice.wav"
-            with wave.open(str(audio), "wb") as stream:
-                stream.setparams((1, 2, 1000, 0, "NONE", "not compressed"))
-                pcm = b"\x00\x10" * 300 + b"\0\0" * 200 + b"\x00\x20" * 500
-                stream.writeframes(pcm)
-            heard = [{"words": [{"word": "Начало.", "start": 0., "end": .3},
-                                {"word": "Конец.", "start": .5, "end": 1.}]}]
-            aligned, pauses = dub_timing.redistribute_pauses(audio, heard, .2)
-            at, length = pauses[0]
-            index = round(at * 1000) * 2
-            with wave.open(str(audio)) as stream:
-                expanded = stream.readframes(stream.getnframes())
-            self.assertEqual(expanded, pcm[:index] + b"\0\0" * round(length * 1000) + pcm[index:])
-            self.assertAlmostEqual(aligned[0]["words"][1]["start"], .7)
-            self.assertAlmostEqual(aligned[0]["words"][1]["end"], 1.2)
-
-    def test_tail_repair_uses_an_actual_quiet_clause_boundary(self):
-        import wave
-        from pipeline import dub_timing
-
-        with TemporaryDirectory() as tmp:
-            audio = Path(tmp) / "voice.wav"
-            pcm = b"\x00\x10" * 300 + b"\0\0" * 200 + b"\x00\x20" * 500
-            with wave.open(str(audio), "wb") as stream:
-                stream.setparams((1, 2, 1000, 0, "NONE", "not compressed"))
-                stream.writeframes(pcm)
-            heard = [{"words": [{"word": "Игры,", "start": 0., "end": .3},
-                                {"word": "и", "start": .5, "end": .6},
-                                {"word": "дальше.", "start": .62, "end": .99}]}]
-            aligned, pauses = dub_timing.redistribute_pauses(audio, heard, .4, include_clauses=True)
-            self.assertEqual(len(pauses), 1)
-            at, duration = pauses[0]
-            self.assertAlmostEqual(duration, .32)
-            self.assertAlmostEqual(aligned[0]["words"][-1]["end"], 1.31)
-            with wave.open(str(audio)) as stream:
-                expanded = stream.readframes(stream.getnframes())
-            index = round(at * 1000) * 2
-            self.assertEqual(expanded, pcm[:index] + b"\0\0" * 320 + pcm[index:])
 
     def test_missing_voice_in_one_clip_does_not_discard_ready_exports(self):
         from pipeline.twitch_workflow import Job
@@ -337,7 +298,10 @@ class DubSyncTests(unittest.TestCase):
         # FFmpeg's padded atempo output is longer than the calculated duration.
         self._check_dub_turn_fit(55, 2.04)
 
-    def _check_dub_turn_fit(self, frequency, seconds):
+    def test_natural_delivery_keeps_short_take_and_reuses_the_same_fish_audio(self):
+        self._check_dub_turn_fit(440, 1.55, natural=True)
+
+    def _check_dub_turn_fit(self, frequency, seconds, *, natural=False):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             raw_audio = work / "synth.wav"
@@ -346,7 +310,9 @@ class DubSyncTests(unittest.TestCase):
 
             class MockFish:
                 model = "mock-fish"
+                requests = 0
                 def synthesize(self, voice_id, text, emotion):
+                    self.requests += 1
                     return raw_audio.read_bytes()
 
             class MockModel:
@@ -370,20 +336,29 @@ class DubSyncTests(unittest.TestCase):
                 "emotion": "neutral",
             }
 
-            target, res_turn, cues = editor.dub_turn(
-                turn,
+            fish = MockFish()
+            settings = dict(
                 voice_id="0123456789abcdef0123456789abcdef",
                 work=work,
-                fish=MockFish(),
+                fish=fish,
                 model=MockModel(),
                 speech=MockSpeech(),
             )
+            target, res_turn, cues = editor.dub_turn(turn, **settings)
 
             self.assertTrue(target.is_file())
             dur = media.probe(target, require_video=False).duration
             self.assertLessEqual(dur, 2.0)
             self.assertEqual(res_turn["russian"], turn["russian"])
             self.assertGreater(len(cues), 0)
+            if natural:
+                self.assertEqual(res_turn["tempo"], 1.)
+                self.assertAlmostEqual(res_turn["raw_tts_seconds"], dur, delta=.03)
+                self.assertEqual(res_turn["redistributed_pauses"], [])
+                self.assertEqual(editor.dub_turn(turn, **settings)[0], target)
+                self.assertNotEqual(editor.dub_turn(dict(turn, end=3.5), **settings)[0], target)
+                self.assertNotEqual(editor.dub_turn(turn, **settings, build_captions=False)[0], target)
+                self.assertEqual(fish.requests, 1)
 
 
 if __name__ == "__main__":

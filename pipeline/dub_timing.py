@@ -5,9 +5,8 @@ import wave
 
 import numpy as np
 
-QA_VERSION = 26
+QA_VERSION = 27
 MAX_TEMPO = 1.30
-MIN_TEMPO = .84
 SPEECH_GAP_SECONDS = 1.55
 TIMING_REVIEW = "NEEDS_TIMING_REVIEW"
 
@@ -27,10 +26,6 @@ def speech_intervals(transcript, duration):
     return ranges
 
 
-def speech_seconds(spans, start, end):
-    return sum(max(0., min(hi, end) - max(lo, start)) for lo, hi in spans)
-
-
 def trim_digital_silence(path: Path, keep_seconds=.035):
     """Remove only all-zero leading/trailing samples. Quiet speech remains intact."""
     with wave.open(str(path)) as src:
@@ -46,54 +41,6 @@ def trim_digital_silence(path: Path, keep_seconds=.035):
                 dst.writeframes(samples[lo:hi].tobytes())
         return (hi - lo) / params.framerate
     return 0.
-
-
-def redistribute_pauses(path, heard, spare, *, include_clauses=False):
-    """Extend at most three existing quiet breaks inside a dense source turn."""
-    with wave.open(str(path)) as src:
-        params = src.getparams()
-        frames = np.frombuffer(src.readframes(src.getnframes()), dtype="<i2")
-    rate = params.framerate
-    words = [word for row in heard for word in row["words"]]
-    spacers = []
-    for left, right in zip(words, words[1:]):
-        gap = right["start"]-left["end"]
-        punctuation = left["word"].rstrip()
-        sentence = gap >= .09 and punctuation.endswith((".", "!", "?", ";", "…"))
-        clause = include_clauses and gap >= .16 and punctuation.endswith(",")
-        if not (sentence or clause):
-            continue
-        lo, hi = round(left["end"]*rate), round(right["start"]*rate)
-        guard = round(.012 * rate)
-        points = range(max(guard, lo + guard), min(len(frames) - guard, hi - guard) + 1, guard)
-        if not len(points):
-            continue
-        peak, at = min((int(np.max(np.abs(frames[at-guard:at+guard].astype(np.int32)))), at) for at in points)
-        if peak <= 160:
-            spacers.append((at, .42 if sentence else .32))
-    spacers = spacers[:3]
-    if not spacers:
-        return heard, []
-    # Keep natural sentence breaks below a perceptible extra half second.
-    share = int(spare*rate)//len(spacers)
-    if share < round(.06*rate):
-        return heard, []
-    pads = [(at, min(round(limit*rate), share)) for at, limit in spacers]
-    with wave.open(str(path), "wb") as dst:
-        dst.setparams(params)
-        lo = 0
-        for at, count in pads:
-            dst.writeframesraw(frames[lo:at].tobytes())
-            dst.writeframesraw(bytes(count*2))
-            lo = at
-        dst.writeframesraw(frames[lo:].tobytes())
-
-    def shift(seconds):
-        return seconds + sum(count for at, count in pads if at/rate <= seconds)/rate
-
-    shifted = [{**row, "words": [{**word, "start": shift(word["start"]), "end": shift(word["end"])}
-                                 for word in row["words"]]} for row in heard]
-    return shifted, [[at/rate, count/rate] for at, count in pads]
 
 
 def editorial_intro_start(rows, black_end):
@@ -167,22 +114,6 @@ def covers_delivery(timeline, turns):
     expected = [turn.get("translation_id") for turn in turns]
     actual = [id_ for item in timeline for id_ in item.get("semantic_ids", [item.get("translation_id")])]
     return actual == expected
-
-
-def source_tail_gap(spoken, source, close_at):
-    words = spoken.get("heard_words", [])
-    if not words:
-        return 0.
-    end = spoken["start"] + words[-1]["end"]
-    return max((min(hi, close_at)-end for lo, hi in source if lo <= end < min(hi, close_at)), default=0.)
-
-
-def pace_trailing_gap(raw_seconds, tempo, slot_seconds, active_seconds):
-    """Use modest extra slowdown only when a long source speech tail would be left uncovered."""
-    if tempo > 1 or active_seconds < .8*slot_seconds or slot_seconds-raw_seconds/tempo < 1.38:
-        return tempo
-    desired = slot_seconds-1.10
-    return max(.80, min(tempo, raw_seconds/desired))
 
 
 def bounded_advance(previous, current, source, minimum=SPEECH_GAP_SECONDS, *, manual_same_voice=False):

@@ -4,7 +4,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from pipeline import twitch_editor as editor, twitch_media as media
-from pipeline.speech_integrity import same_spoken_tokens, same_unsubtitled_speech
+from pipeline.speech_integrity import russian_fish_text, same_spoken_tokens, same_unsubtitled_speech
 from pipeline.twitch_workflow import Jobs
 
 
@@ -14,6 +14,49 @@ def line(at, text):
 
 
 class SpeechIntegrityTests(TestCase):
+    def test_game_names_use_spoken_forms_without_masking_a_different_name_or_number(self):
+        written = "В GTA 6 Halifax и Yasmani обсуждают Pink Growler и Randy."
+        spoken = "В ГТА шесть Галифакс и Ясмани обсуждают Пинк Граулер и Рэнди."
+        self.assertEqual(russian_fish_text(written), spoken)
+        self.assertTrue(same_unsubtitled_speech(written, spoken))
+        self.assertFalse(same_unsubtitled_speech(written, spoken.replace("Ясмани", "Рэнди")))
+        self.assertFalse(same_unsubtitled_speech(written, spoken.replace("шесть", "пять")))
+
+    def test_grouped_prices_match_the_spoken_amount_and_keep_the_currency(self):
+        self.assertTrue(same_unsubtitled_speech("За 22 000 долларов.", "За двадцать две тысячи долларов."))
+        self.assertFalse(same_unsubtitled_speech("За 22 000 долларов.", "За 23 тысячи долларов."))
+        self.assertFalse(same_unsubtitled_speech("За 22 000 долларов.", "За 22 тысячи рублей."))
+
+    def test_verified_yasmani_split_keeps_a_real_negation(self):
+        self.assertTrue(same_unsubtitled_speech("Ясмани даже подскажет совет.", "Ясма не даже подскажет совет."))
+        self.assertFalse(same_unsubtitled_speech("Ясмани даже подскажет совет.", "Ясма не даже не подскажет совет."))
+        self.assertFalse(same_unsubtitled_speech("Ясмани подскажет совет.", "Ясма не подскажет совет."))
+
+    def test_whisper_final_consonant_variation_keeps_the_place_name(self):
+        self.assertTrue(same_unsubtitled_speech("Я ехал через Бэйсайд.", "Я ехал через Бейсайт."))
+        self.assertFalse(same_unsubtitled_speech("Я ехал через Бэйсайд.", "Я ехал через Вайс-Сити."))
+
+    def test_fish_payment_response_pauses_automatic_work_and_releases_reservation(self):
+        import httpx
+        from pipeline.automation import Budget, BudgetExceeded, active_budget
+
+        with TemporaryDirectory() as tmp:
+            budget = Budget(Path(tmp), None)
+            request = httpx.Request("POST", "https://api.fish.audio/v1/tts")
+            response = httpx.Response(402, request=request)
+            fish = editor.FishVoices()
+            fish.model = "s2.1-pro"
+            fish._client = Mock()
+            fish._client.tts.convert.side_effect = httpx.HTTPStatusError("payment", request=request, response=response)
+            scope = active_budget.set(budget)
+            try:
+                with self.assertRaisesRegex(BudgetExceeded, "баланс"):
+                    fish.synthesize("voice", "Готовая реплика", "neutral")
+            finally:
+                active_budget.reset(scope)
+            self.assertEqual(fish._client.tts.convert.call_count, 1)
+            self.assertEqual(budget.entries(), {})
+
     def test_fish_credit_displays_only_finite_provider_value(self):
         response = Mock()
         with (patch.dict("os.environ", FISH_API_KEY="fixture"),

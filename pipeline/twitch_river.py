@@ -302,7 +302,9 @@ class RiverEditor(EditingModel):
                 usage = reported_usage(response)
                 if usage:
                     budget.settle(reservation, (usage["input_tokens"] * rates[0] + usage["output_tokens"] * rates[1]) / 1_000_000)
-                elif response.status_code in {400, 401, 402, 403, 404, 413, 422, 429} and not river_request_id(response):
+                elif response.status_code == 402 or (
+                    response.status_code in {400, 401, 403, 404, 413, 422, 429} and not river_request_id(response)
+                ):
                     budget.release(reservation)
             if response.is_error:
                 response.raise_for_status()

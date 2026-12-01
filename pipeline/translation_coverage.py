@@ -10,7 +10,7 @@ import re
 
 from .river_analysis_state import RiverAnalysisStop
 from .dub_timing import TIMING_REVIEW
-from .speech_integrity import RUSSIAN_CARDINAL_TOKENS, tokens
+from .speech_integrity import RUSSIAN_CARDINAL_TOKENS, THOUSAND_FORMS, tokens
 from .twitch_media import EditError
 
 VERSION = "translation-coverage-v1"
@@ -58,6 +58,9 @@ class AuditBatch(BaseModel):
     lines: list[Verdict]
 
 
+NUMBERED_HOOK = re.compile(r"^[1-9][0-9]?\.(?=\s|$)")
+
+
 def source_blocks(identity, transcript):
     from .twitch_editor import stable_id
     blocks = []
@@ -68,10 +71,11 @@ def source_blocks(identity, transcript):
             previous_speaker = previous["source_speaker"] if previous else None
             compatible = (previous_speaker == speaker or previous_speaker in {None, "unknown"}
                           or speaker in {None, "unknown"})
+            numbered_hook = previous and NUMBERED_HOOK.fullmatch(previous["source_text"])
             if (previous and compatible
-                    and 0 <= start-previous["source_end"] <= .28
+                    and 0 <= start-previous["source_end"] <= (.6 if numbered_hook else .28)
                     and len(previous["source_text"])+len(text) < 280
-                    and previous["source_text"][-1] not in ".?!"):
+                    and (previous["source_text"][-1] not in ".?!" or numbered_hook)):
                 previous["source_text"] += " " + text
                 previous["source_end"] = end
                 if previous_speaker in {None, "unknown"} and speaker not in {None, "unknown"}:
@@ -98,7 +102,8 @@ def split_row(row):
         return
     chunk = []
     for word in words:
-        if chunk and (chunk[-1]["word"].rstrip().endswith((".", "!", "?"))
+        if chunk and ((chunk[-1]["word"].rstrip().endswith((".", "!", "?"))
+                       and not (len(chunk) == 1 and NUMBERED_HOOK.fullmatch(chunk[0]["word"].strip())))
                       or word["start"] - chunk[-1]["end"] > .6):
             yield chunk[0]["start"], chunk[-1]["end"], " ".join(w["word"].strip() for w in chunk)
             chunk = []
@@ -143,7 +148,7 @@ RUSSIAN_ORDINAL_STEMS = ("перв", "втор", "треть", "четверт",
                          "восьм", "девят", "десят")
 
 
-RUSSIAN_SCALES = {"тысяча": 1000, "тысячи": 1000, "тысяч": 1000, "тысячу": 1000,
+RUSSIAN_SCALES = {**dict.fromkeys(THOUSAND_FORMS, 1000),
                   "миллион": 1_000_000, "миллиона": 1_000_000, "миллионов": 1_000_000}
 
 
@@ -172,7 +177,7 @@ def spoken_numbers(source, russian):
     russian_words = tokens(russian)
     digits = {match["number"] for match in SOURCE_NUMBER.finditer(russian)}
     digits.update(russian_spoken_integers(russian_words))
-    ordinal_suffixes = r"(?:ый|ой|ий|ая|яя|ое|ее|ую|юю|ые|ие|ого|его|ому|ему|ым|им|ом|ем|ых|их)"
+    ordinal_suffixes = r"(?:ый|ой|ий|ая|яя|ое|ее|е|ую|юю|ые|ие|ого|его|ому|ему|ым|им|ом|ем|ых|их)"
     for match in SOURCE_NUMBER.finditer(source):
         number = match["number"]
         if number in digits:
@@ -185,7 +190,8 @@ def spoken_numbers(source, russian):
                    for prefix, value in RUSSIAN_CARDINAL_TOKENS.items() if value == number):
                 continue
         index = int(number)-1
-        if (0 <= index < len(RUSSIAN_ORDINAL_STEMS) and ORDINAL_LABEL.search(source[:match.start()])
+        if (0 <= index < len(RUSSIAN_ORDINAL_STEMS)
+                and (ORDINAL_LABEL.search(source[:match.start()]) or match.start() == 0 and NUMBERED_HOOK.match(source))
                 and any(re.fullmatch(RUSSIAN_ORDINAL_STEMS[index] + ordinal_suffixes, word) for word in russian_words)):
             continue
         yield number
@@ -423,8 +429,6 @@ def repair_dub_text(block, call, stage, context):
     if candidate_words in (tokens(row["russian"]), tokens(context.get("rejected_wording", ""))):
         return None
     if stage == "compact-dub" and len(candidate.text.strip()) >= len(row["russian"]):
-        return None
-    if stage == "expand-dub" and len(candidate.text.strip()) <= len(row["russian"]):
         return None
     audited = dict(row, russian=candidate.text.strip())
     audit_context = {key: context[key] for key in ("previous", "following") if key in context}

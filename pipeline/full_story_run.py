@@ -98,11 +98,18 @@ def _spread(rows, count, at, duration):
 
 
 def contradictory_review(verdict):
-    if (verdict.category != "recommended" or not verdict.standalone or verdict.missing_setup
-            or verdict.continues_after or None in (verdict.hook_at, verdict.payoff_at, verdict.final_at)):
+    if None in (verdict.hook_at, verdict.payoff_at, verdict.final_at) or verdict.continues_after:
         return False
-    return (verdict.story_completeness != "verified" or verdict.standalone_clarity != "verified"
-            or verdict.boundary_confidence != "verified" or 0 < verdict.score <= 10 or 0 < verdict.confidence <= 10)
+    verified = (verdict.story_completeness == verdict.standalone_clarity ==
+                verdict.boundary_confidence == "verified")
+    if verdict.category == "transition":
+        return (verdict.standalone and verified and not verdict.missing_setup
+                and (verdict.score <= 10 or verdict.score >= 55))
+    if verdict.category != "recommended":
+        return False
+    if not verdict.standalone or verdict.missing_setup:
+        return verified or (verdict.standalone and verdict.missing_setup)
+    return not verified or verdict.score <= 10 or verdict.confidence <= 10
 
 
 def _visual(job, state, signature, story_map, evidence, trace, progress):
@@ -156,6 +163,8 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
                 " Check independently against the evidence. Score and confidence use integers 0 through 100. "
                 "You may recommend a clip only if all three fields story_completeness, standalone_clarity and "
                 "boundary_confidence are verified. Use uncertain when any is provisional or the clip fails the rubric. "
+                "Classify the entire proposed interval. Use transition only for an interval with no substantive arc. "
+                "A brief handoff at the end of a complete standalone tip does not make the entire clip a transition. "
                 "Use precise, evidence-backed hook_at, payoff_at and final_at timestamps. Keep descriptions concise."
             )
         prompt = (instruction + " All timestamps relative to the supplied window. Answer descriptions in Russian. "

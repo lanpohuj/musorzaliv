@@ -103,21 +103,6 @@ class MediaQATests(unittest.TestCase):
 
 
 class CompactDubbingTests(unittest.TestCase):
-    def test_natural_longer_delivery_requires_audit_even_for_a_small_expansion(self):
-        from pipeline import translation_coverage as coverage
-
-        original = "Расходуй все деньги до окончания миссии."
-        revised = "Расходуй все деньги до самого конца миссии."
-        block = dict(id="line", source_text="Spend all the money before the mission ends.",
-                     translated_text=original, adapted_text=original)
-
-        def request(stage, rows, context, schema):
-            if stage == "expand-dub":
-                return schema(lines=[dict(id="line", text=revised)])
-            return schema(lines=[dict(id="line", status="equivalent", source_quote="", reason="")])
-
-        self.assertEqual(coverage.repair_dub_text(block, request, "expand-dub", {}), revised)
-
     def test_unchanged_pronunciation_repair_tries_independent_wording_and_audit(self):
         from pipeline import translation_coverage as coverage
 
@@ -226,6 +211,22 @@ class ContradictoryStoryTests(unittest.TestCase):
                                   continues_after=False, hook_at=0., payoff_at=39., final_at=40.,
                                   score=95, confidence=93, story_completeness="missing_evidence",
                                   standalone_clarity="unverified", boundary_confidence="verified")
+        self.assertTrue(contradictory_review(verdict))
+        verdict.standalone = False
+        self.assertFalse(contradictory_review(verdict))
+
+    def test_transition_label_conflicts_with_a_verified_substantive_story(self):
+        from types import SimpleNamespace
+        from pipeline.full_story_run import contradictory_review
+
+        verdict = SimpleNamespace(category="transition", standalone=True, missing_setup=False,
+                                  continues_after=False, hook_at=0., payoff_at=35., final_at=39.,
+                                  score=75, confidence=85, story_completeness="verified",
+                                  standalone_clarity="verified", boundary_confidence="verified")
+        self.assertTrue(contradictory_review(verdict))
+        verdict.score = 45
+        self.assertFalse(contradictory_review(verdict))
+        verdict.score = 0
         self.assertTrue(contradictory_review(verdict))
         verdict.standalone = False
         self.assertFalse(contradictory_review(verdict))
@@ -432,6 +433,36 @@ class DialoguePlacementTests(unittest.TestCase):
 
 
 class AutomaticBudgetPauseTests(unittest.TestCase):
+    def test_insufficient_provider_balance_preserves_checked_exports_and_stops_requests(self):
+        from unittest.mock import patch
+        from pipeline.speech_integrity import write_json
+        from pipeline.twitch_workflow import Job, Jobs
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manager = Jobs(root / "jobs", root / "outputs")
+            self.addCleanup(manager.close)
+            job = manager.create("", "fixture", dubbing=True)
+            clips = [dict(id=key, selected=True, scripted=True, title=key)
+                     for key in ("ready", "needs-synthesis", "later")]
+            job.update(status="automating", operation="automatic", auto_stage="preview", budget_usd=None, clips=clips)
+
+            def export(worker):
+                self.assertEqual(worker.read()["export_focus_ids"], ["ready"])
+                worker.output.mkdir(parents=True, exist_ok=True)
+                write_json(worker.output / "manifest.json", {"clips": {"ready": {"file": "ready.mp4"}}})
+
+            with (patch.object(Job, "preview", side_effect=automation.ProviderBalanceExhausted("Баланс Fish")) as preview,
+                  patch.object(Job, "export", export),
+                  patch.object(Job, "exportable_preview", lambda _, state, clip: clip["id"] == "ready")):
+                automation.run(job)
+            self.assertEqual(preview.call_count, 1)
+            state = job.read()
+            self.assertEqual(state["status"], "paused")
+            self.assertEqual(state["auto_stage"], "preview")
+            self.assertEqual(state["files"], ["ready.mp4"])
+            self.assertEqual(state["error"], "Баланс Fish")
+
     def test_ready_clip_exports_when_another_clip_exceeds_remaining_budget(self):
         from unittest.mock import patch
         from pipeline.twitch_workflow import Job, Jobs
@@ -524,16 +555,6 @@ class FinalSpeechQATests(unittest.TestCase):
         self.assertTrue(same_unsubtitled_speech("И так, когда я захожу на Metacritic", "Итак, когда я захожу на Metacritic"))
         self.assertFalse(same_unsubtitled_speech("Мне и так понятно", "Мне итак понятно"))
 
-    def test_long_speech_can_use_bounded_tempo_without_crossing_end(self):
-        from pipeline.dub_timing import pace_trailing_gap
-
-        self.assertAlmostEqual(pace_trailing_gap(7.38, .84, 10.7, 10.7), .80)
-        self.assertGreater(.84, pace_trailing_gap(6.502, .84, 9.4, 9.4))
-        self.assertAlmostEqual(pace_trailing_gap(5.0155, .84, 7.42, 7.42), .80)
-        self.assertEqual(pace_trailing_gap(7.38, .84, 10.7, 4.0), .84)
-        self.assertEqual(pace_trailing_gap(7.38, .84, 9.0, 9.0), .84)
-        self.assertEqual(pace_trailing_gap(10.7, 1.15, 9.5, 9.5), 1.15)
-
     def test_delivery_groups_short_turn_without_losing_semantic_ids(self):
         from pipeline.dub_timing import delivery_turns
 
@@ -564,13 +585,6 @@ class FinalSpeechQATests(unittest.TestCase):
         self.assertTrue(same_unsubtitled_speech("Ты покупаешь Люции продукты.", "Ты покупаешь Люци и продукты."))
         self.assertFalse(same_unsubtitled_speech("Ты покупаешь Люции продукты.", "Ты покупаешь Люци и не продукты."))
         self.assertFalse(same_unsubtitled_speech("Люци и Джейсон ушли.", "Люции Джейсон ушли."))
-
-    def test_tail_repair_targets_only_gaps_with_sustained_source_speech(self):
-        from pipeline.dub_timing import source_tail_gap
-        spoken = dict(start=9.4, heard_words=[dict(start=4.8, end=5.3)])
-        self.assertAlmostEqual(source_tail_gap(spoken, [[9., 18.2]], 18.08), 3.38)
-        self.assertLess(source_tail_gap(spoken, [[9., 14.71], [17.93, 18.09]], 18.08), .025)
-
 
 class StoryEndingRepairTests(unittest.TestCase):
     def test_black_lead_with_only_numbered_transition_can_start_at_real_hook(self):

@@ -17,6 +17,10 @@ class BudgetExceeded(RiverAnalysisStop):
     pass
 
 
+class ProviderBalanceExhausted(BudgetExceeded):
+    pass
+
+
 class Budget:
     def __init__(self, folder, limit):
         self.path = folder / "automation-spend.json"
@@ -87,6 +91,8 @@ def preview_selected(worker):
         worker.update(preview_focus=clip["id"])
         try:
             worker.preview()
+        except ProviderBalanceExhausted as error:
+            return error
         except BudgetExceeded as error:
             blocked = error
         except RiverAnalysisStop:
@@ -160,7 +166,7 @@ def run(job):
                 blocked = error
             if blocked is None:
                 worker.update(auto_stage="preview")
-        if job.read()["auto_stage"] in {"script", "preview"}:
+        if not isinstance(blocked, ProviderBalanceExhausted) and job.read()["auto_stage"] in {"script", "preview"}:
             blocked = preview_selected(worker) or blocked
             if blocked is None:
                 worker.update(auto_stage="export")

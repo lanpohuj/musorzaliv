@@ -4,6 +4,15 @@ from pipeline import translation_coverage as tc
 
 
 class TranslationCoverageTests(unittest.TestCase):
+    def test_numbered_hook_keeps_the_label_attached_to_its_spoken_tip(self):
+        transcript = [dict(start=0., end=.44, text="3."),
+                      dict(start=.80, end=3.2, text="Keep calling Halifax.")]
+        block, = tc.source_blocks("clip", transcript)
+        self.assertEqual(block["source_text"], "3. Keep calling Halifax.")
+        self.assertEqual(block["source_rows"], [0, 1])
+        self.assertIsNone(tc.surface_issue(dict(block, adapted_text="Третье. Продолжай звонить Галифаксу.")))
+        self.assertIsNotNone(tc.surface_issue(dict(block, adapted_text="Второе. Продолжай звонить Галифаксу.")))
+
     def test_uncertain_diarization_does_not_split_an_unfinished_sentence(self):
         from pipeline import translation_coverage as coverage
 
@@ -441,6 +450,7 @@ class SpokenNumberCoverageTests(unittest.TestCase):
             ("put $5 ,000 into savings and move into Chapter 2", "положите 5000 долларов перед второй главой"),
             ("put $10,000 into savings", "положите 10 000 долларов в сбережения"),
             ("put $5,000 into savings", "положите пять тысяч долларов в сбережения"),
+            ("came out with a $4 ,000 bag", "вынес сумку с четырьмя тысячами долларов"),
             ("you have 25 minutes", "у вас двадцать пять минут"),
             ("a 20 minute police chase", "двадцатиминутная погоня с полицией"),
         ]
@@ -454,6 +464,7 @@ class SpokenNumberCoverageTests(unittest.TestCase):
             ("put $5 ,000 into savings", "положите 500 долларов в сбережения"),
             ("I need 1 dollar", "Мне нужен первый доллар"),
             ("put $5 into savings", "положите пять тысяч долларов в сбережения"),
+            ("came out with a $4 ,000 bag", "вынес сумку с тремя тысячами долларов"),
         ]
         for source, russian in examples:
             with self.subTest(source=source):

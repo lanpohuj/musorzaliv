@@ -837,7 +837,7 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         # The graph already limits both streams. An output frame quota can end
         # encoding while the audio encoder still has speech to consume.
         ffmpeg(*inputs, "-filter_complex_threads", "2", "-filter_complex", ";".join(graph),
-               "-map", f"[{v}]", "-map", "[outaudio]", "-r", str(FPS),
+               "-map", f"[{v}]", "-map", "[outaudio]", "-map_chapters", "-1", "-r", str(FPS),
                "-c:v", "libx264", "-threads", "3",
                "-preset", "veryfast" if preview else "fast", "-crf", "24" if preview else "17", "-pix_fmt", "yuv420p",
                "-c:a", "aac", "-b:a", "160k", "-ar", str(RATE), "-ac", "2",

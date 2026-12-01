@@ -1184,7 +1184,8 @@ class Job:
             after = " ".join(following)[:450]
 
         def call(stage, rows, context, schema):
-            value, tokens = self._cloud_cache([coverage.VERSION, stage, identity, rows, context, clip.get("translation_retry", 0)], schema,
+            policy = ["natural-adaptation-v1"] if stage == "adapt" else []
+            value, tokens = self._cloud_cache([coverage.VERSION, stage, identity, rows, context, clip.get("translation_retry", 0), *policy], schema,
                                              lambda: engine.translation_stage(stage, rows, context, schema), trace=trace)
             for key in usage:
                 usage[key] += tokens.get(key, 0)
@@ -1295,7 +1296,7 @@ class Job:
         return True
 
     def script(self) -> None:
-        from .automation import BudgetExceeded
+        from .automation import BudgetExceeded, ProviderBalanceExhausted
 
         data = self.read()
         clips = data["clips"]
@@ -1342,6 +1343,9 @@ class Job:
                                                                        self.folder / clip["id"], used, trace=trace)
                             used.add(clip["overlay_title"]["text"].casefold())
                     clip.pop("manual_error", None)
+                except ProviderBalanceExhausted:
+                    self.update(clips=clips)
+                    raise
                 except BudgetExceeded as error:
                     budget_stop = error
                 except RiverAnalysisStop:
@@ -1583,8 +1587,6 @@ class Job:
                 cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
             turns = clip["turns"] if synthesize else []
             delivery = dub_timing.delivery_turns(turns, split) if auto else turns
-            tail_attempts = 0
-            tail_budget = max(2, min(8, ceil((clip["end"]-clip["start"])/60)))
             for i, turn in enumerate(delivery):
                 role = turn["role"]
                 if clip.get("ad_at") is not None and ad:
@@ -1596,14 +1598,12 @@ class Job:
                 available_end = min(next_start, split) if split is not None and turn["end"] <= split else next_start
                 if fish is None:
                     fish = editor.FishVoices()
-                def synthesize_turn(line, *, extend_clauses=False, alternate_take=False):
+                def synthesize_turn(line, *, alternate_take=False):
                     return editor.dub_turn(
                         line, data["voices"][role], work, fish, None, speech,
                         available_end=available_end,
-                        source_speech_seconds=dub_timing.speech_seconds(source_speech, line["start"], line["end"]),
                         **({"raw_root": self.folder / "fish-raw"} if trace or auto else {}),
-                        **({"pace_tail": not ad, "russian_pronunciation": True} if auto else {}),
-                        **({"extend_clauses": True} if extend_clauses else {}),
+                        russian_pronunciation=auto,
                         **({"alternate_take": True} if alternate_take else {}),
                         **({} if captions_enabled else {"build_captions": False}),
                     )
@@ -1691,65 +1691,6 @@ class Job:
                     continue
                 except media.EditError as error:
                     raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
-                tail_gap = dub_timing.source_tail_gap(spoken, source_speech, available_end)
-                if auto and not ad and tail_gap >= dub_timing.SPEECH_GAP_SECONDS:
-                    try:
-                        paced_path, paced, paced_captions = synthesize_turn(
-                            dict(turn, russian=spoken["russian"]), extend_clauses=True)
-                        paced_gap = dub_timing.source_tail_gap(paced, source_speech, available_end)
-                        if paced_gap + .05 < tail_gap:
-                            if spoken.get("delivery_repair"):
-                                paced["delivery_repair"] = spoken["delivery_repair"]
-                            path, spoken, captions, tail_gap = paced_path, paced, paced_captions, paced_gap
-                    except RiverAnalysisStop:
-                        raise
-                    except editor.DubVerificationError:
-                        # The original synthesis already passed the wording checks.
-                        pass
-                if repair_block and not ad and tail_gap >= dub_timing.SPEECH_GAP_SECONDS and tail_attempts < tail_budget:
-                    tail_attempts += 1
-                    if repair_trace is None:
-                        repair_trace = SelectionTrace(self.folder, fingerprint, data["source_info"]["duration"],
-                                                      "dub-repair")
-                        self.update(dub_repair_trace=repair_trace.path.name)
-
-                    def request_expansion(stage, rows, context, schema):
-                        return self._cloud_cache(["expand-dub-v3", stage, rows, context], schema,
-                            lambda: get_model().translation_stage(stage, rows, context, schema),
-                            trace=repair_trace)[0]
-
-                    try:
-                        desired = spoken["tts_seconds"] + tail_gap-1.25
-                        characters = round(len(turn["russian"]) * desired/max(.2, spoken["tts_seconds"]))
-                        expanded = coverage.repair_dub_text(repair_block, request_expansion, "expand-dub", dict(
-                            requested_seconds=round(desired, 2),
-                            character_range=[max(len(turn["russian"])+1, characters-8), characters+16],
-                            previous=delivery[i-1]["english"] if i else "",
-                            following=delivery[i+1]["english"] if i+1 < len(delivery) else ""))
-                        if expanded:
-                            alternate_path, alternate, alternate_captions = synthesize_turn(
-                                dict(turn, russian=expanded), extend_clauses=True)
-                            new_gap = dub_timing.source_tail_gap(alternate, source_speech, available_end)
-                            if dub_timing.SPEECH_GAP_SECONDS <= new_gap < tail_gap-.15:
-                                try:
-                                    retry_path, retry, retry_captions = synthesize_turn(
-                                        dict(turn, russian=expanded), extend_clauses=True, alternate_take=True)
-                                    retry_gap = dub_timing.source_tail_gap(retry, source_speech, available_end)
-                                    if retry_gap < new_gap:
-                                        alternate_path, alternate, alternate_captions, new_gap = (
-                                            retry_path, retry, retry_captions, retry_gap)
-                                except editor.DubVerificationError:
-                                    pass
-                            if new_gap+.15 < tail_gap:
-                                path, spoken, captions = alternate_path, alternate, alternate_captions
-                                spoken["delivery_repair"] = dict(original=turn["russian"], full=repair_block["translated_text"],
-                                                                 method="expand-dub", gap_before=tail_gap, gap_after=new_gap)
-                    except RiverAnalysisStop:
-                        raise
-                    except media.EditError as error:
-                        spoken["tail_repair_warning"] = str(error)
-                        if isinstance(error, editor.DubVerificationError):
-                            spoken["tail_repair_recognized"] = error.recognized
                 if auto and resolved:
                     same_voice = (data.get("manual_mode") and not ad and resolved[-1]["role"] == spoken["role"])
                     advance = dub_timing.bounded_advance(resolved[-1], spoken, source_speech,
