@@ -707,7 +707,7 @@ def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
 def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target: Path,
            *, voice: Path | None = None, cues: list[dict] | None = None, ad: Path | None = None,
            ad_info: Media | None = None, preview: bool = False, title="", title_settings=None, preserve_frame=False,
-           appearance=None, timed_words=(), frame_at=None, dialogue=None, overlay_qa=None) -> float:
+           appearance=None, timed_words=(), frame_at=None, dialogue=None, overlay_qa=None, sample_seconds=None) -> float:
     work.mkdir(parents=True, exist_ok=True)
     size = (540, 960) if preview else (1080, 1920)
     width, height = size
@@ -833,6 +833,9 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         return duration
     tmp = target.with_name(target.stem + ".partial.mp4")
     target.parent.mkdir(parents=True, exist_ok=True)
+    limit = [] if sample_seconds is None else ["-t", str(min(duration, sample_seconds))]
+    if limit:
+        duration = min(duration, sample_seconds)
     try:
         # The graph already limits both streams. An output frame quota can end
         # encoding while the audio encoder still has speech to consume.
@@ -841,7 +844,7 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
                "-c:v", "libx264", "-threads", "3",
                "-preset", "veryfast" if preview else "fast", "-crf", "24" if preview else "17", "-pix_fmt", "yuv420p",
                "-c:a", "aac", "-b:a", "160k", "-ar", str(RATE), "-ac", "2",
-               "-movflags", "+faststart", str(tmp), timeout=max(420, duration * 4), cwd=work)
+               "-movflags", "+faststart", *limit, str(tmp), timeout=max(420, duration * 4), cwd=work)
         verify_export(tmp, size, duration)
         tmp.replace(target)
     finally:

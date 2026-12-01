@@ -196,6 +196,20 @@ class StudioAppearanceTests(unittest.TestCase):
                 self.assertEqual(source_hash(previous), old_digest)
                 self.assertEqual(source_hash(latest), latest_digest)
                 self.assertEqual(len(api.get(f"/api/jobs/{job.id}").json()["exports"]), 2)
+                selection = job.read()["clips"]
+                selection[1]["selected"] = True
+                job.update(clips=selection)
+                payload = {"scope":"selected", "appearance":preset, "preset":"TikTok Yellow Bold"}
+                self.assertEqual(api.put(base, headers=headers, json=payload).status_code, 400)
+                shared = api.put(base, headers=headers, json={**payload, "overwrite":True})
+                self.assertEqual(shared.status_code, 200)
+                self.assertEqual(shared.json()["clips"][0]["overlay_title"]["text"], "НЕУДАЧНАЯ ПРАВКА")
+                self.assertEqual(shared.json()["clips"][1]["overlay_title"]["text"], "СЮЖЕТ")
+                undo = api.put(base, headers=headers, json={"clip_id":clip["id"], "restore":True})
+                self.assertEqual(undo.json()["clips"][0]["appearance"], clip_style)
+                sample = api.post(base+"/"+clip["id"]+"/sample", headers=headers, json={"appearance":preset})
+                self.assertEqual(sample.status_code, 200, sample.text[:150] if sample.status_code != 200 else "")
+                self.assertEqual(sample.headers["content-type"], "video/mp4")
 
     def test_caption_active_word_uses_its_own_color_until_end_of_speech(self):
         from pipeline.studio_appearance import Appearance, Captions

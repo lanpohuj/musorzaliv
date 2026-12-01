@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, FiniteFloat
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.background import BackgroundTask
 from typing import Literal
 
 from .overlay import DEFAULT_MODE, OverlayMode, clean_title, layers
@@ -138,6 +139,15 @@ class AppearanceEdit(BaseModel):
     clip_id: str | None = Field(None, pattern=r"^[0-9a-f]{20}$")
     title: str | None = Field(None, max_length=90)
     all_clips: bool = False
+    scope: Literal["selected"] | None = None
+    overwrite: bool = False
+    restore: bool = False
+    preset: str | None = Field(None, max_length=70)
+
+
+class SelectionEdit(BaseModel):
+    clip_id: str = Field(pattern=r"^[a-f0-9]{20}$")
+    selected: bool
 
 
 class AppearanceFrame(BaseModel):
@@ -539,6 +549,11 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         state = job.read()
         state["exports"] = export_rows(job, state)
         state["files"] = [row["file"] for row in state["exports"]]
+        if state.get("source") and job.source.is_file():
+            for clip in state["clips"]:
+                clip["restyle_ready"] = bool(job.prepared_media(state, clip)) and not clip.get("dub_gaps")
+                clip["preview_current"] = bool(clip.get("preview_key") and
+                    clip["preview_key"] == job.preview_identity(state, clip))
         for clip in state["clips"]:
             coverage.refresh_review_counts(clip)
         if state["status"] == "preview" and any(effective(state, c) for c in state["clips"]):
@@ -1189,13 +1204,35 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 raise HTTPException(404)
             if options.title is not None and target is None:
                 raise media.EditError("Редактирование текста доступно для отдельного клипа.")
+            if options.restore and (target is None or not target.get("previous_style")):
+                raise media.EditError("У этого клипа нет предыдущего стиля.")
             original = {**state, "clips": [dict(clip) for clip in clips]} if options.title is not None else None
-            # Certify old prepared media before changing the legacy title identity.
-            for clip in [target] if target else clips:
-                job.prepared_media(state, clip, migrate=True)
             values = options.appearance.model_dump() if options.appearance else None
-            if target is not None:
+            selection = [c for c in clips if c["selected"]] if options.scope == "selected" else []
+            if options.scope == "selected":
+                if target is not None or not selection or values is None:
+                    raise media.EditError("Сначала выберите клипы и стиль.")
+                if not options.overwrite and any(c.get("appearance") and c["appearance"] != values for c in selection):
+                    raise media.EditError("Подтвердите замену индивидуального оформления выбранных клипов.")
+            # Certify old prepared media before changing the legacy title identity.
+            if state.get("source") and job.source.is_file():
+                for clip in [target] if target else selection or clips:
+                    job.prepared_media(state, clip, migrate=True)
+
+            def snapshot(clip):
+                return {field: clip.get(field) for field in ("appearance", "appearance_preset", "overlay_title")}
+
+            if selection:
+                for clip in selection:
+                    if (clip.get("appearance"), clip.get("appearance_preset")) != (values, options.preset):
+                        clip["previous_style"] = snapshot(clip)
+                        clip.update(appearance=values, appearance_preset=options.preset)
+            elif target is not None:
+                old = snapshot(target)
                 target["appearance"] = values
+                target["appearance_preset"] = options.preset
+                if options.restore:
+                    target.update(target["previous_style"])
                 if options.title is not None:
                     previous = target.get("overlay_title") or {}
                     title = clean_title(options.title)
@@ -1203,6 +1240,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                         target["overlay_title"] = {**previous, "text": title, "origin": "manual",
                                                    "bounds": [target["start"], target["end"]]}
                         target.pop("regenerate_title", None)
+                if old != snapshot(target):
+                    target["previous_style"] = old
             else:
                 state["appearance"] = values
                 if options.all_clips:
@@ -1211,6 +1250,21 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if original:
                 record_feedback_changes(profile, job, original, clips)
             return job.update(clips=clips, appearance=state.get("appearance"))
+
+    @app.put("/api/jobs/{job_id}/selection", dependencies=write)
+    def set_clip_selection(job_id: str, options: SelectionEdit):
+        with manager.lock:
+            job = manager.get(job_id)
+            state = job.read()
+            clip = next((c for c in state["clips"] if c["id"] == options.clip_id), None)
+            if clip is None:
+                raise HTTPException(404)
+            if state["status"] in set(BUSY.values()) | {"watching"}:
+                raise media.EditError("Дождитесь завершения текущего этапа.")
+            if clip.get("story_id"):
+                raise media.EditError("Измените решение в сюжетной подборке.")
+            clip["selected"] = options.selected
+            return job.update(clips=state["clips"])
 
     @app.post("/api/jobs/{job_id}/appearance/{clip_id}/frame", dependencies=write)
     def appearance_frame(job_id: str, clip_id: str, options: AppearanceFrame):
@@ -1241,6 +1295,40 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                              appearance=options.appearance.model_dump(), timed_words=timed,
                              frame_at=duration*options.position/100)
                 return Response(frame.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
+        finally:
+            frame_slots.release()
+
+    @app.post("/api/jobs/{job_id}/appearance/{clip_id}/sample", dependencies=write)
+    def appearance_sample(job_id: str, clip_id: str, options: AppearanceFrame):
+        job = manager.get(job_id)
+        state = job.read()
+        clip = next((c for c in state["clips"] if c["id"] == clip_id and CLIP_ID.fullmatch(clip_id)), None)
+        if clip is None or not state.get("source") or not job.source.is_file():
+            raise HTTPException(404)
+        ready = job.prepared_media(state, clip)
+        if not ready:
+            raise media.EditError("Сначала подготовьте звук для этого клипа.")
+        if not frame_slots.acquire(blocking=False):
+            raise HTTPException(429, "Предпросмотр уже обновляется.")
+        folder = TemporaryDirectory(dir=job.folder, prefix="style-sample-")
+        try:
+            work = Path(folder.name)
+            prepared, voice = ready
+            target = work / "sample.mp4"
+            captions, title_enabled = layers(state.get("overlay_mode", "subtitles_only"))
+            title = options.title if options.title is not None else (clip.get("overlay_title") or {}).get("text", "")
+            ad, info = job._ad(state, clip)
+            media.render(job.source, clip, state["source_info"]["audio"], work, target, preview=True,
+                         ad=ad, ad_info=info, voice=voice, dialogue=prepared.get("dialogue"),
+                         cues=prepared.get("cues", []) if captions else [], title=clean_title(title) if title_enabled else "",
+                         preserve_frame=state.get("overlay_mode") == "title_only",
+                         appearance=options.appearance.model_dump(), timed_words=job.prepared_caption_words(clip, prepared)
+                         if captions else [], sample_seconds=6)
+            return FileResponse(target, media_type="video/mp4", background=BackgroundTask(folder.cleanup),
+                                headers={"Cache-Control": "no-store"})
+        except BaseException:
+            folder.cleanup()
+            raise
         finally:
             frame_slots.release()
 
