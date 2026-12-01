@@ -1882,15 +1882,29 @@ class Job:
 
     def restyle(self):
         data = self.read()
-        clips = [clip for clip in data["clips"] if clip["selected"]]
-        if not clips or not all(self.prepared_media(data, clip) for clip in clips):
+        focus = data.get("restyle_focus_ids")
+        clips = [clip for clip in data["clips"] if clip["selected"] and
+                 (focus is None or clip["id"] in focus)]
+        if not data.get("source") or not self.source.is_file():
+            raise media.EditError("Исходное видео недоступно.")
+        ready = [clip for clip in clips if self.prepared_media(data, clip)]
+        if not ready:
             raise media.EditError("Для выбранных клипов нужны готовые дорожки. Сначала соберите предпросмотр.")
-        for index, clip in enumerate(clips):
-            self.progress("Обновление оформления", index, len(clips))
-            if not self.reuse_appearance(data, clip):
-                raise media.EditError("Закончите подготовку заголовка перед обновлением оформления.")
+        issues = {clip["id"]: "Нужно подготовить дорожки." for clip in clips if clip not in ready}
+        completed = []
+        for index, clip in enumerate(ready):
+            self.progress("Обновление оформления", index, len(ready))
+            try:
+                if not self.reuse_appearance(data, clip):
+                    raise media.EditError("Сохраните заголовок для клипа.")
+            except media.EditError as error:
+                issues[clip["id"]] = str(error)
+                continue
+            completed.append(clip["id"])
             self.update(clips=data["clips"])
-        self.update(status="preview", progress=None)
+        self.update(status="preview" if completed else "review", progress=None,
+                    restyle_issues=issues, restyle_focus_ids=None)
+        return completed
 
     @staticmethod
     def valid_voice_evidence(data, clip, prepared, voice):

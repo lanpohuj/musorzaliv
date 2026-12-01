@@ -129,6 +129,7 @@ class Action(BaseModel):
     speech_offset: int = Field(default=0, ge=0)
     translation_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
     preview_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
+    restyle_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
 
 
 class AppearanceEdit(BaseModel):
@@ -1010,6 +1011,11 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     raise media.EditError("Вернуться с этого этапа сейчас нельзя.")
                 return job.update(status=state["previous"], error=None)
             changes = {}
+            if action == "restyle":
+                if options.restyle_clip and not any(c["id"] == options.restyle_clip and c["selected"]
+                                                   for c in state["clips"]):
+                    raise media.EditError("Сначала добавьте клип в подборку.")
+                changes["restyle_focus_ids"] = [options.restyle_clip] if options.restyle_clip else None
             if action == "analyze":
                 mode = options.analysis_mode or state.get("analysis_mode") or full_story.default_mode(state)
                 changes.update(analysis_mode=mode, story_visual=mode == "stories" and options.story_visual)

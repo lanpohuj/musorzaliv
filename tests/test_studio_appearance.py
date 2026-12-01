@@ -150,7 +150,13 @@ class StudioAppearanceTests(unittest.TestCase):
                                   json={"appearance":clip_style,"position":100})
                 self.assertEqual(sample.status_code, 200)
                 self.assertEqual(sample.headers["content-type"], "image/png")
+                unprepared = dict(clip, id="b"*20, title="Ждёт обработки", preview_key=None)
+                job.update(clips=[job.read()["clips"][0], unprepared], restyle_focus_ids=[clip["id"]])
                 job.restyle()
+                self.assertIsNone(job.read()["clips"][1]["preview_key"])
+                offering = job.read()["clips"]
+                offering[1]["selected"] = False
+                job.update(clips=offering)
                 job.export()
                 self.assertEqual(job.read()["status"], "done")
                 manifest = editor.read_json(job.output/"manifest.json")
