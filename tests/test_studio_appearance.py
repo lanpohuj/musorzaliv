@@ -164,6 +164,38 @@ class StudioAppearanceTests(unittest.TestCase):
                 self.assertEqual(actual["appearance"], clip_style)
                 self.assertEqual(actual["title"]["text"], "МОЙ ТИТР")
                 self.assertEqual((actual["source_start"], actual["source_end"]), (0, 1))
+                previous = job.output/actual["file"]
+                old_digest = source_hash(previous)
+                updated = api.put(base, headers=headers, json={"clip_id":clip["id"],"appearance":preset})
+                self.assertEqual(updated.status_code, 200)
+                job.update(files=[])
+                response = api.post(f"/api/jobs/{job.id}/action", headers=headers,
+                                    json={"action":"rebuild", "restyle_clip":clip["id"]})
+                self.assertEqual(response.status_code, 200, response.text)
+                from time import monotonic, sleep
+                until = monotonic()+10
+                while job.read()["status"] == "rebuilding" and monotonic() < until:
+                    sleep(.03)
+                self.assertEqual(job.read()["status"], "done")
+                self.assertEqual(source_hash(previous), old_digest)
+                exports = api.get(f"/api/jobs/{job.id}").json()["exports"]
+                self.assertEqual(sorted(row["version"] for row in exports), [1, 2])
+                self.assertEqual(api.get(f"/api/jobs/{job.id}/exports/{previous.name}").status_code, 200)
+                latest = job.output/next(row["file"] for row in exports if row["version"] == 2)
+                latest_digest = source_hash(latest)
+                self.assertEqual(api.put(base, headers=headers, json={
+                    "clip_id":clip["id"], "appearance":clip_style, "title":"НЕУДАЧНАЯ ПРАВКА"}).status_code, 200)
+                with patch.object(media, "verify_visual_export", side_effect=media.EditError("Ошибка QA")):
+                    response = api.post(f"/api/jobs/{job.id}/action", headers=headers,
+                                        json={"action":"rebuild", "restyle_clip":clip["id"]})
+                    self.assertEqual(response.status_code, 200)
+                    until = monotonic()+10
+                    while job.read()["status"] == "rebuilding" and monotonic() < until:
+                        sleep(.03)
+                self.assertEqual(job.read()["status"], "review")
+                self.assertEqual(source_hash(previous), old_digest)
+                self.assertEqual(source_hash(latest), latest_digest)
+                self.assertEqual(len(api.get(f"/api/jobs/{job.id}").json()["exports"]), 2)
 
     def test_caption_active_word_uses_its_own_color_until_end_of_speech(self):
         from pipeline.studio_appearance import Appearance, Captions

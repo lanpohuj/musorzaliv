@@ -119,7 +119,7 @@ class Action(BaseModel):
     title_settings: TitleSettings | None = None
     dubbing: bool | None = None
     budget_usd: FiniteFloat | None = Field(default=None, ge=0)
-    action: Literal["automatic", "load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "story-local", "asr-retry"]
+    action: Literal["automatic", "load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "rebuild", "story-local", "asr-retry"]
     voices: Voices | None = None
     confirm_manual_cost: bool = False
     river_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -511,21 +511,33 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         live.stop(job_id)
         return manager.get(job_id).read()
 
+    def export_rows(job, state):
+        manifest = editor.read_json(job.output / "manifest.json") or {}
+        rows = {}
+        for clip_id, current in manifest.get("clips", {}).items():
+            for entry in [*manifest.get("versions", {}).get(clip_id, []), current]:
+                filename = entry["file"]
+                rows[filename] = dict(entry, clip_id=clip_id, current=entry is current)
+        clips = {clip["id"]: clip for clip in state["clips"]}
+        result = []
+        for name, row in {**dict.fromkeys(state.get("files") or [], {}), **rows}.items():
+            if Path(name).name != name or not (job.output / name).is_file():
+                continue
+            clip = clips.get(row.get("clip_id")) or {}
+            title = row.get("title") or clip.get("overlay_title") or {}
+            sync = editor.read_json(job.output / Path(name).with_suffix(".sync.json")) or {}
+            result.append(dict(row, file=name, title=title.get("text") or clip.get("title") or Path(name).stem,
+                               version=row.get("version", 1), duration=row.get("duration"),
+                               key=row.get("render_identity") or sync.get("key"),
+                               qa_status=row.get("qa_status") or ("passed" if sync.get("mp4_sha256") else "legacy")))
+        return result
+
     @app.get("/api/jobs/{job_id}")
     def read_job(job_id: str):
         job = manager.get(job_id)
         state = job.read()
-        if state.get("files"):
-            manifest = (editor.read_json(job.output / "manifest.json") or {}).get("clips", {})
-            clips = {clip["id"]: clip for clip in state["clips"]}
-            by_file = {entry["file"]: (clips.get(clip_id), entry.get("key"))
-                       for clip_id, entry in manifest.items()}
-            state["exports"] = []
-            for file in state["files"]:
-                clip, key = by_file.get(file, (None, None))
-                title = ((clip.get("overlay_title") or {}).get("text") or clip["title"]) if clip else Path(file).stem
-                duration = clip["end"] - clip["start"] if clip else None
-                state["exports"].append(dict(file=file, title=title, duration=duration, key=key))
+        state["exports"] = export_rows(job, state)
+        state["files"] = [row["file"] for row in state["exports"]]
         for clip in state["clips"]:
             coverage.refresh_review_counts(clip)
         if state["status"] == "preview" and any(effective(state, c) for c in state["clips"]):
@@ -1011,7 +1023,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     raise media.EditError("Вернуться с этого этапа сейчас нельзя.")
                 return job.update(status=state["previous"], error=None)
             changes = {}
-            if action == "restyle":
+            if action in {"restyle", "rebuild"}:
                 if options.restyle_clip and not any(c["id"] == options.restyle_clip and c["selected"]
                                                    for c in state["clips"]):
                     raise media.EditError("Сначала добавьте клип в подборку.")
@@ -1234,7 +1246,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         return FileResponse(path, media_type=mime, headers={"Cache-Control": "no-cache"})
 
     def exported_file(job, name):
-        if Path(name).name != name or name not in (job.read().get("files") or []):
+        if Path(name).name != name or not any(row["file"] == name for row in export_rows(job, job.read())):
             raise HTTPException(404)
         path = job.output / name
         if not path.is_file():
@@ -1250,8 +1262,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     def open_folder(job_id: str, file: str | None = None):
         job = manager.get(job_id)
         state = job.read()
-        partial = state["status"] in {"review", "failed", "paused"} and state.get("files")
-        if (state["status"] != "done" and not partial) or not job.output.is_dir():
+        if not job.output.is_dir() or not export_rows(job, state):
             raise media.EditError("Папка экспорта ещё недоступна.")
         path = exported_file(job, file) if file else job.output
         if sys.platform == "darwin":

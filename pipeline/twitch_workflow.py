@@ -45,6 +45,7 @@ BUSY = {
     "script": "translating",
     "preview": "preparing",
     "restyle": "preparing",
+    "rebuild": "rebuilding",
     "export": "exporting",
 }
 NEXT = {
@@ -56,6 +57,7 @@ NEXT = {
     "script": {"review", "scripted", "preview"},
     "preview": {"review", "scripted", "preview", "done"},
     "restyle": {"review", "scripted", "preview", "done"},
+    "rebuild": {"review", "scripted", "preview", "done", "failed", "paused"},
     "export": {"review", "preview"},
 }
 LOG = logging.getLogger(__name__)
@@ -1880,7 +1882,7 @@ class Job:
         clip.pop("manual_error", None)
         return True
 
-    def restyle(self):
+    def restyle(self, *, finish=True):
         data = self.read()
         focus = data.get("restyle_focus_ids")
         clips = [clip for clip in data["clips"] if clip["selected"] and
@@ -1902,9 +1904,17 @@ class Job:
                 continue
             completed.append(clip["id"])
             self.update(clips=data["clips"])
-        self.update(status="preview" if completed else "review", progress=None,
-                    restyle_issues=issues, restyle_focus_ids=None)
+        self.update(restyle_issues=issues, **(
+            dict(status="preview" if completed else "review", progress=None, restyle_focus_ids=None)
+            if finish else {}))
         return completed
+
+    def rebuild(self):
+        ready = self.restyle(finish=False)
+        if not ready:
+            raise media.EditError("Клипы пока не готовы к пересборке. Проверьте карточки.")
+        self.export(focus=ready, appearance_only=True)
+        self.update(restyle_focus_ids=None)
 
     @staticmethod
     def valid_voice_evidence(data, clip, prepared, voice):
@@ -1923,9 +1933,10 @@ class Job:
         selected = [clip for clip in data["clips"] if clip["selected"]]
         return bool(selected) and all(self.exportable_preview(data, clip) for clip in selected)
 
-    def export(self) -> None:
+    def export(self, *, focus=None, appearance_only=False) -> None:
         data = self.read()
-        focus = data.get("export_focus_ids") if data.get("status") == "automating" else None
+        if focus is None and data.get("status") == "automating":
+            focus = data.get("export_focus_ids")
         clips = [clip for clip in data["clips"] if clip["selected"] and (focus is None or clip["id"] in focus)]
         # Stage and verify every MP4 on the output volume before exposing the job folder.
         font_variant = "-obelix" if media.LOCAL_CAPTION_FONT.is_file() else ""
@@ -1940,8 +1951,23 @@ class Job:
             manifest = {"source_sha256": source_hash(self.source), "clips": {}}
         positions = {clip["id"]: i for i, clip in enumerate(data["clips"], 1)}
 
+        def current_files():
+            return list(dict.fromkeys([*(data.get("files") or []),
+                                       *(row["file"] for row in manifest["clips"].values())]))
+
         def save_export(clip, filename, prepared):
+            previous = manifest["clips"].get(clip["id"])
+            version = previous.get("version", 1) if previous else 1
+            if previous and previous["file"] != filename:
+                manifest.setdefault("versions", {}).setdefault(clip["id"], []).append(dict(
+                    previous, version=version))
+                version = int(re.search(r"-v(\d+)\.mp4$", filename)[1])
             manifest["clips"][clip["id"]] = dict(file=filename, event_id=clip.get("annotation_event_id"),
+                                                clip_id=clip["id"], source_id=prepared["source_sha256"],
+                                                version=version, render_identity=prepared["key"],
+                                                voice_identity=prepared.get("voice_sha256"),
+                                                appearance_preset=clip.get("appearance_preset") or data.get("appearance_preset"),
+                                                qa_status="passed",
                                                 source_start=clip["start"], source_end=clip["end"],
                                                 duration=prepared["duration"], title=clip.get("overlay_title"),
                                                 appearance=effective(data, clip),
@@ -1951,7 +1977,7 @@ class Job:
             editor.write_json(self.output / "manifest.json", manifest)
             clip.setdefault("manual_stage", {})["export"] = True
             clip.pop("manual_error", None)
-            self.update(clips=data["clips"], files=[row["file"] for row in manifest["clips"].values()],
+            self.update(clips=data["clips"], files=current_files(),
                         output=str(self.output))
 
         def render_one(clip, filename):
@@ -1966,6 +1992,8 @@ class Job:
             voice = work / "voice.wav" if prepared["voice"] else None
             if not self.valid_voice_evidence(data, clip, prepared, voice):
                 raise media.EditError("Проверенная русская дорожка отсутствует или изменилась. Пересоберите предпросмотр.")
+            if appearance_only and clip.get("dub_gaps"):
+                raise media.EditError("Сначала устраните замечание к русской дорожке.")
             output = existing if existing.is_file() else target
             report = output.with_suffix(".sync.json")
             evidence = editor.read_json(report)
@@ -1978,7 +2006,7 @@ class Job:
                 if focus is not None and not evidence.get("visual_qa"):
                     evidence["visual_qa"] = media.verify_visual_export(output, prepared["duration"])
                     refreshed = True
-                if focus is not None and voice and not evidence.get("final_speech"):
+                if focus is not None and voice and not appearance_only and not evidence.get("final_speech"):
                     evidence["final_speech"] = dub_timing.inspect_final_speech(output, work, prepared["timeline"],
                                                                               prepared["duration"], self.local_speech)
                     refreshed = True
@@ -1990,8 +2018,8 @@ class Job:
                         report.replace(existing.with_suffix(".sync.json"))
                     save_export(clip, filename, prepared)
                 return
-            if output == existing and not incremental:
-                raise media.EditError("Существующий экспорт отличается от предпросмотра. Создайте новую задачу.")
+            if output == existing:
+                raise media.EditError("Файл этой версии уже существует. Сохраните его перед повтором.")
             if incremental:
                 output = target
                 report = target.with_suffix(".sync.json")
@@ -2007,7 +2035,7 @@ class Job:
             if visual_qa is not None and clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
                 visual_qa["held_lead_frames"] = clip["visual_lead_frames"]
             final_speech = (dub_timing.inspect_final_speech(target, work, prepared["timeline"], prepared["duration"], self.local_speech)
-                            if focus is not None and voice else None)
+                            if focus is not None and voice and not appearance_only else None)
             editor.write_json(report, {"key": prepared["key"], "mp4_sha256": source_hash(output),
                                        "source_start": clip["start"], "source_end": clip["end"],
                                        "event_id": clip.get("annotation_event_id"), "timeline": prepared["timeline"],
@@ -2031,6 +2059,17 @@ class Job:
             if incremental:
                 previous = manifest["clips"].get(clip["id"])
                 filename = previous["file"] if previous else f"{positions[clip['id']]:02d}-{clip['id'][:8]}.mp4"
+                old_path = self.output / filename
+                if old_path.is_file():
+                    old_report = editor.read_json(old_path.with_suffix(".sync.json")) or {}
+                    if (old_report.get("key") != self.preview_identity(data, clip)
+                            or old_report.get("mp4_sha256") != source_hash(old_path)
+                            or focus is not None and old_report.get("overlay_qa") is None):
+                        version = previous.get("version", 1) + 1 if previous else 2
+                        stem = re.sub(r"-v\d+$", "", old_path.stem) if previous and version > 2 else old_path.stem
+                        while (self.output / f"{stem}-v{version}.mp4").exists():
+                            version += 1
+                        filename = f"{stem}-v{version}.mp4"
             else:
                 suffix = re.sub(r"[^\w-]+", "-", clip["title"].lower(), flags=re.UNICODE).strip("-")[:48]
                 filename = f"{n:02d}-{suffix or clip['id'][:8]}.mp4"
@@ -2045,8 +2084,8 @@ class Job:
             else:
                 files.append(filename)
         if failures:
-            if files and data.get("dubbing", True) and not data.get("manual_mode"):
-                self.update(status="review", progress=None, files=files,
+            if incremental and (files or current_files()) and (appearance_only or data.get("dubbing", True) and not data.get("manual_mode")):
+                self.update(status="review", progress=None, files=current_files(),
                             error="Экспортированы готовые клипы. Остальные требуют проверки.")
                 return
             raise media.EditError("Некоторые клипы не прошли экспорт. Готовые MP4 сохранены.")
@@ -2057,7 +2096,7 @@ class Job:
                 staging.rmdir()
         else:
             staging.rename(self.output)
-        self.update(status="done", files=files, output=str(self.output), progress=None,
+        self.update(status="done", files=current_files() if incremental else files, output=str(self.output), progress=None,
                     **({"manual_failures": []} if incremental else {}))
 
 
@@ -2340,7 +2379,7 @@ class Jobs:
     def _run(job: Job, action: str, after_load=None) -> None:
         try:
             operations = {"analyze": job.analyze, "manual-asr": job.manual_asr, "script": job.script,
-                          "preview": job.preview, "restyle": job.restyle, "export": job.export,
+                          "preview": job.preview, "restyle": job.restyle, "rebuild": job.rebuild, "export": job.export,
                           "asr-retry": job.retry_asr_interval}
             if action == "automatic":
                 from .automation import run
