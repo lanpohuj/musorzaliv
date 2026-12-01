@@ -866,6 +866,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 row = parts.get(request.story_id)
                 if row is None:
                     raise media.EditError("Часть уже изменилась. Обновите карту.")
+                if row.get("decision") == "rejected":
+                    raise media.EditError("История отклонена. Одобрите её, чтобы вернуть в подборку.")
                 if (row.get("narrative", {}).get("status") == "NEEDS_REVIEW" and row.get("decision") != "approved"
                         and not request.confirm_unverified):
                     raise media.EditError("История требует проверки. Одобрите границы или подтвердите добавление черновика.")
@@ -923,6 +925,11 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     clips[index] = {**as_clip(part), "id": clip["id"], "selected": clip["selected"]}
                 elif request.action == "reject" and request.story_id == sid:
                     clips[index] = {**clip, "selected": False}
+                elif request.action == "approve" and request.story_id == sid:
+                    clips[index] = {**clip, "selected": True}
+            if request.action == "approve" and not any(
+                    clip.get("story_id") == request.story_id for clip in clips):
+                clips.append(as_clip(new_parts[request.story_id]))
             profile.merge_all(events)
             return job.update(story_map=updated, clips=clips, status="review" if clips != state["clips"] else state["status"])
 

@@ -129,12 +129,25 @@ class FullStoryIntegrationTests(unittest.TestCase):
                 approve = submit(action="approve", revision=1, story_id=sid)
                 queued = submit(action="queue", revision=2, story_id=sid)
                 self.assertEqual(approve["story_map"]["parts"][0]["decision"], "approved")
+                self.assertEqual(len(approve["clips"]), 1)
+                clip = approve["clips"][0]
+                self.assertEqual((clip["start"], clip["end"], clip["selected"]), (0, 2, True))
+                self.assertEqual(queued["clips"][0]["id"], clip["id"])
                 self.assertEqual(len(queued["clips"]), 1)
                 self.assertFalse(queued["clips"][0]["ad_enabled"])
                 self.assertEqual(client.get(prefix).json()["feedback"][sid]["vote"], "like")
                 self.assertEqual(jobs.get(job.id).read()["story_map"]["revision"], 2)
                 stale = client.post(prefix+"/story-map", headers=headers, json=dict(action="reject", revision=1, story_id=sid))
                 self.assertEqual(stale.status_code, 400)
+                rejected = submit(action="reject", revision=2, story_id=sid)
+                self.assertFalse(rejected["clips"][0]["selected"])
+                self.assertEqual(rejected["story_map"]["parts"][0]["decision"], "rejected")
+                blocked = client.post(prefix+"/story-map", headers=headers,
+                    json=dict(action="queue", revision=3, story_id=sid, confirm_unverified=True))
+                self.assertEqual(blocked.status_code, 400)
+                reapproved = submit(action="approve", revision=3, story_id=sid)
+                self.assertEqual(reapproved["clips"][0]["id"], clip["id"])
+                self.assertTrue(reapproved["clips"][0]["selected"])
                 self.assertEqual(client.get(prefix+"/source-window?index=0").status_code, 200)
 
     def test_weak_visual_response_cannot_become_a_recommendation(self):

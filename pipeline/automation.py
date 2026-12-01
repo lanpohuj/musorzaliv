@@ -148,11 +148,21 @@ def run(job):
             state = job.read()
             if state.get("analysis_mode") == "stories" and not state.get("manual_mode"):
                 parts = state["story_map"]["parts"]
-                clips = [story_clip(state, row) for row in parts if row["category"] == "recommended"
-                         and row.get("narrative", {}).get("status") == "VERIFIED"]
+                saved = {clip["story_id"]: clip for clip in state["clips"] if clip.get("story_id")}
+                clips = []
                 from .twitch_editor import stable_id
-                for clip in clips:
-                    clip["id"] = stable_id(["automatic-story", clip["story_id"], clip["start"], clip["end"]])
+                for row in parts:
+                    decision = row.get("decision")
+                    if decision == "rejected" or (decision != "approved" and not (
+                            row["category"] == "recommended" and row.get("narrative", {}).get("status") == "VERIFIED")):
+                        continue
+                    old = saved.get(row["story_id"])
+                    if old and (old["start"], old["end"]) == (row["start"], row["end"]):
+                        clips.append(dict(old, selected=True) if decision == "approved" else old)
+                    else:
+                        clip = story_clip(state, row)
+                        clip["id"] = stable_id(["automatic-story", clip["story_id"], clip["start"], clip["end"]])
+                        clips.append(clip)
                 worker.update(clips=clips)
             worker.update(auto_stage="script")
         blocked = None

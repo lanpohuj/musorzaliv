@@ -988,7 +988,6 @@ function candidateLibrary() {
 
 function storyTimeline(storyMap) {
   const editable = ["review", "scripted", "preview", "done"].includes(state.job.status);
-  const queued = new Set(state.draft.map(clip => clip.story_id));
   const time = value => Number(value.toFixed(3)) + " с";
   const categories = {recommended: "Рекомендован AI", potential: "Возможный сюжет",
     transition: "Переход", advertising: "Реклама", intro: "Заставка", repeat: "Повтор",
@@ -1116,10 +1115,6 @@ function storyTimeline(storyMap) {
         () => edit("split", row, {at: point.at})));
       for (const point of row.end_alternatives || []) controls.append(button("Альтернативный конец · " + time(point.at),
         () => edit("bounds", row, {start: row.start, end: point.at})));
-      if (!queued.has(row.story_id)) controls.append(button(needsReview ? "Добавить черновик с предупреждением" : "Добавить в экспорт",
-        () => needsReview ? confirmAnalysis("Добавить черновик", () => edit("queue", row, {confirm_unverified: true}),
-          "Завершённость этой части не подтверждена. Проверьте начало, вывод и соседние фрагменты перед публикацией.")
-          : edit("queue", row), "primary"));
       item.append(controls);
     }
     panel.append(item);
