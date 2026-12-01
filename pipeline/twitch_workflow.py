@@ -38,6 +38,7 @@ CLIP_ID = re.compile(r"[a-f0-9]{20}")
 
 BUSY = {
     "automatic": "automating",
+    "prepare": "automating",
     "load": "loading",
     "analyze": "analyzing",
     "manual-asr": "transcribing",
@@ -50,6 +51,7 @@ BUSY = {
 }
 NEXT = {
     "automatic": {"source_ready", "review", "failed", "paused"},
+    "prepare": {"review", "scripted", "preview", "done", "failed", "paused"},
     "load": {"created"},
     "analyze": {"source_ready"},
     "manual-asr": {"review"},
@@ -1304,6 +1306,9 @@ class Job:
         clips = data["clips"]
         focus = data.get("translation_focus")
         selected = [clip for clip in clips if (clip["id"] == focus if focus else clip["selected"])]
+        if data.get("prepare_focus_ids") is not None:
+            selected = [clip for clip in selected if clip["id"] in data["prepare_focus_ids"]
+                        and (not clip.get("scripted") or clip.get("translation_status") == coverage.NEEDS_REVIEW)]
         if not data.get("dubbing", True):
             raise media.EditError("Включите русский дубляж, чтобы подготовить перевод.")
         model = None
@@ -2310,6 +2315,7 @@ class Jobs:
             return self.start(job, "automatic", river_confirmation=river_confirmation,
                                  changes=dict(automatic_mode=mode, dubbing=dubbing,
                                               auto_stage=state.get("auto_stage") or initial_stage,
+                                              prepare_focus_ids=None,
                                               budget_usd=budget_usd, start_when_ready=False,
                                               voices=voices or dict(streamer=None, guest=None),
                                               story_visual=mode == "stories"))
@@ -2351,7 +2357,7 @@ class Jobs:
                     raise RiverUncertain(pending)
                 changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
                 job.pause_marker.unlink(missing_ok=True)
-            if action in {"automatic", "script"} or (state.get("manual_mode") and action == "preview"):
+            if action in {"automatic", "prepare", "script"} or (state.get("manual_mode") and action == "preview"):
                 pending = state.get("river_uncertain")
                 if pending and pending["token"] != river_confirmation:
                     raise RiverUncertain(pending)
@@ -2381,7 +2387,7 @@ class Jobs:
             operations = {"analyze": job.analyze, "manual-asr": job.manual_asr, "script": job.script,
                           "preview": job.preview, "restyle": job.restyle, "rebuild": job.rebuild, "export": job.export,
                           "asr-retry": job.retry_asr_interval}
-            if action == "automatic":
+            if action in {"automatic", "prepare"}:
                 from .automation import run
                 run(job)
             elif action in {"load", "auto-ready"}:

@@ -82,6 +82,8 @@ def preview_selected(worker):
     state = worker.read()
     blocked = None
     for clip in state["clips"]:
+        if state.get("prepare_focus_ids") is not None and clip["id"] not in state["prepare_focus_ids"]:
+            continue
         if state.get("auto_retry_clip") and clip["id"] != state["auto_retry_clip"]:
             continue
         if not clip["selected"] or state.get("dubbing") and not clip.get("scripted"):
@@ -109,7 +111,9 @@ def publish_ready(worker):
     from .twitch_media import EditError
 
     state = worker.read()
+    focus = state.get("prepare_focus_ids")
     ready_ids = [c["id"] for c in state["clips"] if c["selected"] and worker.exportable_preview(state, c)
+                 and (focus is None or c["id"] in focus)
                  and not c.get("dub_gaps") and not c.get("manual_error")]
     if not ready_ids:
         return state, {}
@@ -140,7 +144,9 @@ def run(job):
 
     worker = Worker(job.folder, job.output.parent)
     state = job.read()
-    scope = active_budget.set(Budget(job.folder, state["budget_usd"]))
+    focus = state.get("prepare_focus_ids")
+    scope = active_budget.set(Budget(job.folder, state.get("budget_usd") if focus is None
+                                    else state.get("prepare_budget_limit")))
     try:
         if state["auto_stage"] == "analysis":
             if not state.get("manual_mode"):
@@ -181,14 +187,15 @@ def run(job):
             if blocked is None:
                 worker.update(auto_stage="export")
         state, exported = publish_ready(worker)
-        files = list(exported.values())
+        files = list(dict.fromkeys([*(state.get("files") or []), *exported.values()])) if focus is not None else list(exported.values())
         if blocked is not None:
             job.update(status="paused", files=files, export_focus_ids=None, error=str(blocked), progress=None)
             return
-        issues = [dict(id=row["story_id"], title=row["title"], status="NEEDS_ATTENTION", reason=row["review_error"])
-                  for row in state.get("story_map", {}).get("parts", []) if row.get("review_error")]
+        issues = ([row for row in state.get("auto_issues", []) if row["id"] not in focus] if focus is not None else
+                  [dict(id=row["story_id"], title=row["title"], status="NEEDS_ATTENTION", reason=row["review_error"])
+                   for row in state.get("story_map", {}).get("parts", []) if row.get("review_error")])
         for clip in state["clips"]:
-            if not clip["selected"] or clip["id"] in exported:
+            if not clip["selected"] or clip["id"] in exported or (focus is not None and clip["id"] not in focus):
                 continue
             gaps = clip.get("dub_gaps")
             reason = clip.get("manual_error") or (f"Разрыв озвучки в интервалах {gaps}" if gaps
@@ -199,7 +206,7 @@ def run(job):
         if not files and not issues:
             notice = "Не найдено эпизодов, прошедших редакционную проверку."
         job.update(status="review" if issues else "done", auto_stage="finished", export_focus_ids=None, auto_retry_clip=None,
-                   auto_issues=issues, files=files, error=notice, progress=None)
+                   auto_issues=issues, files=files, error=notice, progress=None, prepare_focus_ids=None)
     except BudgetExceeded as error:
         job.update(status="paused", error=str(error), progress=None)
     finally:

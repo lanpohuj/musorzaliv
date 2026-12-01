@@ -119,7 +119,7 @@ class Action(BaseModel):
     title_settings: TitleSettings | None = None
     dubbing: bool | None = None
     budget_usd: FiniteFloat | None = Field(default=None, ge=0)
-    action: Literal["automatic", "load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "rebuild", "story-local", "asr-retry"]
+    action: Literal["automatic", "prepare", "load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "rebuild", "story-local", "asr-retry"]
     voices: Voices | None = None
     confirm_manual_cost: bool = False
     river_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -130,6 +130,7 @@ class Action(BaseModel):
     translation_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
     preview_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
     restyle_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
+    prepare_clip_ids: list[str] | None = Field(default=None, max_length=512)
 
 
 class AppearanceEdit(BaseModel):
@@ -988,7 +989,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 raise media.EditError("Клип недоступен.")
             clip.update(preview_key=None, manual_error=None)
             return manager.start(job, "automatic", changes=dict(
-                clips=state["clips"], auto_retry_clip=clip_id, auto_stage="script" if state.get("dubbing") else "preview"))
+                clips=state["clips"], auto_retry_clip=clip_id, prepare_focus_ids=None,
+                auto_stage="script" if state.get("dubbing") else "preview"))
 
     @app.post("/api/jobs/{job_id}/action", dependencies=write)
     def act(job_id: str, options: Action):
@@ -1002,6 +1004,29 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 limit = options.budget_usd if "budget_usd" in options.model_fields_set else state.get("budget_usd")
                 return manager.start_automatic(job, dubbing=options.dubbing, budget_usd=limit,
                                                river_confirmation=options.river_confirmation)
+            if action == "prepare":
+                from .automation import Budget
+                from .river_analysis_state import positive_env
+
+                if not state.get("source") or not job.source.is_file() or not state.get("source_info"):
+                    raise media.EditError("Исходное видео недоступно.")
+                selected = {clip["id"]: clip for clip in state["clips"] if clip["selected"]}
+                requested = set(options.prepare_clip_ids) if options.prepare_clip_ids is not None else set(selected)
+                if requested - selected.keys():
+                    raise media.EditError("Сначала добавьте эти клипы в подборку.")
+                published = {row.get("clip_id") for row in export_rows(job, state)}
+                ids = [cid for cid, clip in selected.items() if cid in requested and cid not in published
+                       and not job.prepared_media(state, clip)]
+                if not ids:
+                    raise media.EditError("У выбранных клипов есть дорожки. Для них доступна пересборка оформления.")
+                accumulated = sum(row["usd"] for row in Budget(job.folder, None).entries().values())
+                cap = accumulated + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD", .30)
+                if state.get("budget_usd") is not None:
+                    cap = min(cap, state["budget_usd"])
+                return manager.start(job, action, river_confirmation=options.river_confirmation,
+                                     changes=dict(prepare_focus_ids=ids, prepare_budget_limit=cap,
+                                                  auto_stage="script", auto_retry_clip=None,
+                                                  translation_focus=None, preview_focus=None))
             if action == "pause":
                 return manager.pause_analysis(job)
             if action == "asr-retry":

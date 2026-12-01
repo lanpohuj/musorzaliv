@@ -654,3 +654,18 @@ class LocalModelReuseTests(unittest.TestCase):
         self.assertEqual(russian_fish_text("Окей, Vexys."), "Окей, Вексис.")
         self.assertTrue(same_unsubtitled_speech("Окей, Vexys.", "Окей, Вексис."))
         self.assertFalse(same_unsubtitled_speech("Окей, Vexys.", "Окей, в Эксесс."))
+
+
+class ScopedPreparationTests(unittest.TestCase):
+    def test_pending_selection_does_not_preview_prepared_neighbors(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from pipeline import automation
+
+        state = {"clips":[{"id":"ready", "selected":True}, {"id":"new", "selected":True}],
+                 "prepare_focus_ids":["new"], "dubbing":False}
+        worker = SimpleNamespace(read=lambda: state, exportable_preview=Mock(return_value=False),
+                                 update=Mock(), preview=Mock())
+        automation.preview_selected(worker)
+        worker.update.assert_called_once_with(preview_focus="new")
+        worker.preview.assert_called_once()
