@@ -1,6 +1,7 @@
 "use strict";
 
-const workspace = { jobId: null, clipId: null, tab: "clips", cards: "", nav: "", editor: null, request: null };
+const workspace = { jobId: null, clipId: null, tab: "clips", cards: "", nav: "", editor: null, request: null,
+  drafts: new Map() };
 
 function studioAction(action, fields = {}) {
   return json(route("/action"), {method: "POST", json: {action, ...fields}});
@@ -131,15 +132,22 @@ function renderStudioNav() {
   const signature = JSON.stringify([workspace.clipId, clips.map(c => [c.id,c.selected,c.title,c.overlay_title?.text])]);
   if (workspace.nav === signature) return;
   workspace.nav = signature;
-  $("workspace-clip-nav").replaceChildren(...clips.map(clip => {
-    const item = element("button", {type:"button", className:"job"}, [
-      element("strong", {textContent:clip.overlay_title?.text || clip.title}),
-      element("small", {textContent:studioRanges(clip)}),
-    ]);
+  const root = $("workspace-clip-nav");
+  const entries = new Map(Array.from(root.children, item => [item.dataset.editorClip,item]));
+  for (const [index,clip] of clips.entries()) {
+    let item = entries.get(clip.id);
+    if (!item) {
+      item = element("button", {type:"button", className:"job"}, [element("strong"), element("small")]);
+      item.dataset.editorClip = clip.id;
+      item.addEventListener("click", () => studioOpenClip(clip.id));
+    }
+    entries.delete(clip.id);
     item.setAttribute("aria-current", String(clip.id === workspace.clipId));
-    item.addEventListener("click", () => studioOpenClip(clip.id));
-    return item;
-  }));
+    item.firstChild.textContent = clip.overlay_title?.text || clip.title;
+    item.lastChild.textContent = studioRanges(clip);
+    if (root.children[index] !== item) root.insertBefore(item, root.children[index] || null);
+  }
+  for (const item of entries.values()) item.remove();
 }
 
 function renderWorkspace(job) {
@@ -206,8 +214,8 @@ function disposeStudioEditor() {
 
 function showStudioEditor() {
   const clip = state.job.clips.find(c => c.id === workspace.clipId);
-  if (workspace.editor?.clipId === clip?.id) {
-    workspace.editor?.refresh(clip);
+  if (workspace.editor && workspace.editor.clipId === clip?.id) {
+    workspace.editor.refresh(clip);
     return;
   }
   disposeStudioEditor();
@@ -226,9 +234,11 @@ function showStudioEditor() {
 
 function studioEditor(clip, presets) {
   let current = clip;
+  const draftKey = state.id + ":" + clip.id;
+  const draft = workspace.drafts.get(draftKey);
   let values, original, timer, request, frameUrl, sampleUrl, point = 0;
   let rangeStart = null, rangeEnd = null;
-  let openAdvanced = false;
+  let openAdvanced = Boolean(draft?.advanced);
   const video = element("video", {controls:true, preload:"metadata", playsInline:true, poster:studioThumb(clip.id)});
   video.setAttribute("aria-label", "Вертикальный предпросмотр");
   const image = element("img", {hidden:true, alt:"Кадр оформления FFmpeg"});
@@ -277,6 +287,8 @@ function studioEditor(clip, presets) {
     if (video.getAttribute("src") === url) return;
     rangeStart = from;
     rangeEnd = until;
+    if (from === null) video.removeAttribute("poster");
+    else video.poster = studioThumb(clip.id);
     video.src = url;
   }
 
@@ -409,7 +421,7 @@ function studioEditor(clip, presets) {
     restore.disabled = busy || !current.previous_style;
     inherit.disabled = busy;
     personal.disabled = busy;
-    if (!wasDirty && !sampleUrl && image.hidden) savedVideo();
+    if (!busy && !wasDirty && !sampleUrl && image.hidden) savedVideo();
   }
 
   preset.addEventListener("change", () => {
@@ -435,16 +447,35 @@ function studioEditor(clip, presets) {
   $("workspace-stage").append(element("div", {className:"workspace-player"}, [video,image]),
     seek, element("div", {className:"workspace-frame-actions"}, [
       ...[0,25,50,75,100].map(value => button(value+"%", () => { point=value; schedule(0); })),
-      button("Видео", () => { clearTimeout(timer); request?.abort(); savedVideo(); }), sample,
+      button("Видео", () => {
+        clearTimeout(timer);
+        request?.abort();
+        savedVideo();
+        if (sampleUrl) URL.revokeObjectURL(sampleUrl);
+        sampleUrl = null;
+      }), sample,
     ]), status);
   $("workspace-style").append(field("Пресет оформления",preset), field("Текст заголовка",title),
     mainFields, field("Применить к",scope), element("div", {className:"workspace-save"}, [save,build,cancel]), settings,
     element("details", {className:"workspace-more"}, [element("summary", {textContent:"Сброс и свои пресеты"}),
       restore, inherit, field("Свой пресет",custom), personal]));
   resetValues();
+  if (draft) {
+    scope.value = draft.scope;
+    if (draft.original === original && draft.values) {
+      values = draft.values;
+      title.value = draft.title;
+      fillPresets(draft.preset);
+      styleFields();
+      schedule();
+    }
+  }
   savedVideo();
   refresh(clip);
   return {clipId:clip.id, refresh, dispose() {
+    const dirty = original !== JSON.stringify([values, title.value]);
+    workspace.drafts.set(draftKey, {original, values:dirty ? values : null, title:title.value,
+      preset:preset.value, advanced:settings.open, scope:scope.value});
     clearTimeout(timer);
     request?.abort();
     video.pause();

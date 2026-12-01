@@ -2152,6 +2152,8 @@ class Jobs:
             if state and (include_pending or not state.get("live_pending") or state["status"] == "failed"):
                 created = state.get("created_at") or getattr(folder_info, "st_birthtime", folder_info.st_mtime)
                 summary = {field: state.get(field) for field in ("id", "label", "status")}
+                if state.get("source_title"):
+                    summary["source_title"] = state["source_title"]
                 summary.update(created_at=created, clip_count=len(state.get("files") or []),
                                auto_finished=state.get("auto_stage") == "finished",
                                auto_issues=bool(state.get("auto_issues")))

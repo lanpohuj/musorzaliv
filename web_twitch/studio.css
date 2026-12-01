@@ -217,3 +217,9 @@ body:has(#workspace:not([hidden])) #services { visibility: hidden; }
   #workspace-style { padding: 7px; max-height: none; }
   .workspace-fields { grid-template-columns: 1fr; }
 }
+
+#history-search { margin-bottom: 8px; font-size: .83rem; }
+@media (min-width: 781px) {
+  .sidebar { height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+  .sidebar nav { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; align-content: start; }
+}

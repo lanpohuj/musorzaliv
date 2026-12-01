@@ -93,8 +93,12 @@ async function catalogStatus() {
 
 function renderJobs() {
   const root = $("jobs");
+  const query = $("history-search").value.trim().toLocaleLowerCase("ru");
+  const jobs = state.jobs.filter(job =>
+    [job.source_title, job.label, job.id].some(value => value?.toLocaleLowerCase("ru").includes(query)))
+    .slice().sort((a,b) => (b.created_at || 0) - (a.created_at || 0));
   const nodes = new Map(Array.from(root.children, item => [item.dataset.jobId, item]));
-  for (const [index, job] of state.jobs.entries()) {
+  for (const [index, job] of jobs.entries()) {
     let item = nodes.get(job.id);
     if (!item) {
       item = element("button", {type: "button", className: "job"}, [element("span"), element("small")]);
@@ -102,7 +106,7 @@ function renderJobs() {
       item.addEventListener("click", () => openJob(job.id));
     }
     nodes.delete(job.id);
-    const title = shortJobLabel(job.label);
+    const title = shortJobLabel(job.source_title || job.label);
     if (item.firstChild.textContent !== title) item.firstChild.textContent = title;
     const phase = job.auto_finished ? (job.auto_issues ? "Есть замечания" : "Готово")
       : phases[job.status] || job.status;
@@ -132,6 +136,7 @@ async function openJob(id) {
   localStorage.setItem("twitch-job", id || "");
   errorMessage();
   if (!id) {
+    disposeStudioEditor();
     $("start").hidden = false;
     $("project").hidden = true;
     renderJobs();
@@ -155,7 +160,7 @@ function apply(job, keepDraft = false, fromPoll = false) {
   }
   const voices = same && keepDraft ? getVoices() : job.voices || {};
   if (!same) {
-    $("advanced-editor").open = false;
+    $("advanced-editor").open = localStorage.getItem("studio-diagnostics-" + job.id) === "open";
     state.baseOrder = false;
     state.savedOnly = false;
     state.storyBest = false;
@@ -175,7 +180,7 @@ function apply(job, keepDraft = false, fromPoll = false) {
   state.job = job;
   const history = state.jobs.find(item => item.id === job.id);
   const summary = {id: job.id, label: job.label, status: job.status,
-    created_at: job.created_at || history?.created_at, clip_count: job.files?.length || 0,
+    source_title: job.source_title, created_at: job.created_at || history?.created_at, clip_count: job.files?.length || 0,
     auto_finished: job.auto_stage === "finished", auto_issues: Boolean(job.auto_issues?.length)};
   if (history) Object.assign(history, summary);
   else state.jobs.unshift(summary);
@@ -189,7 +194,7 @@ function apply(job, keepDraft = false, fromPoll = false) {
     : null;
   $("phase").textContent = (job.automatic_mode && automaticLabel) || (job.status === "analyzing" && job.analysis_mode === "stories"
     ? "Построение сюжетной карты" : phases[job.status] || job.status);
-  $("title").textContent = shortJobLabel(job.label);
+  $("title").textContent = shortJobLabel(job.source_title || job.label);
   const progress = job.progress;
   $("progress").hidden = !progress;
   if (progress) {
@@ -1652,10 +1657,15 @@ $("preferences-import").addEventListener("change", event => {
 
 catalogStatus().then(() => {
   const requested = new URLSearchParams(location.search).get("job");
-  const running = state.jobs.find(job => job.id === localStorage.getItem("twitch-job") && active.has(job.status));
+  const previous = state.jobs.find(job => job.id === localStorage.getItem("twitch-job"));
   if (requested && state.jobs.some(job => job.id === requested)) openJob(requested);
-  else if (running) openJob(running.id);
+  else if (previous) openJob(previous.id);
 }).catch((error) => errorMessage(error.message));
+
+$("history-search").addEventListener("input", renderJobs);
+$("advanced-editor").addEventListener("toggle", () => {
+  if (state.job) localStorage.setItem("studio-diagnostics-" + state.job.id, $("advanced-editor").open ? "open" : "closed");
+});
 
 let polling = false;
 setInterval(async () => {
