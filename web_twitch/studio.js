@@ -7,9 +7,9 @@ const phases = {
   created: "Подготовка", loading: "Загрузка исходника", source_ready: "Настройка задачи",
   analyzing: "Поиск моментов", review: "Отбор клипов", transcribing: "Распознавание речи", translating: "Адаптация",
   scripted: "Проверка дубляжа", preparing: "Сборка предпросмотра",
-  preview: "Предпросмотр", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван", paused: "Анализ на паузе",
+  preview: "Предпросмотр", rebuilding: "Пересборка оформления", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван", paused: "Анализ на паузе",
 };
-const active = new Set(["automating", "watching", "loading", "analyzing", "transcribing", "translating", "preparing", "exporting"]);
+const active = new Set(["automating", "watching", "loading", "analyzing", "transcribing", "translating", "preparing", "rebuilding", "exporting"]);
 const editPhases = new Set(["review", "scripted", "preview", "done"]);
 
 function element(tag, properties = {}, children = []) {
@@ -210,7 +210,7 @@ function apply(job, keepDraft = false, fromPoll = false) {
     note.textContent = [note.textContent, analysisProgress(job.story_map
       ? {...job.analysis_stats, story_parts: job.story_map.parts.length} : job.analysis_stats).replace(/^ · /, "")]
       .filter(Boolean).join(" · ");
-  note.hidden = !note.textContent;
+  note.hidden = !note.textContent || Boolean((job.clips?.length || job.story_map?.parts?.length) && !job.source_error);
   const setup = $("setup");
   setup.hidden = !job.source_info || active.has(job.status) || job.status === "done" || job.status === "failed";
   if (!setup.hidden) {
@@ -240,10 +240,12 @@ function apply(job, keepDraft = false, fromPoll = false) {
     renderActions();
   }
   renderExports(job);
+  renderWorkspace(job);
 }
 
 function renderExports(job) {
-  const rows = job.exports || (job.files || []).map(file => ({file, title: file}));
+  const rows = (job.exports || (job.files || []).map(file => ({file, title: file})))
+    .slice().sort((a,b) => Number(Boolean(b.current)) - Number(Boolean(a.current)) || (b.version || 1) - (a.version || 1));
   $("exports").hidden = !rows.length;
   const signature = JSON.stringify([job.id, rows]);
   if (state.exportsSignature === signature) return;
@@ -260,10 +262,15 @@ function renderExports(job) {
     });
     return element("li", {}, [
       element("strong", {textContent: row.title}),
-      element("small", {textContent: [Number.isFinite(row.duration) ? formatTime(row.duration) : "", "Готово"]
+      element("small", {textContent: [Number.isFinite(row.duration) ? formatTime(row.duration) : "", "Версия " + (row.version || 1),
+        row.appearance_preset || (row.appearance ? "Свой стиль" : ""),
+        row.qa_status === "passed" ? "Проверен" : "Сохранённый экспорт"]
         .filter(Boolean).join(" · ")}),
       preview,
       button("Открыть файл", () => perform(() => json(route("/open?file=" + file), {method: "POST"}))),
+      ...(row.current && row.clip_id && job.restyle_issues?.[row.clip_id] && !active.has(job.status)
+        && job.clips.some(clip => clip.id === row.clip_id && clip.selected && clip.restyle_ready)
+        ? [button("Повторить сборку", () => studioRefresh(() => studioAction("rebuild", {restyle_clip:row.clip_id})))] : []),
     ]);
   }));
 }
@@ -493,14 +500,7 @@ function renderActions() {
   }
   if (job.status === "automating") return;
   if (job.auto_stage === "finished") {
-    for (const issue of job.auto_issues || []) {
-      const reason = issue.reason.length > 150 ? issue.reason.slice(0, 147) + "…" : issue.reason;
-      panel.append(element("p", {textContent: issue.title + " · " + reason}));
-      if (job.clips.some(clip => clip.selected && clip.id === issue.id)) {
-        panel.append(button("Повторить клип", () => perform(async () =>
-          apply(await json(route("/retry-clip/" + encodeURIComponent(issue.id)), {method: "POST"})))));
-      }
-    }
+    // Details and targeted retries belong to the clip workspace.
   } else if (!job.automatic_mode && job.source_info && ["source_ready", "review", "scripted", "preview", "done"].includes(job.status)) {
     if (job.manual_mode && job.clips.some(clip => clip.selected)) {
       primary.append(button("Создать нарезки", () => perform(async () => {
@@ -1232,162 +1232,6 @@ const appearanceFields = {
   ],
 };
 
-function appearancePanel() {
-  const panel = element("details", {className: "panel appearance-panel", id: "appearance-editor",
-    open: Boolean($("appearance-editor")?.open)}, [
-    element("summary", {textContent: "Оформление видео"}),
-  ]);
-  if (!state.job.clips?.length) return panel;
-  const jobId = state.id;
-  const base = route("/appearance");
-  const notice = element("p", {className: "muted", ariaLive: "polite"});
-  const body = element("div", {className: "appearance-body"});
-  panel.append(notice, body);
-  let loaded = false;
-  async function setup() {
-    if (!panel.open || loaded) return;
-    loaded = true;
-    let presets = await json("/appearance/presets");
-    if (!panel.isConnected || jobId !== state.id) return;
-    const clips = state.job.clips;
-    let selected = clips.find(c => c.id === state.appearanceClip) || clips[0];
-    const storedStyle = () => {
-      const source = selected.appearance || state.job.appearance || {};
-      return Object.fromEntries(Object.entries(presets["TikTok Yellow Bold"]).map(([group, defaults]) =>
-        [group, {...defaults, ...(source[group] || {})}]));
-    };
-    let values = storedStyle();
-    let point = 0, timer = null, pending = null, objectUrl = null;
-    let text = element("input", {type: "text", maxLength: 90, value: selected.overlay_title?.text || ""});
-    const img = element("img", {className: "appearance-frame", alt: "Контрольный кадр FFmpeg"});
-    const fields = element("div", {className: "appearance-fields"});
-    const presetBox = element("div");
-    function schedule(delay = 280) {
-      clearTimeout(timer);
-      pending?.abort();
-      timer = setTimeout(async () => {
-        if (!panel.isConnected || !panel.open) return;
-        const job = new AbortController();
-        pending = job;
-        notice.textContent = "Обновляю кадр…";
-        try {
-          const response = await api(base + "/" + selected.id + "/frame", {method: "POST", signal: job.signal,
-            json: {appearance: values, title: text.value, position: point}});
-          const blob = await response.blob();
-          if (!panel.isConnected || job.signal.aborted) return;
-          if (objectUrl) URL.revokeObjectURL(objectUrl);
-          objectUrl = URL.createObjectURL(blob);
-          img.src = objectUrl;
-          notice.textContent = "Контрольный кадр · " + point + "%";
-        } catch (error) {
-          if (!job.signal.aborted) notice.textContent = error.message;
-        }
-      }, delay);
-    }
-    function renderingControls() {
-      const labels = {video: "Композиция", title: "Заголовок", captions: "Речевые субтитры"};
-      fields.replaceChildren(...Object.entries(appearanceFields).map(([group, definitions]) => {
-        const section = element("details", {open: group !== "captions"}, [element("summary", {textContent: labels[group]})]);
-        const row = element("div", {className: "controls-row"});
-        if (group === "video") {
-          row.append(...[["Видео по центру", 960], ["Сместить выше", 790], ["Сместить ниже", 1130]]
-            .map(([label, y]) => button(label, () => { values.video.center_y = y; renderingControls(); schedule(); })));
-        }
-        for (const [key, label, kind, max, step] of definitions) {
-          const current = values[group][key];
-          const selectField = Array.isArray(kind);
-          const type = selectField ? null : typeof kind === "number" ? "number" : kind;
-          const field = selectField ? element("select", {}, kind.map(([value, label]) =>
-            element("option", {value, textContent: label}))) : element("input", {type});
-          if (type === "number") Object.assign(field, {min: kind, max, step: step || 1});
-          if (type === "checkbox") field.checked = current;
-          else field.value = current;
-          field.addEventListener(selectField ? "change" : "input", () => {
-            if (!field.checkValidity() || type === "number" && field.value === "") return;
-            values[group][key] = type === "number" ? field.valueAsNumber : type === "checkbox" ? field.checked : field.value;
-            schedule();
-          });
-          row.append(element("label", {}, [label, field]));
-        }
-        section.append(row);
-        return section;
-      }));
-    }
-    function presetsUI() {
-      presetBox.replaceChildren(select("Пресет", [["Custom", "Custom"], ...Object.keys(presets).map(name => [name, name])],
-        "Custom", name => {
-          if (presets[name]) values = structuredClone(presets[name]);
-          renderingControls();
-          schedule(0);
-        }));
-    }
-    function save(scope) {
-      return perform(async () => {
-        pending?.abort();
-        const jsonBody = scope === "all" ? {appearance: values, all_clips: true}
-          : scope === "inherit" ? {clip_id: selected.id}
-          : {appearance: values, clip_id: selected.id, title: text.value};
-        await json(base, {method: "PUT", json: jsonBody});
-        const latest = await json(route());
-        const updated = latest.clips.find(clip => clip.id === selected.id);
-        const draft = state.draft.find(clip => clip.id === selected.id);
-        if (scope === "clip" && draft && updated) {
-          draft.overlay_title = updated.overlay_title;
-          delete draft.titleDraft;
-          draft.regenerate_title = false;
-        }
-        latest.previewDirty = true;
-        apply(latest, true);
-      });
-    }
-    const presetName = element("input", {type: "text", maxLength: 70, placeholder: "Название пресета"});
-    const options = element("div", {}, [
-      select("Клип для контроля", clips.map((clip, i) => [clip.id, (i+1) + " · " + clip.title]), selected.id, id => {
-        selected = clips.find(c => c.id === id);
-        state.appearanceClip = id;
-        text.value = selected.overlay_title?.text || "";
-        values = storedStyle();
-        presetsUI();
-        renderingControls();
-        schedule(0);
-      }),
-      element("label", {}, ["Текст заголовка", text]), presetBox, fields,
-      element("div", {className: "controls-row"}, [
-        button("Применить ко всем клипам", () => save("all")),
-        button("Сохранить для этого клипа", () => save("clip")),
-        button("Использовать оформление задачи", () => save("inherit")),
-      ]),
-      element("div", {className: "controls-row"}, [element("label", {}, ["Свой пресет", presetName]),
-        button("Сохранить пресет", () => perform(async () => {
-          presets = await json("/appearance/presets", {method: "PUT", json: {name: presetName.value, appearance: values}});
-          presetsUI();
-          notice.textContent = "Пресет сохранён";
-        }))]),
-    ]);
-    text.addEventListener("input", () => schedule());
-    const preview = element("div", {className: "appearance-preview"}, [
-      element("div", {className: "controls-row"}, [0, 25, 50, 75, 100].map(value =>
-        button(value + "%", () => { point = value; schedule(0); }))), img,
-    ]);
-    body.append(options, preview);
-    presetsUI();
-    renderingControls();
-    schedule(0);
-    panel.addEventListener("toggle", () => {
-      if (panel.open) schedule(0);
-      else {
-        pending?.abort();
-        if (objectUrl) URL.revokeObjectURL(objectUrl);
-        objectUrl = null;
-      }
-    });
-  }
-  const initialize = () => setup().catch(error => { loaded = false; notice.textContent = error.message; });
-  panel.addEventListener("toggle", initialize);
-  if (panel.open) queueMicrotask(initialize);
-  return panel;
-}
-
 function translationReview(clip) {
   const status = {equivalent: "Смысл подтверждён проверкой", human_verified: "Сверено вручную",
     suspected: "Замечание проверки", pending_review: "Ожидает сверки", missing: "Нет русского текста", ready: "Время задано",
@@ -1464,7 +1308,7 @@ function renderClips() {
       : "Для этой подборки получилось то же расположение, что и в базовом порядке."}));
   const library = state.job.story_map ? storyTimeline(state.job.story_map) : candidateLibrary();
   const mapReview = state.job.story_map?.asr_summary;
-  const sections = [appearancePanel(), controls, sourceEditor(),
+  const sections = [controls, sourceEditor(),
     ...(mapReview ? [speechReview(mapReview, state.job.story_map.asr_intervals || [])] : []),
     ...(state.job.manual_mode ? [] : [library]),
     element("h3", {textContent: "Подборка для экспорта"})];

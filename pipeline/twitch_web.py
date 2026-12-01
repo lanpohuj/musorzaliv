@@ -333,6 +333,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     live = LiveSessions(manager)
     token = secrets.token_urlsafe(24)
     frame_slots = BoundedSemaphore(2)
+    thumbnail_slots = BoundedSemaphore(2)
     preset_file = manager.root / "appearance-presets.json"
 
     @asynccontextmanager
@@ -1338,6 +1339,25 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         if not path.is_file():
             raise HTTPException(404)
         return FileResponse(path, media_type="image/jpeg")
+
+    @app.get("/api/jobs/{job_id}/thumbnail/{item_id}")
+    def clip_thumbnail(job_id: str, item_id: str):
+        job = manager.get(job_id)
+        state = job.read()
+        items = [*state["clips"], *(state.get("story_map") or {}).get("parts", [])]
+        item = next((row for row in items if (row.get("id") or row.get("story_id")) == item_id), None)
+        if not CLIP_ID.fullmatch(item_id) or item is None or not state.get("source") or not job.source.is_file():
+            raise HTTPException(404)
+        identity = editor.stable_id([source_hash(job.source), item["start"], item["end"]])
+        target = job.folder / f"thumb-{identity}.jpg"
+        with thumbnail_slots:
+            if not target.is_file():
+                with TemporaryDirectory(dir=job.folder, prefix="thumbnail-") as directory:
+                    draft = Path(directory) / "frame.jpg"
+                    at = item["start"] + min(4, (item["end"] - item["start"]) / 2)
+                    media.still(job.source, at, draft)
+                    draft.replace(target)
+        return FileResponse(target, media_type="image/jpeg")
 
     @app.get("/api/jobs/{job_id}/media/{clip_id}/{kind}")
     def clip_media(job_id: str, clip_id: str, kind: Literal["reference", "preview"], v: str | None = None):
