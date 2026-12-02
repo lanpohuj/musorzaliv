@@ -144,6 +144,7 @@ def publish_ready(worker):
 def run(job):
     """Each checkpoint advances only after the preceding operation persisted its artifacts."""
     from .twitch_workflow import Job
+    from .twitch_editor import assemble_dub_verification
 
     class Worker(Job):
         def update(self, **changes):
@@ -154,6 +155,7 @@ def run(job):
     worker = Worker(job.folder, job.output.parent)
     state = job.read()
     focus = state.get("prepare_focus_ids")
+    verification = assemble_dub_verification.set(bool(state.get("studio_finalize")))
     scope = active_budget.set(Budget(job.folder, state.get("budget_usd") if focus is None
                                     else state.get("prepare_budget_limit")))
     try:
@@ -253,3 +255,4 @@ def run(job):
         job.update(status="paused", error=str(error), progress=None)
     finally:
         active_budget.reset(scope)
+        assemble_dub_verification.reset(verification)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from datetime import date
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -1313,6 +1314,17 @@ def _audio_only_anchors(heard):
     return segments
 
 
+assemble_dub_verification = ContextVar("assemble_dub_verification", default=False)
+
+
+@lru_cache(maxsize=1)
+def cached_dub_verifier():
+    from huggingface_hub import try_to_load_from_cache
+
+    model = try_to_load_from_cache("dropbox-dash/faster-whisper-large-v3-turbo", "model.bin")
+    return str(Path(model).parent) if isinstance(model, str) and Path(model).is_file() else None
+
+
 def verified_dub_words(target, turn, duration, speech, build_captions):
     def validate(heard, provenance):
         if not build_captions:
@@ -1322,7 +1334,7 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
     try:
         return validate(speech.read(target, "ru", vad_filter=False), None)
     except DubVerificationError:
-        path = dub_verifier_path()
+        path = dub_verifier_path() or (cached_dub_verifier() if assemble_dub_verification.get() else None)
         if not path:
             raise
         verifier = _dub_verifier(path)

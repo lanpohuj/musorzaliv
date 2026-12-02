@@ -130,6 +130,11 @@ def same_unsubtitled_speech(expected, actual):
         text = re.sub(r"№\s*(?=\d)", "номер ", text.casefold().replace("ё", "е"))
         text = re.sub(r"\b(гта|gta)([1-6])\b", r"\1 \2", text)
         text = re.sub(r"\b3[- ](?:й|ей)(?=\s+главы\b)", "третьей", text)
+        # Fixed contextual forms observed when verifying game dialogue with local ASR.
+        text = re.sub(r"(?<=деньгах и )добычи\b", "добыче", text)
+        text = re.sub(r"\bкомандарау\b", "команда рау", text)
+        text = re.sub(r"\b(?:бак|баг) ми(?= будет напоминать\b)", "бак ми", text)
+        text = re.sub(r"\bстои(?= у бронированных\b)", "стой", text)
         # Whisper split Yasmani before "даже подскажет" in an otherwise matching take.
         text = re.sub(r"\bясма не(?= даже подскажет\b)", "ясмани", text)
         text = re.sub(r"^и так(?=\s+это\b|,\s+когда\b)", "итак", text)

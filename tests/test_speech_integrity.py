@@ -14,6 +14,17 @@ def line(at, text):
 
 
 class SpeechIntegrityTests(TestCase):
+    def test_local_dub_notation_keeps_meaning_and_preserves_numbers(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+        self.assertTrue(same_unsubtitled_speech("Команда Рау заставляет вас ограбить несколько банков Fleeca.",
+                                               "Командарау заставляет вас ограбить несколько банков флика."))
+        self.assertTrue(same_unsubtitled_speech("Не начинайте последнюю миссию 3-й главы.",
+                                               "Не начинайте последнюю миссию третьей главы."))
+        self.assertFalse(same_unsubtitled_speech("Номер девять. Стой у бронированных фургонов.",
+                                                "Номер три. Стои у бронированных фургонов."))
+        self.assertFalse(same_unsubtitled_speech("Не стой у бронированных фургонов.",
+                                                "Стои у бронированных фургонов."))
+
     def test_game_names_use_spoken_forms_without_masking_a_different_name_or_number(self):
         written = "В GTA 6 Halifax и Yasmani обсуждают Pink Growler и Randy."
         spoken = "В ГТА шесть Галифакс и Ясмани обсуждают Пинк Граулер и Рэнди."

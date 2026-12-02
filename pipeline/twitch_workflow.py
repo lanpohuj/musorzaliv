@@ -1702,11 +1702,13 @@ class Job:
                                 block.update(dub_qa_version=dub_timing.QA_VERSION, dub_qa_automatic=auto)
                         clip.update(translation_status=coverage.NEEDS_REVIEW, scripted=False, preview_key=None,
                                     dub_status=error.timing_status)
-                        raise coverage.ReviewRequired(f"«{clip['title']}», {turn['start']:.2f} с. {error}") from error
-                    if not trace:
+                        if not data.get("studio_finalize"):
+                            raise coverage.ReviewRequired(f"«{clip['title']}», {turn['start']:.2f} с. {error}") from error
+                    if not trace and not data.get("studio_finalize"):
                         raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
                     clip.setdefault("tts_issues", []).append(dict(index=i, source_s=round(clip["start"]+turn["start"], 3),
-                        expected=turn["russian"], recognized=error.recognized, message=str(error)))
+                        expected=turn["russian"], recognized=error.recognized, message=str(error),
+                        semantic_ids=turn.get("semantic_ids") or [turn.get("translation_id")]))
                     self.update(clips=clips)
                     continue
                 except media.EditError as error:
