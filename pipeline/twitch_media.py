@@ -644,6 +644,12 @@ def _fit_stream(graph: list[str], source: str, output: str, width: int, height: 
     background_zoom = video.get("background_zoom", 1)
     background_w = math.ceil(small_w * background_zoom / 2) * 2
     background_h = math.ceil(small_h * background_zoom / 2) * 2
+    offset_x = video.get("background_offset_x", 0) * small_w / 1080
+    offset_y = video.get("background_offset_y", 0) * small_h / 1920
+    background_crop = f"crop={small_w}:{small_h}"
+    if offset_x or offset_y:
+        background_crop += (f":'max(0,min(iw-ow,(iw-ow)/2-({offset_x})))'"
+                            f":'max(0,min(ih-oh,(ih-oh)/2-({offset_y})))'")
     if not explicit:
         foreground = (f"scale={sharp_w}:{sharp_h}:force_original_aspect_ratio=decrease:"
                       "force_divisible_by=2,setsar=1")
@@ -651,7 +657,7 @@ def _fit_stream(graph: list[str], source: str, output: str, width: int, height: 
     graph.extend([
         f"[{source}]split=2[{output}soft][{output}sharp]",
         f"[{output}soft]scale={background_w}:{background_h}:force_original_aspect_ratio=increase,"
-        f"crop={small_w}:{small_h}{blur},eq=brightness={video['background']}:saturation=0.8,"
+        f"{background_crop}{blur},eq=brightness={video['background']}:saturation=0.8,"
         f"scale={width}:{height},setsar=1[{output}background]",
         f"[{output}sharp]{foreground}[{output}foreground]",
         f"[{output}background][{output}foreground]overlay={origin}[{output}]",

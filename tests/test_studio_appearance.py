@@ -27,9 +27,10 @@ class StudioAppearanceTests(unittest.TestCase):
             media.ffmpeg("-f", "lavfi", "-i", "color=blue:size=640x360:rate=30:duration=1",
                          "-vf", "drawbox=x=0:y=0:w=640:h=90:color=red:t=fill", str(source))
             views = []
-            for zoom, brightness in ((1, -.16), (1.5, -.16), (1.5, .1)):
+            for zoom, brightness, offset in ((1, -.16, 0), (1.5, -.16, 0), (1.5, .1, 0), (1.5, -.16, 220)):
                 appearance = Appearance(video=Video(fit="classic", framing="crop", zoom=1.25,
-                                                    background_zoom=zoom, background=brightness)).model_dump()
+                                                    background_zoom=zoom, background=brightness,
+                                                    background_offset_y=offset)).model_dump()
                 target = root/"frame.png"
                 media.render(source, dict(start=0, end=1), False, root, target, preview=True,
                              frame_at=.5, appearance=appearance)
@@ -41,6 +42,8 @@ class StudioAppearanceTests(unittest.TestCase):
             self.assertEqual(views[0].crop(foreground).tobytes(), views[1].crop(foreground).tobytes())
             self.assertNotEqual(views[0].getpixel((270, 208)), views[1].getpixel((270, 208)))
             self.assertGreater(sum(views[2].getpixel((270, 208))), sum(views[1].getpixel((270, 208))))
+            self.assertEqual(views[1].crop(foreground).tobytes(), views[3].crop(foreground).tobytes())
+            self.assertNotEqual(views[1].getpixel((270, 208)), views[3].getpixel((270, 208)))
 
     def test_explicit_crop_enlarges_the_source_even_in_title_only(self):
         from pipeline.studio_appearance import Appearance, Video

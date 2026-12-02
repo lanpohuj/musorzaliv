@@ -319,10 +319,11 @@ function studioEditor(clip, presets) {
   gameTool.textContent = "Видео";
   gameTool.setAttribute("aria-label","Режим перемещения видео");
   const panTool = button("Сдвинуть внутри кадра", () => selectTool("pan"));
+  const backgroundTool = button("Фон", () => selectTool("background"));
   const zoom = element("select", {}, [new Option("100%", "1"), new Option("85%", ".85"), new Option("70%", ".7")]);
   zoom.setAttribute("aria-label","Масштаб предпросмотра");
   zoom.addEventListener("change", () => player.style.setProperty("--view-zoom",zoom.value));
-  toolBar.append(titleTool,gameTool,panTool,guideButton,element("label",{className:"studio-view-zoom"},[
+  toolBar.append(titleTool,gameTool,panTool,backgroundTool,guideButton,element("label",{className:"studio-view-zoom"},[
     element("span",{textContent:"Масштаб предпросмотра"}),zoom
   ]));
   const audioNote = element("small", {className:"muted", textContent:"Исходный звук"});
@@ -470,6 +471,7 @@ function studioEditor(clip, presets) {
     titleTool.setAttribute("aria-pressed",String(tool === "title"));
     gameTool.setAttribute("aria-pressed",String(tool === "game"));
     panTool.setAttribute("aria-pressed",String(tool === "pan"));
+    backgroundTool.setAttribute("aria-pressed",String(tool === "background"));
     paint();
     if (tool && !boxes?.[tool === "pan" ? "game" : tool])
       status.textContent = tool === "title" ? "Покажите заголовок в этой точке шкалы." : "В этом макете положение видео фиксировано.";
@@ -486,7 +488,7 @@ function studioEditor(clip, presets) {
   }
 
   function controlValue(group,key) {
-    const fallback = {position_x:540,position_y:values.video.center_y,center_x:540};
+    const fallback = {position_x:540,position_y:values.video.center_y,center_x:540,background_offset_x:0,background_offset_y:0};
     return values[group][key] ?? (group === "video" ? fallback[key] : "");
   }
 
@@ -505,7 +507,8 @@ function studioEditor(clip, presets) {
     remember();
     drag = {tool, id:event.pointerId, left:event.clientX, top:event.clientY,
       x:box.x, y:box.y, width:box.width, height:box.height, viewport:player.getBoundingClientRect(),
-      panX:box.panX, panY:box.panY, centerX:values.video.center_x ?? 540, centerY:values.video.center_y};
+      panX:box.panX, panY:box.panY, offsetX:box.offsetX,offsetY:box.offsetY,
+      centerX:values.video.center_x ?? 540, centerY:values.video.center_y};
     clearTimeout(timer);
     generation++;
     image.hidden = true;
@@ -532,6 +535,14 @@ function studioEditor(clip, presets) {
       syncControl("video","center_x");
       syncControl("video","center_y");
       syncControl("video","position_y");
+    } else if (drag.tool === "background") {
+      for (const [key,delta,offset,margin] of [
+        ["background_offset_x",dx,drag.offsetX,drag.panX],["background_offset_y",dy,drag.offsetY,drag.panY],
+      ]) {
+        const limit = Math.min(1920,Math.floor(margin));
+        values.video[key] = Math.round(studioClamp(offset+delta,-limit,limit));
+        syncControl("video",key);
+      }
     } else {
       freeVideo();
       values.video.position_x = Math.round(studioClamp(drag.x+dx,drag.width/2,1080-drag.width/2));
@@ -747,7 +758,7 @@ function studioEditor(clip, presets) {
         "title.placement","title.timing","title.start","title.end","title.animated"],
       "Видео и вебка":["video.position_x","video.position_y","video.center_x","video.center_y","video.webcam","video.webcam_position"],
       "Субтитры":appearanceFields.captions.map(([key]) => "captions."+key),
-      "Фон":["video.blur","video.background","video.safe_area"]};
+      "Фон":["video.blur","video.background","video.background_offset_x","video.background_offset_y","video.safe_area"]};
     const buckets = Object.fromEntries(Object.keys(main).map(key => [key,[]]));
     const advanced = [];
     for (const [group, definitions] of Object.entries(appearanceFields)) {
@@ -847,6 +858,9 @@ function studioEditor(clip, presets) {
       scaleField("zoom","Масштаб игрового видео"),shortcuts);
     buckets["Видео и вебка"].push(webcamNote);
     buckets["Фон"].unshift(scaleField("background_zoom","Масштаб фона"),backgroundNote);
+    buckets["Фон"].push(button("Сбросить фон",() => changeVideo({
+      background_zoom:1,background_offset_x:0,background_offset_y:0,blur:10,background:-.16
+    })));
     const mode = element("select",{},[new Option("Как в проекте",""),new Option("Только заголовок","title_only"),
       new Option("Только субтитры","subtitles_only"),new Option("Заголовок + субтитры","subtitles_and_title")]);
     mode.value = values.overlay_mode || "";
@@ -934,7 +948,14 @@ function studioEditor(clip, presets) {
       input.closest("label").hidden = !webcam;
     }
     controls.get("backgroundNote").textContent = fullArea ? "Игровое видео закрывает весь фон."
-      : inapplicable ? "В этом макете нет размытого фонового слоя. Выберите «Классическое игровое», чтобы настроить фон." : "";
+      : inapplicable ? "В этом макете фон отсутствует. Выберите «Классическое игровое», чтобы настроить фон." : "";
+    backgroundTool.disabled = inapplicable;
+    for (const key of ["background_offset_x","background_offset_y"]) {
+      const input = controls.get("video."+key);
+      input.disabled = inapplicable;
+      input.closest("label").hidden = inapplicable;
+      syncControl("video",key);
+    }
     for (const name of ["video.blur","video.background"]) for (const suffix of ["",".slider"]) {
       const input = controls.get(name+suffix);
       input.disabled = inapplicable;

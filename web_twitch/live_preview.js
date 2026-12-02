@@ -71,8 +71,13 @@ function studioDrawBackground(ctx, media, source, video, w, h) {
   const {canvas,width,height,context,buffer} = layer;
   const zoom = video.background_zoom ?? 1;
   const zw = Math.ceil(width*zoom/2)*2, zh = Math.ceil(height*zoom/2)*2;
+  const scale = Math.max(zw/source[2],zh/source[3]);
+  const sw = source[2]*scale, sh = source[3]*scale;
+  const marginX = (sw-width)/2, marginY = (sh-height)/2;
+  const x = studioClamp((video.background_offset_x ?? 0)*width/w,-marginX,marginX);
+  const y = studioClamp((video.background_offset_y ?? 0)*height/h,-marginY,marginY);
   context.imageSmoothingQuality = "high";
-  studioDrawVideo(context, media, source, zw, zh, (width-zw)/2, (height-zh)/2, true);
+  context.drawImage(media,x-marginX,y-marginY,sw,sh);
   const image = context.getImageData(0,0,width,height);
   const {data} = image;
   const radius = Math.min(video.blur, width-1, height-1);
@@ -90,6 +95,8 @@ function studioDrawBackground(ctx, media, source, video, w, h) {
   }
   context.putImageData(image,0,0);
   ctx.drawImage(canvas,0,0,w,h);
+  return {x:w/2,y:0,width:w,height:h,panX:marginX*w/width,panY:marginY*h/height,
+    offsetX:x*w/width,offsetY:y*h/height};
 }
 
 function studioWrapTitle(ctx, text, style, width) {
@@ -145,6 +152,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   ctx.fillRect(0, 0, w, h);
   let seam = null;
   let gameBounds = null;
+  let backgroundBounds = null;
   if (cameraSpan) {
     const box = cameraSpan[2];
     const camera = [box[0]*source[2], box[1]*source[3], box[2]*source[2], box[3]*source[3]];
@@ -176,7 +184,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     } else {
       const solid = ["clean","preserve","cover"].includes(video.fit);
       if (!solid && !(explicit && video.framing === "crop" && video.crop_target === "area" && video.height === h))
-        studioDrawBackground(ctx, media, source, video, w, h);
+        backgroundBounds = studioDrawBackground(ctx, media, source, video, w, h);
       if (explicit) {
         const [sw,sh,cw,ch,cx,cy,x,y] = studioGameplayGeometry(video,source[2],source[3],w,h);
         ctx.drawImage(media,cx*source[2]/sw,cy*source[3]/sh,cw*source[2]/sw,ch*source[3]/sh,x,y,cw,ch);
@@ -228,5 +236,6 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     }
   }
   canvas.dataset.drawn = "true";
-  return {title:visible ? {x,y,width:measured,height:layout.rows.length*step} : null, game:gameBounds, safe};
+  return {title:visible ? {x,y,width:measured,height:layout.rows.length*step} : null,
+    game:gameBounds, background:backgroundBounds, safe};
 }

@@ -27,6 +27,8 @@ class Video(BaseModel):
     blur: int = Field(10, ge=0, le=24)
     background: FiniteFloat = Field(-.16, ge=-.65, le=.15)
     background_zoom: FiniteFloat = Field(1, ge=1, le=2.5)
+    background_offset_x: int = Field(0, ge=-1920, le=1920)
+    background_offset_y: int = Field(0, ge=-1920, le=1920)
     webcam: int = Field(40, ge=25, le=60)
     webcam_position: Literal["top", "bottom"] = "top"
 
@@ -107,7 +109,8 @@ def appearance_data(appearance: Appearance) -> dict:
     data = appearance.model_dump()
     video = data["video"]
     for key, default in {"framing": "layout", "crop_target": "width", "position_x": None, "position_y": None,
-                         "center_x": 540, "background_zoom": 1}.items():
+                         "center_x": 540, "background_zoom": 1, "background_offset_x": 0,
+                         "background_offset_y": 0}.items():
         if video[key] == default:
             del video[key]
     return data
