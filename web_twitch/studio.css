@@ -232,3 +232,37 @@ body:has(#workspace:not([hidden])) #services { visibility: hidden; }
 .workspace-transport { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
 .workspace-transport input { width:70px; }
 .workspace-transport .button { min-height:30px; padding:4px 7px; font-size:.75rem; }
+
+body:has(#workspace:not([hidden])) .project-head h1 { font-size:clamp(1.18rem,2.4vw,1.8rem); letter-spacing:-.025em; line-height:1.18; }
+body:has(#workspace:not([hidden])) .project-head { margin:0 0 10px; min-height:0; }
+body:has(#workspace:not([hidden])) .workspace-tabs { margin-bottom:12px; }
+body:has(#workspace:not([hidden])) main { padding-top:16px; }
+#workspace-stage { background:#13151c; }
+#workspace-style h2 { font-size:1rem; margin-bottom:10px; }
+#workspace-style > .workspace-fields { display:block; }
+.studio-tools { display:flex; justify-content:center; flex-wrap:wrap; gap:5px; margin-bottom:8px; }
+.studio-tools select, .studio-tools button { min-height:28px; padding:4px 7px; font-size:.72rem; }
+.studio-tools button[aria-pressed="true"] { background:#402e62; border-color:#9f82ed; }
+.workspace-player { width:min(100%, round(calc(max(190px,(100dvh - 310px)*.5625) * var(--view-zoom, 1)),1px)); }
+.studio-safe-guide, .studio-drag-handle { position:absolute; z-index:2; box-sizing:border-box; }
+.studio-safe-guide { pointer-events:none; border:1px dashed #fff9; }
+.studio-drag-handle { border:1px solid #c6adff; box-shadow:0 0 0 1px #1b1033; touch-action:none; cursor:grab; }
+.studio-drag-handle:active { cursor:grabbing; }
+.studio-property-group { border-top:1px solid var(--line); }
+.studio-property-group summary { cursor:pointer; padding:10px 2px; font-weight:650; font-size:.84rem; }
+.studio-property-group .workspace-fields { padding:2px 0 8px; }
+#workspace-style label[hidden] { display:none; }
+@media (min-width:960px) {
+  #workspace-editor { grid-template-columns:minmax(126px,.7fr) minmax(255px,1.75fr) minmax(226px,1.13fr); }
+  #workspace-clip-nav, #workspace-style { max-height:max(430px,calc(100dvh - 159px)); }
+}
+#workspace-clip-nav .studio-clip-nav-item { display:grid; grid-template-columns:46px minmax(0,1fr); align-items:center; gap:8px; padding:7px; }
+.studio-clip-nav-item img { width:46px; aspect-ratio:1.35; object-fit:cover; border-radius:4px; background:#252734; }
+.studio-clip-nav-item span { display:grid; gap:4px; min-width:0; }
+.studio-clip-nav-item strong { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.studio-clip-nav-item.has-draft small::after { content:" · Черновик"; color:var(--purple); }
+.studio-tools select { width:auto; min-height:28px; padding:4px 7px; }
+.workspace-player { width:min(100%, calc(max(160px,(100dvh - 380px)*.5625) * var(--view-zoom, 1))); }
+#workspace-clip-nav .studio-clip-nav-item span { white-space:normal; overflow-wrap:anywhere; }
+#workspace-clip-nav .studio-clip-nav-item small { line-height:1.2; }
+.studio-property-group .button, .workspace-save .button { white-space:normal; }

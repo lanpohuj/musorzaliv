@@ -69,6 +69,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   ctx.fillStyle = "#090a0e";
   ctx.fillRect(0, 0, w, h);
   let seam = null;
+  let gameBounds = null;
   if (cameraSpan) {
     const box = cameraSpan[2];
     const camera = [box[0]*source[2], box[1]*source[3], box[2]*source[2], box[3]*source[3]];
@@ -103,6 +104,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
       const width = source[2]*scale, height = source[3]*scale;
       const y = studioClamp(video.center_y-height/2,0,h-height);
       ctx.drawImage(media, (w-width)/2, y, width, height);
+      gameBounds = {x:w/2,y,width,height};
     }
   }
   const step = layout.size * style.line_spacing;
@@ -137,5 +139,9 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     }
   }
   canvas.dataset.drawn = "true";
-  return visible ? {x,y,width,height:layout.rows.length*step,seam} : null;
+  const measured = Math.min(width, Math.max(...layout.rows.map(row => {
+    ctx.font = layout.size + 'px "' + style.font + '"';
+    return ctx.measureText(row).width + 2 * style.border + 20;
+  })));
+  return {title:visible ? {x,y,width:measured,height:layout.rows.length*step} : null, game:gameBounds, safe};
 }

@@ -49,6 +49,25 @@ try {
     return video?.src.startsWith("blob:") && !video.paused && video.currentTime > .2;
   });
   console.log("Unprepared clip plays its actual source audio around the cursor.");
+  await page.getByRole("button",{name:"Исходное видео",exact:true}).click();
+  await page.getByRole("button",{name:"0%",exact:true}).click();
+  await page.getByRole("button",{name:"Режим перемещения заголовка",exact:true}).click();
+  const handle = page.locator(".studio-drag-handle");
+  await handle.waitFor();
+  const bounds = await handle.boundingBox();
+  assert(bounds && bounds.height > 0);
+  const mark = Date.now();
+  await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x+bounds.width/2+8,bounds.y+bounds.height/2+30,{steps:6});
+  await page.mouse.up();
+  console.log("Drag in Playwright:",Date.now()-mark,"ms");
+  await page.getByText("Точные параметры",{exact:true}).click();
+  const y = await page.getByRole("spinbutton",{name:"Отступ сверху",exact:true}).inputValue();
+  assert(Number(y) > 340, "Drag must set normalized title position");
+  assert.equal(await page.getByLabel("Положение заголовка").inputValue(),"manual");
+  assert(await canvas.isVisible());
+  if (process.env.STUDIO_SCREENSHOTS) await page.screenshot({path:process.env.STUDIO_SCREENSHOTS+"/editor-1280.png"});
 } finally {
   await browser.close();
 }
