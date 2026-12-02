@@ -1268,6 +1268,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     dispatch.touch(exist_ok=False)
                 except FileExistsError:
                     raise media.EditError("Этот образец уже запрошен. Проверьте результат перед повтором.") from None
+                if target.is_file():
+                    dispatch.unlink()
+                    return FileResponse(target,media_type="audio/wav")
                 try:
                     temporary.write_bytes(fish.synthesize(voice_id,line,tone))
                 except editor.FishSynthesisUncertain:

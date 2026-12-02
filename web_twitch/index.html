@@ -36,12 +36,12 @@
         <fieldset>
           <legend>Стиль русского дубляжа</legend>
           <div class="controls-row">
-            <label>Подача <select id="dub-delivery" aria-label="Подача"><option value="calm">Спокойная</option><option value="lively">Живая</option><option value="expressive">Экспрессивная</option></select></label>
-            <label>Сленг <select id="dub-slang" aria-label="Сленг"><option value="off">Без дополнительного</option><option value="natural">Умеренный</option><option value="edgy">Выразительный игровой</option></select></label>
-            <label>Мат <select id="dub-profanity" aria-label="Мат"><option value="off">Выключен</option><option value="rare">Редко и уместно</option><option value="source">Только из оригинала</option></select></label>
+            <label>Подача <select id="dub-delivery" aria-label="Подача" disabled><option value="calm">Спокойная</option><option value="lively">Живая</option><option value="expressive">Экспрессивная</option></select></label>
+            <label>Сленг <select id="dub-slang" aria-label="Сленг" disabled><option value="off">Без дополнительного</option><option value="natural">Умеренный</option><option value="edgy">Выразительный игровой</option></select></label>
+            <label>Мат <select id="dub-profanity" aria-label="Мат" disabled><option value="off">Выключен</option><option value="rare">Редко и уместно</option><option value="source">Только из оригинала</option></select></label>
           </div>
           <div class="controls-row">
-            <button class="button secondary" id="dub-preview" type="button">Прослушать одну реплику</button>
+            <button class="button secondary" id="dub-preview" type="button" disabled>Прослушать одну реплику</button>
             <audio id="dub-preview-audio" controls hidden></audio>
           </div>
           <small class="muted">Предпочтения используются в новых задачах. Для образца может потребоваться один запрос Fish Audio.</small>

@@ -1726,7 +1726,12 @@ for (const role of ["streamer", "guest"]) {
 
 async function loadPreferences() {
   const [profile, dub] = await Promise.all([json("/editorial/preferences"),json("/editorial/narration")]);
-  for (const [key,value] of Object.entries(dub)) $("dub-" + key).value = value;
+  for (const [key,value] of Object.entries(dub)) {
+    const input = $("dub-" + key);
+    input.value = value;
+    input.disabled = false;
+  }
+  $("dub-preview").disabled = false;
   $("preferences-enabled").checked = profile.settings.enabled;
   $("preferences-ai").checked = profile.settings.ai_examples;
   const labels = new Map([...positiveReasons, ...negativeReasons]);
@@ -1746,10 +1751,19 @@ async function loadPreferences() {
   );
 }
 
-for (const key of ["delivery","slang","profanity"]) {
-  $("dub-" + key).addEventListener("change",() => perform(() => json("/editorial/narration",{
-    method:"PUT",json:Object.fromEntries(["delivery","slang","profanity"].map(name => [name,$("dub-" + name).value])),
-  })));
+const narrationControls = ["delivery","slang","profanity"];
+for (const key of narrationControls) {
+  $("dub-" + key).addEventListener("change",() => perform(async () => {
+    const controls = narrationControls.map(name => $("dub-" + name));
+    controls.forEach(input => { input.disabled = true; });
+    try {
+      await json("/editorial/narration",{
+        method:"PUT",json:Object.fromEntries(narrationControls.map((name,index) => [name,controls[index].value])),
+      });
+    } finally {
+      controls.forEach(input => { input.disabled = false; });
+    }
+  }));
 }
 $("dub-preview").addEventListener("click",() => perform(() =>
   playVoice(state.job?.voices?.streamer || $("streamer").value.trim(),null,true)));

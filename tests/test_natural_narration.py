@@ -26,6 +26,8 @@ class NaturalNarrationTests(unittest.TestCase):
                                                    "Блядь, ворота открыты.", "neutral", style))
         self.assertTrue(narration.accept_register("Check the wheels.", "Проверьте колёса.",
                                                   "Глянь на колёса.", "neutral", style))
+        self.assertTrue(narration.accept_register("The engine needs a repair.", "Мотор надо починить.",
+                                                  "Двигатель требует ремонта.", "neutral", style))
 
     def test_contextual_glossary_preserves_unrelated_name_and_digits(self):
         self.assertEqual(russian_fish_text("Fister Growler, 12 000", contextual=True), "Фистер Граулер, 12 000")

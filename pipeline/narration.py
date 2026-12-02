@@ -8,9 +8,10 @@ from pydantic import BaseModel, ConfigDict
 VERSION = "natural-russian-v2"
 PROTECTED = re.compile(r"\b(sponsor(?:ed|ship)?|affiliate link|paid promotion|ad break)\b", re.I)
 CONTRAST = re.compile(r"\b(not just|not only|here(?:'s| is) the trick|but here's)\b", re.I)
-SOURCE_SWEARING = re.compile(r"\b(fuck\w*|shit\w*|bullshit|damn\w*|hell|asshole\w*)\b", re.I)
+SOURCE_SWEARING = re.compile(r"\b(fuck\w*|shit\w*|bullshit|damn\w*|hell|asshole\w*|bitch\w*)\b", re.I)
 RUSSIAN_SWEARING = re.compile(
-    r"\b(?:бля(?:д[ьи]\w*|ть)?|[а-я]*(?:пизд|ху[йяеёю]|ёб|еба|ебу)[а-я]*|сука)\b", re.I)
+    r"\b(?:бля(?:д[ьи]\w*|ть)?|(?:за|пере|у|на|раз|вы|до|по|от|под|при|про|об|с)?"
+    r"(?:пизд|ху[йяеёю]|ёб|еб[аутл])[а-яё]*|сука)\b", re.I)
 DIRECTION = {
     "excited": "excited, energetic", "surprised": "surprised, with a rising tone",
     "sarcastic": "slightly sarcastic, conversational", "whispering": "quiet, almost whispering",
