@@ -56,6 +56,13 @@ try {
   assert(Number(await videoX.inputValue()) > 540);
   assert(Number(await videoY.inputValue()) < 960);
   const videoPosition = await Promise.all([videoX.inputValue(),videoY.inputValue()]);
+  const resize = stage.locator(".studio-resize-handle");
+  const corner = await resize.boundingBox();
+  await page.mouse.move(corner.x+4,corner.y+4);
+  await page.mouse.down();
+  await page.mouse.move(corner.x+13,corner.y+11,{steps:4});
+  await page.mouse.up();
+  assert(Number(await page.getByRole("spinbutton",{name:"Масштаб игрового видео (%)"}).inputValue()) > 75);
   await stage.getByRole("button",{name:"Фон",exact:true}).click();
   const scale = page.getByRole("spinbutton",{name:"Масштаб фона (%)"});
   await scale.fill("160");

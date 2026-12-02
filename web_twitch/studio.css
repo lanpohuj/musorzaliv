@@ -247,6 +247,9 @@ body:has(#workspace:not([hidden])) main { padding-top:16px; }
 .studio-safe-guide { pointer-events:none; border:1px dashed #fff9; }
 .studio-drag-handle { border:1px solid #c6adff; box-shadow:0 0 0 1px #1b1033; touch-action:none; cursor:grab; }
 .studio-drag-handle:active { cursor:grabbing; }
+.studio-resize-handle { position:absolute; right:-1px; bottom:-1px; width:13px; height:13px; border-radius:3px 0 0;
+  background:#c6adff; cursor:nwse-resize; touch-action:none; }
+.workspace-player { touch-action:none; }
 .studio-property-group { border-top:1px solid var(--line); }
 .studio-property-group summary { cursor:pointer; padding:10px 2px; font-weight:650; font-size:.84rem; }
 .studio-property-group .workspace-fields { padding:2px 0 8px; }

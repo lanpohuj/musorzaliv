@@ -305,7 +305,8 @@ function studioEditor(clip, presets) {
   const canvas = element("canvas", {width:540,height:960,className:"studio-live-canvas",ariaHidden:"true"});
   const draftBuffer = element("canvas",{width:canvas.width,height:canvas.height});
   const safeGuide = element("div", {className:"studio-safe-guide", hidden:true});
-  const handle = element("div", {className:"studio-drag-handle", hidden:true});
+  const resize = element("span",{className:"studio-resize-handle",ariaHidden:"true",hidden:true});
+  const handle = element("div", {className:"studio-drag-handle", hidden:true},[resize]);
   const player = element("div", {className:"workspace-player"}, [video,voiceAudio,canvas,image,safeGuide,handle]);
   const toolBar = element("div", {className:"studio-tools"});
   const guideButton = button("Безопасная зона", () => {
@@ -475,6 +476,7 @@ function studioEditor(clip, presets) {
     safeGuide.hidden = tool !== "captions" && guideButton.getAttribute("aria-pressed") !== "true";
     handle.hidden = !box;
     if (!box) return;
+    resize.hidden = tool === "pan";
     const visibleWidth = Math.min(studioCanvasWidth,box.width);
     Object.assign(handle.style, {left:Math.max(0,box.x-visibleWidth/2)/10.8+"%", top:Math.max(0,box.y)/19.2+"%",
       width:visibleWidth/10.8+"%", height:box.height/19.2+"%"});
@@ -523,7 +525,8 @@ function studioEditor(clip, presets) {
 
   player.addEventListener("pointerdown", event => {
     if (!event.isPrimary || event.button !== 0 || !playingDraft || !boxes) return;
-    if (event.target !== handle) {
+    const resizing = event.target === resize;
+    if (event.target !== handle && !resizing) {
       const rect = player.getBoundingClientRect();
       const x = (event.clientX-rect.left)*1080/rect.width;
       const y = (event.clientY-rect.top)*1920/rect.height;
@@ -538,10 +541,13 @@ function studioEditor(clip, presets) {
     if (!box) return;
     event.preventDefault();
     remember();
+    const transform = {title:["title","size"],game:["video","zoom"],background:["video","background_zoom"],
+      webcam:["video","webcam"],captions:["captions","size"]}[tool];
     drag = {tool, id:event.pointerId, left:event.clientX, top:event.clientY,
       x:box.x, y:box.y, width:box.width, height:box.height, viewport:player.getBoundingClientRect(),
       panX:box.panX, panY:box.panY, offsetX:box.offsetX,offsetY:box.offsetY,
-      centerX:values.video.center_x ?? 540, centerY:values.video.center_y};
+      centerX:values.video.center_x ?? 540, centerY:values.video.center_y,
+      transform:resizing ? transform : null, scale:transform ? values[transform[0]][transform[1]] ?? 1 : 1};
     clearTimeout(timer);
     generation++;
     image.hidden = true;
@@ -551,7 +557,17 @@ function studioEditor(clip, presets) {
     if (!drag || drag.id !== event.pointerId) return;
     const dx = (event.clientX-drag.left) * studioCanvasWidth / drag.viewport.width;
     const dy = (event.clientY-drag.top) * studioCanvasHeight / drag.viewport.height;
-    if (drag.tool === "title") {
+    if (drag.transform) {
+      const [group,key] = drag.transform;
+      if (drag.tool === "game") freeVideo();
+      const proportional = 1+Math.max(-.9,dx/Math.max(64,drag.width)+dy/Math.max(64,drag.height));
+      const percent = key === "zoom" || key === "background_zoom" ? 100 : 1;
+      const input = controls.get(group+"."+key);
+      const max = key === "zoom" && values.video.framing === "contain" ? 100 : Number(input.max);
+      values[group][key] = Math.round(studioClamp(drag.scale*proportional*percent,Number(input.min),max))/percent;
+      syncControl(group,key);
+      updateLayoutControls();
+    } else if (drag.tool === "title") {
       const [left,right,top,bottom] = boxes.safe;
       values.title.placement = "manual";
       values.title.free_x = true;
@@ -1145,6 +1161,7 @@ function studioEditor(clip, presets) {
     for (const name of ["video.blur","video.background"]) for (const suffix of ["",".slider"]) {
       const input = controls.get(name+suffix);
       input.disabled = inapplicable;
+      input.closest("label").hidden = inapplicable;
       input.title = input.disabled ? "У этого макета фон фиксирован" : "";
     }
   }
