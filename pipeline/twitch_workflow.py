@@ -1894,10 +1894,11 @@ class Job:
                  (focus is None or clip["id"] in focus)]
         if not data.get("source") or not self.source.is_file():
             raise media.EditError("Исходное видео недоступно.")
-        ready = [clip for clip in clips if self.prepared_media(data, clip)]
+        ready = [clip for clip in clips if not clip.get("dub_gaps") and self.prepared_media(data, clip)]
         if not ready:
             raise media.EditError("Для выбранных клипов нужны готовые дорожки. Сначала соберите предпросмотр.")
-        issues = {clip["id"]: "Нужно подготовить дорожки." for clip in clips if clip not in ready}
+        issues = {clip["id"]: ("Русская дорожка требует проверки." if clip.get("dub_gaps")
+                               else "Нужно подготовить дорожки.") for clip in clips if clip not in ready}
         completed = []
         for index, clip in enumerate(ready):
             self.progress("Обновление оформления", index, len(ready))
@@ -2028,12 +2029,26 @@ class Job:
             if incremental:
                 output = target
                 report = target.with_suffix(".sync.json")
+            audio_copy = None
+            if appearance_only and not ad:
+                previous = manifest["clips"].get(clip["id"]) or {}
+                old_name = previous.get("file")
+                if old_name and Path(old_name).name == old_name:
+                    old_mp4 = self.output / old_name
+                    old_sync = editor.read_json(old_mp4.with_suffix(".sync.json")) or {}
+                    if (old_mp4.is_file() and old_sync.get("mp4_sha256") == source_hash(old_mp4)
+                            and (old_sync.get("source_start"), old_sync.get("source_end")) == (clip["start"], clip["end"])
+                            and previous.get("duration") == prepared["duration"]
+                            and all(old_sync.get(key) == prepared.get(key)
+                                    for key in ("source_sha256", "voice_sha256", "dialogue", "timeline"))):
+                        audio_copy = old_mp4
             overlay_qa = {} if focus is not None else None
             media.render(self.source, clip, data["source_info"]["audio"], work, target,
                          voice=voice, cues=prepared["cues"], ad=ad, ad_info=ad_info,
                          title=prepared.get("title", ""), title_settings=data.get("title_settings"),
                          preserve_frame=prepared.get("overlay_mode") == "title_only", dialogue=prepared.get("dialogue"),
                          **({"overlay_qa": overlay_qa} if overlay_qa is not None else {}),
+                         **({"audio_copy": audio_copy} if audio_copy is not None else {}),
                          **self.appearance_args(data, clip, prepared.get("timed_words", [])))
             measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []
             visual_qa = media.verify_visual_export(target, prepared["duration"]) if focus is not None else None
@@ -2050,6 +2065,7 @@ class Job:
                                        "asr_retries": (clip.get("asr_review") or {}).get("automatic_retries", []),
                                        "live_origin": data.get("live_origin"), "measurements": measurements, "visual_qa": visual_qa,
                                        "overlay_qa": overlay_qa, "final_speech": final_speech,
+                                       "audio_from": audio_copy.name if audio_copy else None,
                                        "dialogue": prepared.get("dialogue"), "voice_sha256": prepared.get("voice_sha256"),
                                        "overlay_mode": prepared.get("overlay_mode"),
                                        "overlay_title": clip.get("overlay_title")})
@@ -2154,7 +2170,12 @@ class Jobs:
                 summary = {field: state.get(field) for field in ("id", "label", "status")}
                 if state.get("source_title"):
                     summary["source_title"] = state["source_title"]
-                summary.update(created_at=created, clip_count=len(state.get("files") or []),
+                output = self.outputs / f"twitch-{state['id']}"
+                manifest = editor.read_json(output / "manifest.json") or {}
+                archived = {row["file"] for versions in manifest.get("versions", {}).values() for row in versions}
+                filenames = {*(state.get("files") or []), *(row["file"] for row in manifest.get("clips", {}).values())}
+                count = sum(Path(name).name == name and (output / name).is_file() for name in filenames - archived)
+                summary.update(created_at=created, clip_count=count,
                                auto_finished=state.get("auto_stage") == "finished",
                                auto_issues=bool(state.get("auto_issues")))
                 records.append((created, summary))

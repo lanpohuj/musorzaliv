@@ -46,6 +46,14 @@ function studioTab(tab) {
   if (tab !== "editor") $("workspace-stage").querySelector("video")?.pause();
   if (tab !== "ready") document.querySelectorAll("#files video").forEach(player => player.pause());
   if (tab === "editor") showStudioEditor();
+  if (tab === "ready" && !state.busy) {
+    const id = state.id;
+    const generation = state.generation;
+    json(route()).then(job => {
+      if (!state.busy && workspace.tab === "ready" && state.id === id && state.generation === generation)
+        apply(job, true, true);
+    }).catch(error => { if (state.id === id) errorMessage(error.message); });
+  }
 }
 
 document.querySelectorAll("[data-studio-tab]").forEach(control => {
@@ -70,15 +78,15 @@ function studioSelect(item) {
   });
 }
 
-function studioPrepare(ids) {
+function studioPrepare(ids, retryFailed = false) {
   const pending = state.job.river_uncertain;
   if (pending) {
     confirmAnalysis("Подтвердить повтор запроса", () => studioRefresh(() =>
-      studioAction("prepare", {prepare_clip_ids: ids, river_confirmation: pending.token})),
+      studioAction("prepare", {prepare_clip_ids: ids, retry_failed:retryFailed, river_confirmation: pending.token})),
       "Предыдущий запрос мог быть оплачен. Подтвердите повтор только этого запроса.");
     return;
   }
-  return studioRefresh(() => studioAction("prepare", {prepare_clip_ids: ids}));
+  return studioRefresh(() => studioAction("prepare", {prepare_clip_ids: ids, retry_failed:retryFailed}));
 }
 
 function studioDiagnostics() {
@@ -112,7 +120,7 @@ function studioCard(item, busy) {
     : Number.isFinite(story?.score ?? clip?.score) ? "AI " + (story?.score ?? clip.score) + "/100" : "";
   const controls = element("div", {className:"workspace-card-actions"}, [choose, edit]);
   if (problem && !ready && clip?.selected && !clip.restyle_ready && !clip.dub_gaps?.length) {
-    const retry = button("Повторить", () => studioPrepare([clip.id]));
+    const retry = button("Повторить", () => studioPrepare([clip.id], true));
     retry.disabled = busy;
     controls.append(retry);
   }
@@ -170,7 +178,7 @@ function renderWorkspace(job) {
   const selected = job.clips.filter(c => c.selected);
   const ready = selected.filter(c => studioExport(c));
   const pending = selected.filter(c => !studioExport(c) && !c.restyle_ready && !c.dub_gaps?.length);
-  const availableToRender = selected.filter(c => c.restyle_ready && (!studioExport(c) || !c.preview_current));
+  const availableToRender = selected.filter(c => c.restyle_ready);
   const counts = "Найдено: " + items.length + " · Выбрано: " + selected.length + " · Готово: " + ready.length
     + " · Ожидают сборки: " + (selected.length-ready.length);
   if ($("workspace-counts").textContent !== counts) $("workspace-counts").textContent = counts;
@@ -266,6 +274,7 @@ function studioEditor(clip, presets) {
   }));
 
   function field(label, input) {
+    input.setAttribute("aria-label", label);
     return element("label", {}, [element("span", {textContent:label}), input]);
   }
 
@@ -368,7 +377,8 @@ function studioEditor(clip, presets) {
           schedule();
         });
         const displayed = {"title.end":"Длительность титра / конец показа",
-          "video.center_y":"Положение видео","title.placement":"Положение заголовка"}[group+"."+key] || label;
+          "video.center_y":"Положение видео","title.placement":"Положение заголовка"}[group+"."+key]
+          || (group === "captions" ? label + " · субтитры" : label);
         (essentials.has(group+"."+key) ? essentialsNodes : fields).push(field(displayed,input));
       }
       advanced.push(element("fieldset", {}, [element("legend", {textContent:groups[group]}), ...fields]));

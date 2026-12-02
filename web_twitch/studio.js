@@ -180,7 +180,8 @@ function apply(job, keepDraft = false, fromPoll = false) {
   state.job = job;
   const history = state.jobs.find(item => item.id === job.id);
   const summary = {id: job.id, label: job.label, status: job.status,
-    source_title: job.source_title, created_at: job.created_at || history?.created_at, clip_count: job.files?.length || 0,
+    source_title: job.source_title, created_at: job.created_at || history?.created_at,
+    clip_count: job.exports?.filter(row => row.current !== false).length ?? (job.files?.length || 0),
     auto_finished: job.auto_stage === "finished", auto_issues: Boolean(job.auto_issues?.length)};
   if (history) Object.assign(history, summary);
   else state.jobs.unshift(summary);
@@ -273,8 +274,9 @@ function renderExports(job) {
         .filter(Boolean).join(" · ")}),
       preview,
       button("Открыть файл", () => perform(() => json(route("/open?file=" + file), {method: "POST"}))),
-      ...(row.current && row.clip_id && job.restyle_issues?.[row.clip_id] && !active.has(job.status)
-        && job.clips.some(clip => clip.id === row.clip_id && clip.selected && clip.restyle_ready)
+      ...(row.current && row.clip_id && !active.has(job.status)
+        && job.clips.some(clip => clip.id === row.clip_id && clip.selected && clip.restyle_ready
+          && (clip.manual_error || job.restyle_issues?.[row.clip_id]))
         ? [button("Повторить сборку", () => studioRefresh(() => studioAction("rebuild", {restyle_clip:row.clip_id})))] : []),
     ]);
   }));

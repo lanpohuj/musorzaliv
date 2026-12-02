@@ -707,7 +707,8 @@ def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
 def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target: Path,
            *, voice: Path | None = None, cues: list[dict] | None = None, ad: Path | None = None,
            ad_info: Media | None = None, preview: bool = False, title="", title_settings=None, preserve_frame=False,
-           appearance=None, timed_words=(), frame_at=None, dialogue=None, overlay_qa=None, sample_seconds=None) -> float:
+           appearance=None, timed_words=(), frame_at=None, dialogue=None, overlay_qa=None, sample_seconds=None,
+           audio_copy: Path | None = None) -> float:
     work.mkdir(parents=True, exist_ok=True)
     size = (540, 960) if preview else (1080, 1920)
     width, height = size
@@ -716,7 +717,11 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     lead_hold = (min(total-1, clip.get("visual_lead_frames", 0))
                  if clip.get("visual_lead_start") == clip["start"] else 0)
     inputs = ["-ss", str(clip["start"]), "-threads", "2", "-i", str(source)]
-    if voice:
+    if audio_copy:
+        if ad or frame_at is not None or sample_seconds is not None:
+            raise EditError("Сохранённый микс доступен для полного клипа без вставки.")
+        inputs.extend(["-i", str(audio_copy)])
+    elif voice:
         inputs.extend(["-i", str(voice)])
     if ad:
         inputs.extend(["-threads", "2", "-i", str(ad)])
@@ -777,21 +782,22 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
 
     sound = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
     span = total * SAMPLES_PER_FRAME
-    source_audio = "[0:a]asetpts=PTS-STARTPTS," if source_has_audio else "anullsrc=r=48000:cl=stereo,"
-    graph.append(f"{source_audio}{sound},apad,atrim=end_sample={span}[original]")
-    if voice:
-        turns = clip.get("turns") or []
-        turn_intervals = (dialogue["source_speech"] if dialogue is not None else
-                          [(t["start"], t["end"]) for t in turns if t.get("russian")])
-        duck_expr = build_ducking_volume_expr(turn_intervals, base_vol=0.78, duck_vol=0.16, fade=0.10)
-        graph.extend([
-            f"[1:a]{sound},asplit=2[key][dub]",
-            f"[original]volume=eval=frame:volume='{duck_expr}'[quiet]",
-            "[quiet][key]sidechaincompress=threshold=0.015:ratio=16:attack=15:release=320[duck]",
-            "[duck][dub]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.93:level=0:latency=1[mix]",
-        ])
-    else:
-        graph.append("[original]anull[mix]")
+    if not audio_copy:
+        source_audio = "[0:a]asetpts=PTS-STARTPTS," if source_has_audio else "anullsrc=r=48000:cl=stereo,"
+        graph.append(f"{source_audio}{sound},apad,atrim=end_sample={span}[original]")
+        if voice:
+            turns = clip.get("turns") or []
+            turn_intervals = (dialogue["source_speech"] if dialogue is not None else
+                              [(t["start"], t["end"]) for t in turns if t.get("russian")])
+            duck_expr = build_ducking_volume_expr(turn_intervals, base_vol=0.78, duck_vol=0.16, fade=0.10)
+            graph.extend([
+                f"[1:a]{sound},asplit=2[key][dub]",
+                f"[original]volume=eval=frame:volume='{duck_expr}'[quiet]",
+                "[quiet][key]sidechaincompress=threshold=0.015:ratio=16:attack=15:release=320[duck]",
+                "[duck][dub]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.93:level=0:latency=1[mix]",
+            ])
+        else:
+            graph.append("[original]anull[mix]")
     v, a = "base", "mix"
     if lead_hold:
         graph.append(f"[base]trim=start_frame={lead_hold},setpts=PTS-STARTPTS,"
@@ -823,7 +829,8 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     v = add_overlay(v)
     # Rebase concatenated audio on its sample clock after ad resampling.
     audio_clock = ",asetpts=N/SR/TB" if split is not None else ""
-    graph.append(f"[{a}]apad,atrim=end_sample={(total+ad_frames)*SAMPLES_PER_FRAME}{audio_clock}[outaudio]")
+    if not audio_copy:
+        graph.append(f"[{a}]apad,atrim=end_sample={(total+ad_frames)*SAMPLES_PER_FRAME}{audio_clock}[outaudio]")
     duration = seconds + ad_frames / FPS
     if frame_at is not None:
         point = min(total+ad_frames-1, max(0, frames(frame_at)))
@@ -836,14 +843,15 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     limit = [] if sample_seconds is None else ["-t", str(min(duration, sample_seconds))]
     if limit:
         duration = min(duration, sample_seconds)
+    audio_options = (["-map", "1:a:0", "-c:a", "copy"] if audio_copy else
+                    ["-map", "[outaudio]", "-c:a", "aac", "-b:a", "160k", "-ar", str(RATE), "-ac", "2"])
     try:
         # The graph already limits both streams. An output frame quota can end
         # encoding while the audio encoder still has speech to consume.
         ffmpeg(*inputs, "-filter_complex_threads", "2", "-filter_complex", ";".join(graph),
-               "-map", f"[{v}]", "-map", "[outaudio]", "-map_chapters", "-1", "-r", str(FPS),
+               "-map", f"[{v}]", *audio_options, "-map_chapters", "-1", "-r", str(FPS),
                "-c:v", "libx264", "-threads", "3",
                "-preset", "veryfast" if preview else "fast", "-crf", "24" if preview else "17", "-pix_fmt", "yuv420p",
-               "-c:a", "aac", "-b:a", "160k", "-ar", str(RATE), "-ac", "2",
                "-movflags", "+faststart", *limit, str(tmp), timeout=max(420, duration * 4), cwd=work)
         verify_export(tmp, size, duration)
         tmp.replace(target)

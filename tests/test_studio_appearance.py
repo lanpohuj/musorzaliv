@@ -182,6 +182,7 @@ class StudioAppearanceTests(unittest.TestCase):
                 self.assertEqual(sorted(row["version"] for row in exports), [1, 2])
                 self.assertEqual(api.get(f"/api/jobs/{job.id}/exports/{previous.name}").status_code, 200)
                 latest = job.output/next(row["file"] for row in exports if row["version"] == 2)
+                self.assertEqual(editor.read_json(latest.with_suffix(".sync.json"))["audio_from"], previous.name)
                 latest_digest = source_hash(latest)
                 self.assertEqual(api.put(base, headers=headers, json={
                     "clip_id":clip["id"], "appearance":clip_style, "title":"НЕУДАЧНАЯ ПРАВКА"}).status_code, 200)

@@ -132,6 +132,7 @@ class Action(BaseModel):
     preview_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
     restyle_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
     prepare_clip_ids: list[str] | None = Field(default=None, max_length=512)
+    retry_failed: bool = False
 
 
 class AppearanceEdit(BaseModel):
@@ -537,8 +538,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 continue
             clip = clips.get(row.get("clip_id")) or {}
             title = row.get("title") or clip.get("overlay_title") or {}
+            display = title.get("text") if isinstance(title, dict) else title
             sync = editor.read_json(job.output / Path(name).with_suffix(".sync.json")) or {}
-            result.append(dict(row, file=name, title=title.get("text") or clip.get("title") or Path(name).stem,
+            result.append(dict(row, file=name, title=display or clip.get("title") or Path(name).stem,
                                version=row.get("version", 1), duration=row.get("duration"),
                                key=row.get("render_identity") or sync.get("key"),
                                qa_status=row.get("qa_status") or ("passed" if sync.get("mp4_sha256") else "legacy")))
@@ -551,10 +553,20 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         state["exports"] = export_rows(job, state)
         state["files"] = [row["file"] for row in state["exports"]]
         if state.get("source") and job.source.is_file():
+            current = {row.get("clip_id"): row.get("key") for row in state["exports"] if row.get("current")}
+            settled = set()
             for clip in state["clips"]:
                 clip["restyle_ready"] = bool(job.prepared_media(state, clip)) and not clip.get("dub_gaps")
                 clip["preview_current"] = bool(clip.get("preview_key") and
                     clip["preview_key"] == job.preview_identity(state, clip))
+                if (clip["preview_current"] and clip["restyle_ready"] and not clip.get("manual_error")
+                        and current.get(clip["id"]) == clip["preview_key"]):
+                    settled.add(clip["id"])
+            if state.get("auto_issues") and settled:
+                state["auto_issues"] = [issue for issue in state["auto_issues"] if issue["id"] not in settled]
+                if (state.get("error") or "").startswith("Требуют внимания:"):
+                    total = len(state["auto_issues"])
+                    state["error"] = f"Требуют внимания: {total}" if total else None
         for clip in state["clips"]:
             coverage.refresh_review_counts(clip)
         if state["status"] == "preview" and any(effective(state, c) for c in state["clips"]):
@@ -1035,13 +1047,15 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                        and not job.prepared_media(state, clip)]
                 if not ids:
                     raise media.EditError("У выбранных клипов есть дорожки. Для них доступна пересборка оформления.")
+                if options.retry_failed and len(ids) != 1:
+                    raise media.EditError("Выберите один клип для повторной подготовки.")
                 accumulated = sum(row["usd"] for row in Budget(job.folder, None).entries().values())
                 cap = accumulated + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD", .30)
                 if state.get("budget_usd") is not None:
                     cap = min(cap, state["budget_usd"])
                 return manager.start(job, action, river_confirmation=options.river_confirmation,
                                      changes=dict(prepare_focus_ids=ids, prepare_budget_limit=cap,
-                                                  auto_stage="script", auto_retry_clip=None,
+                                                  auto_stage="script", auto_retry_clip=ids[0] if options.retry_failed else None,
                                                   translation_focus=None, preview_focus=None))
             if action == "pause":
                 return manager.pause_analysis(job)
