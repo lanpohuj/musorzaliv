@@ -1619,14 +1619,15 @@ function renderClips() {
 let catalogPage = 1;
 let voiceQuery = "";
 let sampleUrl;
-async function playVoice(id, publicSample) {
+async function playVoice(id, publicSample, styled = false) {
   if (!/^[a-f0-9]{32}$/i.test(id)) throw new Error("Сначала выберите голос или введите ID.");
-  const audio = $("audio");
+  const audio = $(styled ? "dub-preview-audio" : "audio");
+  $(styled ? "audio" : "dub-preview-audio").pause();
   if (sampleUrl) URL.revokeObjectURL(sampleUrl);
   if (publicSample) {
     audio.src = publicSample;
   } else {
-    const response = await api("/voice-sample/" + id, { method: "POST" });
+    const response = await api("/voice-sample/" + id + (styled ? "?styled=true" : ""), { method: "POST" });
     sampleUrl = URL.createObjectURL(await response.blob());
     audio.src = sampleUrl;
   }
@@ -1724,7 +1725,8 @@ for (const role of ["streamer", "guest"]) {
 }
 
 async function loadPreferences() {
-  const profile = await json("/editorial/preferences");
+  const [profile, dub] = await Promise.all([json("/editorial/preferences"),json("/editorial/narration")]);
+  for (const [key,value] of Object.entries(dub)) $("dub-" + key).value = value;
   $("preferences-enabled").checked = profile.settings.enabled;
   $("preferences-ai").checked = profile.settings.ai_examples;
   const labels = new Map([...positiveReasons, ...negativeReasons]);
@@ -1743,6 +1745,14 @@ async function loadPreferences() {
       : "Базовый порядок до накопления 6 оценок на 3 видео, включая хотя бы две оценки каждого знака."}),
   );
 }
+
+for (const key of ["delivery","slang","profanity"]) {
+  $("dub-" + key).addEventListener("change",() => perform(() => json("/editorial/narration",{
+    method:"PUT",json:Object.fromEntries(["delivery","slang","profanity"].map(name => [name,$("dub-" + name).value])),
+  })));
+}
+$("dub-preview").addEventListener("click",() => perform(() =>
+  playVoice(state.job?.voices?.streamer || $("streamer").value.trim(),null,true)));
 
 $("preferences-toggle").addEventListener("click", () => {
   $("preferences").hidden = !$("preferences").hidden;

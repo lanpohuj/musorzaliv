@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>MUSORZALIV Studio</title>
   <link rel="stylesheet" href="/ui/studio.css?v=visual-layers">
-  <script src="/ui/studio.js?v=visual-layers" defer></script>
+  <script src="/ui/studio.js?v=natural-russian" defer></script>
   <script src="/ui/live_preview.js?v=visual-layers" defer></script>
   <script src="/ui/workspace.js?v=visual-layers" defer></script>
 </head>
@@ -33,6 +33,19 @@
         <label class="checkbox"><input type="checkbox" id="preferences-ai"> Передавать AI обезличенные категории оценок</label>
         <p class="muted">При включении AI может выполнить один дополнительный текстовый шаг за проход. За вызов и повтор при невалидном ответе может взиматься плата. Тексты оценённых эпизодов, таймкоды и идентификаторы в примеры не входят.</p>
         <p id="preferences-summary" aria-live="polite"></p>
+        <fieldset>
+          <legend>Стиль русского дубляжа</legend>
+          <div class="controls-row">
+            <label>Подача <select id="dub-delivery" aria-label="Подача"><option value="calm">Спокойная</option><option value="lively">Живая</option><option value="expressive">Экспрессивная</option></select></label>
+            <label>Сленг <select id="dub-slang" aria-label="Сленг"><option value="off">Без дополнительного</option><option value="natural">Умеренный</option><option value="edgy">Выразительный игровой</option></select></label>
+            <label>Мат <select id="dub-profanity" aria-label="Мат"><option value="off">Выключен</option><option value="rare">Редко и уместно</option><option value="source">Только из оригинала</option></select></label>
+          </div>
+          <div class="controls-row">
+            <button class="button secondary" id="dub-preview" type="button">Прослушать одну реплику</button>
+            <audio id="dub-preview-audio" controls hidden></audio>
+          </div>
+          <small class="muted">Предпочтения используются в новых задачах. Для образца может потребоваться один запрос Fish Audio.</small>
+        </fieldset>
         <div class="controls-row">
           <button class="button secondary" id="preferences-export" type="button">Экспортировать JSON</button>
           <label class="button secondary file-button" for="preferences-import">Импортировать JSON</label>

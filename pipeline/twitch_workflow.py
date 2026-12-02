@@ -1177,9 +1177,11 @@ class Job:
         return editor.Script(turns=turns, cameras=[])
 
     def _translate_blocks(self, clip, identity, transcript, engine, trace):
+        from . import narration
         blocks = coverage.source_blocks([clip["source_sha256"], clip["start"], clip["end"]], transcript)
         usage = {"input": 0, "output": 0}
         state = self.read()
+        style = narration.Style.model_validate(state["dub_style"]) if state.get("dub_style") else None
         before = after = ""
         if state.get("story_map", {}).get("evidence_file"):
             from .full_story_run import evidence_path
@@ -1193,6 +1195,9 @@ class Job:
 
         def call(stage, rows, context, schema):
             policy = ["natural-adaptation-v1"] if stage == "adapt" else []
+            if style and stage in {"adapt","full","missing-repair","semantic-repair"}:
+                context = {**context,"narration_style":style.model_dump()}
+                policy = [narration.VERSION]
             value, tokens = self._cloud_cache([coverage.VERSION, stage, identity, rows, context, clip.get("translation_retry", 0), *policy], schema,
                                              lambda: engine.translation_stage(stage, rows, context, schema), trace=trace)
             for key in usage:
@@ -1214,7 +1219,7 @@ class Job:
                     block.pop("timing_reason", None)
                     block.pop("tts_recognized", None)
         try:
-            coverage.process(blocks, previous, call, before=before, after=after)
+            coverage.process(blocks, previous, call, before=before, after=after, narration_style=style)
         finally:
             # Persist the review draft independently from the approved script and audio.
             coverage.publish(clip, blocks)
@@ -1601,6 +1606,8 @@ class Job:
                 cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
             turns = clip["turns"] if synthesize else []
             delivery = dub_timing.delivery_turns(turns, split) if auto else turns
+            from .narration import Style
+            narration_style = Style.model_validate(data["dub_style"]) if data.get("dub_style") else None
             for i, turn in enumerate(delivery):
                 role = turn["role"]
                 if clip.get("ad_at") is not None and ad:
@@ -1613,11 +1620,13 @@ class Job:
                 if fish is None:
                     fish = editor.FishVoices()
                 def synthesize_turn(line, *, alternate_take=False):
+                    nearby = [item["english"] for item in delivery[max(0,i-1):i+2] if item is not turn]
                     return editor.dub_turn(
                         line, data["voices"][role], work, fish, None, speech,
                         available_end=available_end,
                         **({"raw_root": self.folder / "fish-raw"} if trace or auto else {}),
                         russian_pronunciation=auto,
+                        **({"narration_style":narration_style,"nearby":nearby} if narration_style else {}),
                         **({"alternate_take": True} if alternate_take else {}),
                         **({} if captions_enabled else {"build_captions": False}),
                     )
@@ -1821,7 +1830,8 @@ class Job:
 
     @classmethod
     def media_identity(cls, data, clip):
-        return editor.stable_id([editor.EDITOR_VERSION, editor.DUB_VERSION, cls.media_parameters(data, clip)])
+        revision = [clip["narration_revision"]] if clip.get("narration_revision") else []
+        return editor.stable_id([editor.EDITOR_VERSION, editor.DUB_VERSION, cls.media_parameters(data, clip),*revision])
 
     @classmethod
     def preview_identity(cls, data, clip, *, version=media.LAYOUT_VERSION):
@@ -1838,6 +1848,8 @@ class Job:
             key.append("uncropped-source-frame")
         if layers(mode)[0] and clip.get("caption_edits"):
             key.append(clip["caption_edits"])
+        if clip.get("narration_revision"):
+            key.append(clip["narration_revision"])
         if clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
             key.append(["visible-opening-frame", clip["visual_lead_frames"]])
         return editor.stable_id(key)
@@ -2338,6 +2350,7 @@ class Jobs:
         editor.write_json(job.record, {"id": job_id, "vod": vod, "label": f"Twitch {vod}" if vod else label,
                                        "status": "created", "created_at": time(), "clips": [], "progress": None, "error": None,
                                        "overlay_mode": overlay_mode, "youtube_url": youtube,
+                                       "dub_style":pref.Preferences(pref.profile_path(self.root)).narration_style().model_dump(),
                                        **({"dubbing": dubbing} if dubbing is not None else {})})
         return job
 

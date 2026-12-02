@@ -458,7 +458,7 @@ def reuse_trimmed_translation(blocks, previous):
     return result
 
 
-def process(blocks, previous, call, *, before="", after=""):
+def process(blocks, previous, call, *, before="", after="", narration_style=None):
     """Use exact IDs for completeness and bounded repairs; semantic findings remain reviewable evidence."""
     previous = {b["id"]: b for b in previous}
     for block in blocks:
@@ -489,7 +489,10 @@ def process(blocks, previous, call, *, before="", after=""):
         return dict(id=row["id"], source=row["source_text"], speaker=row["source_speaker"])
 
     def texts(row):
-        return dict(original(row), full=row["translated_text"], russian=row["adapted_text"])
+        pair = dict(original(row), full=row["translated_text"], russian=row["adapted_text"])
+        if narration_style:
+            pair["emotion"] = row["emotion"]
+        return pair
 
     def apply_full(block, line):
         if line and usable_text(line.text):
@@ -535,7 +538,12 @@ def process(blocks, previous, call, *, before="", after=""):
                 for b in new:
                     line = adapted.get(b["id"])
                     if line and usable_text(line.text):
-                        b["adapted_text"] = line.text.strip()
+                        from .narration import accept_register
+                        if not narration_style or accept_register(b["source_text"],b["translated_text"],line.text,
+                                                                   b["emotion"],narration_style):
+                            b["adapted_text"] = line.text.strip()
+                        else:
+                            b["rejected_register"] = line.text.strip()
                     b["adaptation_done"] = True
     for batch in batches(blocks):
         with resumable_batch(batch):

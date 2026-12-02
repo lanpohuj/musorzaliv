@@ -62,6 +62,15 @@ FISH_PRONUNCIATIONS = {
     "Bayside": "Бейсайд",
     "Vexys": "Вексис", "GTA": "ГТА", "RPG": "РПГ", "NPC": "НПС", "FPS": "ФПС",
 }
+FISH_GLOSSARY_VERSION = "ru-gaming-v2"
+# Context is matched on the written phrase. Other uses of the same name
+# (such as Fister Industries) keep the original synthesis text.
+FISH_CONTEXTUAL_PRONUNCIATIONS = {
+    "Fister Growler": {
+        "spoken": "Фистер Граулер", "language": "ru", "context": "vehicle name in BWUjs-FxGIU",
+        "evidence": "source audio and existing Fish/Whisper comparison; listening pending",
+    },
+}
 FISH_TERM = re.compile(r"\b(?:" + "|".join(map(re.escape, FISH_PRONUNCIATIONS)) + r")\b", re.I)
 FISH_SPOKEN_FORMS = {term.casefold(): spoken for term, spoken in FISH_PRONUNCIATIONS.items()}
 SPOKEN_VIDEO_NAMES = {
@@ -95,7 +104,7 @@ SPOKEN_VIDEO_NAMES.update({tuple(tokens(term)): "_".join(tokens(term))
                            for term in FISH_PRONUNCIATIONS})
 
 
-def russian_fish_text(text):
+def russian_fish_text(text, *, contextual=False):
     numbers = ("один", "два", "три", "четыре", "пять", "шесть")
 
     def series_name(match):
@@ -103,6 +112,9 @@ def russian_fish_text(text):
         number = int(label) if label.isdigit() else GTA_NUMERALS[label]
         return "ГТА " + numbers[number-1]
 
+    if contextual:
+        for written, rule in FISH_CONTEXTUAL_PRONUNCIATIONS.items():
+            text = re.sub(r"\b" + re.escape(written) + r"\b", rule["spoken"], text, flags=re.I)
     text = re.sub(r"\bGTA\s+(III|II|IV|VI|V|I|[1-6])\b", series_name, text, flags=re.I)
     return FISH_TERM.sub(lambda match: FISH_SPOKEN_FORMS[match[0].casefold()], text)
 

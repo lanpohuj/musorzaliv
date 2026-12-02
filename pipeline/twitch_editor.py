@@ -842,6 +842,9 @@ class EditingModel:
                                "the source and context first, then restore any lost proposition in natural Russian.",
         }
         instruction = instructions.get(stage)
+        if stage in {"full","missing-repair","adapt","semantic-repair"} and context.get("narration_style"):
+            from .narration import Style,prompt
+            instruction += " " + prompt(Style.model_validate(context["narration_style"]))
         if instruction is None:
             instruction = ("Audit the meaning of every requested source/Russian pair. Judge natural Russian "
                            "paraphrase and sentence combinations by meaning, never by identical words. "
@@ -1345,19 +1348,28 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
 def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: EditingModel,
              speech: LocalSpeech, *, available_end: float | None = None, build_captions=True,
              raw_root: Path | None = None, russian_pronunciation: bool = False,
-             alternate_take: bool = False) -> tuple[Path, dict, list[dict]]:
-    from .speech_integrity import russian_fish_text
-    text = russian_fish_text(turn["russian"]) if russian_pronunciation else turn["russian"]
+             alternate_take: bool = False, narration_style=None, nearby=()) -> tuple[Path, dict, list[dict]]:
+    from . import narration
+    from .speech_integrity import FISH_GLOSSARY_VERSION, russian_fish_text
+    original = turn["russian"]
+    text = russian_fish_text(original) if russian_pronunciation or narration_style else original
+    tone = narration.delivery(turn,narration_style,fish.model,nearby=nearby) if narration_style else turn["emotion"]
+    # An identical request can still take the original raw cache path.
+    legacy_text = russian_fish_text(original) if russian_pronunciation else original
+    changed_request = tone != turn["emotion"] or text != legacy_text
+    plan = ([narration.VERSION,FISH_GLOSSARY_VERSION,original,text,tone,"default-prosody"]
+            if changed_request else [])
     common = [DUB_VERSION, "natural-tempo-v1", fish.model, voice_id, turn, available_end,
               speech.provenance("ru", False), dub_verifier_path(), build_captions]
     take_key = ["alternate-take-v1"] if alternate_take else []
     pronunciation_key = [text] if text != turn["russian"] else []
-    identity = stable_id([*common, *take_key, *pronunciation_key])
+    report_key = [narration.VERSION] if narration_style else []
+    identity = stable_id([*common, *take_key, *pronunciation_key, *plan, *report_key])
     target = work / f"{identity}.wav"
     meta = work / f"{identity}.json"
     previous = read_json(meta)
     if previous is None and not alternate_take:
-        verified_take = stable_id([*common, "alternate-take-v1", *pronunciation_key])
+        verified_take = stable_id([*common, "alternate-take-v1", *pronunciation_key,*plan,*report_key])
         previous = read_json(work / f"{verified_take}.json")
         if previous is not None:
             target = work / f"{verified_take}.wav"
@@ -1370,9 +1382,13 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     target = work / f"{identity}.wav"
     limit = turn["end"] - turn["start"]
     result = dict(turn)
-    if text != result["russian"]:
+    if text != result["russian"] or narration_style:
         result["synthesis_text"] = text
-    raw_key = stable_id([fish.model, voice_id, text, result["emotion"], "wav", "normal", *take_key])
+    if narration_style:
+        result["delivery_instructions"] = {"direction":tone,"speed":1,"version":narration.VERSION,
+                                            "glossary_version":FISH_GLOSSARY_VERSION}
+        result["tts_voice_id"] = voice_id
+    raw_key = stable_id([fish.model, voice_id, text, tone, "wav", "normal", *take_key, *plan])
     raw_root = raw_root if raw_root is not None else work / "fish-raw"
     raw_root.mkdir(exist_ok=True)
     raw = raw_root / f"{raw_key}.wav"
@@ -1388,7 +1404,6 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
             if budget:
                 ledger = raw_root / "usage.json"
                 usage = read_json(ledger) or {"bytes": 0, "requests": 0}
-                tone = result["emotion"]
                 spoken_bytes = len(((f"[{tone}] " if tone != "neutral" else "") + text).encode())
                 if usage["bytes"] + spoken_bytes > int(budget):
                     from .river_analysis_state import RiverAnalysisStop
@@ -1400,7 +1415,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 raise FishSynthesisUncertain() from None
             try:
                 try:
-                    audio = fish.synthesize(voice_id, text, result["emotion"])
+                    audio = fish.synthesize(voice_id,text,tone)
                 except FishSynthesisUncertain:
                     raise
                 except EditError:
@@ -1453,6 +1468,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                       tempo=tempo, tts_model=fish.model, redistributed_pauses=[])
         if alternate_take:
             result["tts_take"] = "alternate"
+        if narration_style:
+            result["narration_quality"] = narration.quality(raw_length,actual,tempo,build_captions)
         tmp.replace(target)
         write_json(meta, {"turn": result, "wav_sha256": source_hash(target)})
         return target, result, cues

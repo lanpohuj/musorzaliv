@@ -33,6 +33,7 @@ from typing import Literal
 from .overlay import DEFAULT_MODE, OverlayMode, clean_title, layers
 from . import asr_review, translation_coverage as coverage, analysis_plan, full_story, full_story_run, manual_annotations, narrative
 from . import editorial_preferences as pref
+from . import narration
 from .speech_integrity import source_hash
 from .story_analysis import MAX_STORY_SECONDS, library_from_trace
 from . import twitch_editor as editor
@@ -402,6 +403,15 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     def configure_editorial(settings: pref.Settings):
         profile.configure(settings)
         return profile.summary()
+
+    @app.get("/api/editorial/narration", dependencies=write)
+    def narration_preferences():
+        return profile.narration_style()
+
+    @app.put("/api/editorial/narration", dependencies=write)
+    def configure_narration(style: narration.Style):
+        profile.configure_narration(style)
+        return style
 
     @app.get("/api/editorial/export", dependencies=write)
     def export_editorial():
@@ -1238,20 +1248,36 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             fish.close()
 
     @app.post("/api/voice-sample/{voice_id}", dependencies=write)
-    def voice_sample(voice_id: str):
+    def voice_sample(voice_id: str, styled: bool = False):
         if not editor.VOICE_ID.fullmatch(voice_id):
             raise media.EditError("Введите корректный ID голоса.")
         samples = manager.root / "_voice_samples"
         samples.mkdir(parents=True, exist_ok=True)
-        target = samples / f"{voice_id}.wav"
+        fish = editor.FishVoices()
+        line = "Подожди, ты это видел? У меня один патрон. Ладно, погнали!"
+        example = {"english":"Wait, did you see that? I've got one round. Okay, let's go!",
+                   "russian":line,"emotion":"surprised"}
+        tone = narration.delivery(example,profile.narration_style(),fish.model) if styled else "excited"
+        sample_id = editor.stable_id([narration.VERSION,fish.model,voice_id,line,tone]) if styled else voice_id
+        target = samples / f"{sample_id}.wav"
         if not target.is_file():
-            fish = editor.FishVoices()
-            temporary = target.with_name(f"{voice_id}-{secrets.token_hex(5)}.partial.wav")
+            temporary = target.with_name(f"{sample_id}-{secrets.token_hex(5)}.partial.wav")
+            dispatch = target.with_suffix(".request")
             try:
-                temporary.write_bytes(fish.synthesize(
-                    voice_id, "Подожди, ты это видел? У меня один патрон. Ладно, погнали!", "excited"))
+                try:
+                    dispatch.touch(exist_ok=False)
+                except FileExistsError:
+                    raise media.EditError("Этот образец уже запрошен. Проверьте результат перед повтором.") from None
+                try:
+                    temporary.write_bytes(fish.synthesize(voice_id,line,tone))
+                except editor.FishSynthesisUncertain:
+                    raise
+                except media.EditError:
+                    dispatch.unlink()
+                    raise
                 media.probe(temporary, require_video=False)
                 temporary.replace(target)
+                dispatch.unlink()
             finally:
                 fish.close()
                 temporary.unlink(missing_ok=True)

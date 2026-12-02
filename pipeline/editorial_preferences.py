@@ -12,6 +12,7 @@ import unicodedata
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 from .twitch_media import EditError
+from .narration import Style as NarrationStyle
 
 VERSION = "editorial-preferences-v1"
 Genre = Literal["gameplay", "guide", "talk", "other"]
@@ -116,6 +117,17 @@ class Preferences:
     def configure(self, settings):
         with self.connection() as db:
             db.execute("INSERT OR REPLACE INTO configuration VALUES(1, ?)", (settings.model_dump_json(),))
+
+    def narration_style(self):
+        if not self.path.exists():
+            return NarrationStyle()
+        with self.connection() as db:
+            row = db.execute("SELECT document FROM configuration WHERE id = 2").fetchone()
+            return NarrationStyle.model_validate_json(row[0]) if row else NarrationStyle()
+
+    def configure_narration(self, style):
+        with self.connection() as db:
+            db.execute("INSERT OR REPLACE INTO configuration VALUES(2, ?)", (style.model_dump_json(),))
 
     def put(self, item):
         with self.connection() as db:
