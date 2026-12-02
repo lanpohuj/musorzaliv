@@ -135,6 +135,41 @@ def bounded_advance(previous, current, source, minimum=SPEECH_GAP_SECONDS, *, ma
     return max(0., min(room, maximum, gap-minimum+.05))
 
 
+def repair_advance(previous, current, source):
+    """Close a gap following a shorter Russian reading, with verified adjacent anchors."""
+    left = (previous.get("source_span") or {}).get("end")
+    right = (current.get("source_span") or {}).get("start")
+    adjacent = (left is not None and right is not None and 0 <= right-left <= .30
+                and previous.get("role") == current.get("role"))
+    return min(.85, bounded_advance(previous, current, source, manual_same_voice=adjacent))
+
+
+def retime_voice(path, target, before, after):
+    """Move complete verified PCM slots without stretching, clipping or resynthesis."""
+    with wave.open(str(path), "rb") as source:
+        params = source.getparams()
+        audio = source.readframes(params.nframes)
+    rate, stride = params.framerate, params.nchannels * params.sampwidth
+    result = bytearray(audio)
+    moves = []
+    occupied = 0
+    for old, new in zip(before, after, strict=True):
+        start, end = (round(old[key]*rate) for key in ("start", "end"))
+        dest = round(new["start"]*rate)
+        if not 0 <= start < end <= params.nframes or dest < occupied or dest+end-start > params.nframes:
+            raise ValueError("PCM dialogue slots overlap or exceed the source track")
+        occupied = dest+end-start
+        if start != dest:
+            moves.append((start*stride, end*stride, dest*stride))
+    for start, end, _ in moves:
+        result[start:end] = bytes(end-start)
+    for start, end, dest in moves:
+        result[dest:dest+end-start] = audio[start:end]
+    with wave.open(str(target), "wb") as output:
+        output.setparams(params)
+        output.writeframes(result)
+
+
 def uncovered_speech(spans, timeline, minimum=SPEECH_GAP_SECONDS):
     """Report continuous English speech without Russian sound for manual QA."""
     occupied = sorted((turn["start"]+word["start"], turn["start"]+word["end"])

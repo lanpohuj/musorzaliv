@@ -9,6 +9,37 @@ from pipeline import twitch_media as media
 
 
 class DubSyncTests(unittest.TestCase):
+    def test_cached_voice_retime_preserves_pcm_and_original(self):
+        import wave
+        from pipeline import dub_timing
+        with TemporaryDirectory() as directory:
+            path = Path(directory)/"voice.wav"
+            target = Path(directory)/"voice-repaired.wav"
+            pattern = b"\x42\x01"*200
+            original = bytes(1200)+pattern+bytes(400)
+            with wave.open(str(path),"wb") as out:
+                out.setparams((1,2,1000,1000,"NONE",""))
+                out.writeframes(original)
+            dub_timing.retime_voice(path,target,[dict(start=.6,end=.8)],[dict(start=.5,end=.7)])
+            with wave.open(str(target),"rb") as repaired:
+                self.assertEqual(repaired.readframes(1000), bytes(1000)+pattern+bytes(600))
+            with wave.open(str(path),"rb") as unchanged:
+                self.assertEqual(unchanged.readframes(1000), original)
+
+    def test_repair_advances_verified_same_voice_across_a_compression_gap(self):
+        from pipeline import dub_timing
+        left = {"start":18.46,"end":26.401,"role":"streamer","source_span":{"end":127.74},
+                "heard_words":[{"start":7.24,"end":7.74}]}
+        right = {"start":28.44,"end":29.50,"role":"streamer","source_span":{"start":127.82},
+                 "heard_words":[{"start":0.,"end":.84}]}
+        spans = [[15.18,45.62]]
+        shift = dub_timing.repair_advance(left,right,spans)
+        self.assertGreater(shift,.65)
+        self.assertLessEqual(shift,.85)
+        self.assertEqual(dub_timing.uncovered_speech(spans,[left,{**right,"start":right["start"]-shift}])[0],
+                         [15.18,25.7])
+        self.assertEqual(dub_timing.repair_advance(left,{**right,"role":"guest"},spans),.25)
+
     def test_align_turns_to_speech_snaps_to_word_timestamps(self):
         script = editor.Script(
             turns=[

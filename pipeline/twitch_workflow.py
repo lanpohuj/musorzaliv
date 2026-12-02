@@ -1505,7 +1505,10 @@ class Job:
                         _, black_end = runs[0]
                         if dub_timing.editorial_intro_start(rows, black_end) is not None:
                             clip["visual_lead_frames"] = ceil(black_end*media.FPS)+1
-            if self.reuse_appearance(data, clip):
+            if data.get("repair_delivery") and self.repair_cached_gap(data, clip):
+                self.update(clips=clips)
+            repairing_gap = bool(data.get("repair_delivery") and clip.get("dub_gaps"))
+            if not repairing_gap and self.reuse_appearance(data, clip):
                 if clip.get("overlay_title"):
                     used_titles.add(clip["overlay_title"]["text"].casefold())
                 self.update(clips=clips)
@@ -1580,8 +1583,8 @@ class Job:
             identity = self.preview_identity(data, clip)
             target = work / "preview.mp4"
             prepared = editor.read_json(work / "prepared.json")
-            if target.is_file() and clip.get("preview_key") == identity and prepared and prepared["key"] == identity:
-                voice = work / "voice.wav"
+            if not repairing_gap and target.is_file() and clip.get("preview_key") == identity and prepared and prepared["key"] == identity:
+                voice = self.prepared_voice(work, prepared)
                 if self.valid_voice_evidence(data, clip, prepared, voice if prepared["voice"] else None):
                     if clip.pop("manual_error", None) is not None:
                         self.update(clips=clips)
@@ -1700,8 +1703,9 @@ class Job:
                     raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
                 if auto and resolved:
                     same_voice = (data.get("manual_mode") and not ad and resolved[-1]["role"] == spoken["role"])
-                    advance = dub_timing.bounded_advance(resolved[-1], spoken, source_speech,
-                                                        manual_same_voice=bool(same_voice))
+                    advance = (dub_timing.repair_advance(resolved[-1], spoken, source_speech) if repairing_gap else
+                               dub_timing.bounded_advance(resolved[-1], spoken, source_speech,
+                                                         manual_same_voice=bool(same_voice)))
                     if split is not None and spoken["start"] >= split:
                         advance = min(advance, spoken["start"]-split)
                     if advance:
@@ -1726,8 +1730,16 @@ class Job:
             if clip.get("tts_issues"):
                 raise media.EditError(f"«{clip['title']}»: проверьте реплики дубляжа ({len(clip['tts_issues'])}).")
             voice = work / "voice.wav" if parts else None
-            if voice:
-                media.voice_track(parts, clip["end"] - clip["start"], voice)
+            if voice and data.get("repair_delivery"):
+                track = editor.stable_id([(p["start"], p["end"], p["path"].name) for p in parts])
+                voice = work / f"voice-{track}.wav"
+            if voice and (not data.get("repair_delivery") or not voice.is_file()):
+                temporary_voice = voice.with_suffix(".partial.wav")
+                try:
+                    media.voice_track(parts, clip["end"] - clip["start"], temporary_voice)
+                    temporary_voice.replace(voice)
+                finally:
+                    temporary_voice.unlink(missing_ok=True)
             timed = self.caption_words(resolved, transcript) if captions_enabled else []
             dialogue = (dict(source_speech=source_speech, clip_source_start=clip["start"],
                              audition_gaps=dub_timing.uncovered_speech(source_speech, resolved))
@@ -1739,7 +1751,7 @@ class Job:
                                     preserve_frame=mode == "title_only", dialogue=dialogue,
                                     **self.appearance_args(data, clip, timed))
             measurements = media.measure_dub_sync(target, voice, resolved) if voice else []
-            editor.write_json(work / "prepared.json", {"key": identity, "voice": bool(voice),
+            editor.write_json(work / "prepared.json", {"key": identity, "voice": bool(voice), "voice_file": voice.name if voice else None,
                                                        "media_key": self.media_identity(data, clip), "timed_words": timed,
                                                        "cues": cues, "duration": duration, "timeline": resolved,
                                                        "title": title, "overlay_mode": mode,
@@ -1834,6 +1846,13 @@ class Job:
         appearance = effective(data, clip)
         return {"appearance": appearance, "timed_words": timed_words} if appearance else {}
 
+    @staticmethod
+    def prepared_voice(work, prepared):
+        name = prepared.get("voice_file") or "voice.wav"
+        if not re.fullmatch(r"voice(?:-[a-f0-9]{20})?\.wav", name):
+            raise media.EditError("Путь к сохранённой озвучке недействителен.")
+        return work / name
+
     def prepared_media(self, data, clip, *, migrate=False):
         work = self.folder / clip["id"]
         file = work / "prepared.json"
@@ -1848,10 +1867,57 @@ class Job:
                 editor.write_json(file, prepared)
         if prepared.get("media_key") != key:
             return None
-        voice = work / "voice.wav" if prepared["voice"] else None
+        voice = self.prepared_voice(work, prepared) if prepared["voice"] else None
         if not self.valid_voice_evidence(data, clip, prepared, voice):
             return None
         return prepared, voice
+
+    def repair_cached_gap(self, data, clip):
+        cached = self.prepared_media(data, clip)
+        if not cached or not clip.get("dub_gaps") or self._ad(data, clip)[0]:
+            return False
+        prepared, voice = cached
+        if not voice:
+            return False
+        before, dialogue = prepared["timeline"], prepared["dialogue"]
+        spans = dialogue["source_speech"]
+        after = []
+        cues = []
+        for turn in before:
+            shift = 0.
+            if after:
+                shift = max(0., dub_timing.repair_advance(after[-1], turn, spans))
+            if shift:
+                turn = dict(turn, cached_gap_repair_s=round(shift, 4))
+                for key in ("start","end","output_slot_start","output_audio_end","output_speech_start","output_speech_end"):
+                    if key in turn:
+                        turn[key] -= shift
+                turn["output_captions"] = [dict(c, start=c["start"]-shift, end=c["end"]-shift)
+                                           for c in turn.get("output_captions", [])]
+            after.append(turn)
+            cues.extend(turn.get("output_captions", []))
+        if after == before or dub_timing.uncovered_speech(spans, after):
+            return False
+        work = voice.parent
+        key = editor.stable_id([prepared["voice_sha256"], [(t["start"], t["end"]) for t in after]])
+        target = work / f"voice-{key}.wav"
+        temporary = target.with_suffix(".partial.wav")
+        try:
+            dub_timing.retime_voice(voice, temporary, before, after)
+            temporary.replace(target)
+        except ValueError:
+            return False
+        finally:
+            temporary.unlink(missing_ok=True)
+        prepared.update(timeline=after, voice_file=target.name, voice_sha256=source_hash(target),
+                        dialogue={**dialogue, "audition_gaps":[]}, preview_measurements=[])
+        if prepared.get("timed_words"):
+            prepared["timed_words"] = self.caption_words(after)
+        if prepared.get("cues"):
+            prepared["cues"] = cues
+        editor.write_json(work / "prepared.json", prepared)
+        clip.update(dub_gaps=[], dub_status="ready", preview_key=None, spoken=after)
+        return True
 
     def reuse_appearance(self, data, clip):
         if not data.get("source"):
@@ -1998,7 +2064,7 @@ class Job:
             ad, ad_info = self._ad(data, clip)
             target = staging / filename
             existing = self.output / filename
-            voice = work / "voice.wav" if prepared["voice"] else None
+            voice = self.prepared_voice(work, prepared) if prepared["voice"] else None
             if not self.valid_voice_evidence(data, clip, prepared, voice):
                 raise media.EditError("Проверенная русская дорожка отсутствует или изменилась. Пересоберите предпросмотр.")
             if appearance_only and clip.get("dub_gaps"):
