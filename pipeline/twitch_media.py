@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from .subtitles import format_ass_time
 from .overlay import title_event, title_style
-from .studio_appearance import Appearance, FONT_FILES, ass_color, measuring_font, safe_area, title_lines
+from .studio_appearance import Appearance, FONT_FILES, ass_color, gameplay_geometry, measuring_font, safe_area, title_lines
 
 ASR_AUDIO_FILTER = "highpass=f=85,dynaudnorm"
 ASR_SAMPLE_RATE = 16000
@@ -614,11 +614,20 @@ def build_ducking_volume_expr(intervals: list[tuple[float, float]], base_vol: fl
     return partition(0, len(merged))
 
 
-def _fit_stream(graph: list[str], source: str, output: str, width: int, height: int, video) -> None:
+def _fit_stream(graph: list[str], source: str, output: str, width: int, height: int, video, media: Media) -> None:
     small_w, small_h = max(2, width // 8 * 2), max(2, height // 8 * 2)
     sharp_w = max(2, round(width*video["zoom"]/2)*2)
     sharp_h = max(2, round(height*video["height"]/1920/2)*2)
     center = round(video["center_y"]*height/1920)
+    explicit = video.get("framing", "layout") != "layout"
+    if explicit:
+        sw, sh, cw, ch, cx, cy, x, y = gameplay_geometry(video, media.width, media.height, width, height)
+        foreground = f"scale={sw}:{sh},crop={cw}:{ch}:{cx}:{cy},setsar=1"
+        origin = f"{x}:{y}"
+    solid = video.get("fit") in {"clean", "preserve", "cover"}
+    if explicit and solid:
+        graph.append(f"[{source}]{foreground},pad={width}:{height}:{origin}:color=0x090a0e[{output}]")
+        return
     if video.get("fit") == "cover":
         zoom = max(1., video["zoom"])
         scaled_w, scaled_h = round(width*zoom/2)*2, round(height*zoom/2)*2
@@ -632,14 +641,20 @@ def _fit_stream(graph: list[str], source: str, output: str, width: int, height: 
                      f"'max(0,min(oh-ih,{center}-ih/2))':color=0x090a0e,setsar=1[{output}]")
         return
     blur = f",boxblur={video['blur']}:2" if video["blur"] else ""
+    background_zoom = video.get("background_zoom", 1)
+    background_w = math.ceil(small_w * background_zoom / 2) * 2
+    background_h = math.ceil(small_h * background_zoom / 2) * 2
+    if not explicit:
+        foreground = (f"scale={sharp_w}:{sharp_h}:force_original_aspect_ratio=decrease:"
+                      "force_divisible_by=2,setsar=1")
+        origin = f"(W-w)/2:'max(0,min(H-h,{center}-h/2))'"
     graph.extend([
         f"[{source}]split=2[{output}soft][{output}sharp]",
-        f"[{output}soft]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,"
+        f"[{output}soft]scale={background_w}:{background_h}:force_original_aspect_ratio=increase,"
         f"crop={small_w}:{small_h}{blur},eq=brightness={video['background']}:saturation=0.8,"
         f"scale={width}:{height},setsar=1[{output}background]",
-        f"[{output}sharp]scale={sharp_w}:{sharp_h}:force_original_aspect_ratio=decrease:"
-        f"force_divisible_by=2,setsar=1[{output}foreground]",
-        f"[{output}background][{output}foreground]overlay=(W-w)/2:'max(0,min(H-h,{center}-h/2))'[{output}]",
+        f"[{output}sharp]{foreground}[{output}foreground]",
+        f"[{output}background][{output}foreground]overlay={origin}[{output}]",
     ])
 
 
@@ -683,7 +698,7 @@ def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
         section = f"[p{i}]trim=start_frame={lo}:end_frame={hi},setpts=PTS-STARTPTS"
         if box is None:
             graph.append(section + f"[gameinput{i}]")
-            _fit_stream(graph, f"gameinput{i}", f"v{i}", width, height, video)
+            _fit_stream(graph, f"gameinput{i}", f"v{i}", width, height, video, source)
             positions.append((lo / FPS, hi / FPS, 1490))
             title_positions.append((lo/FPS, hi/FPS, None))
             continue
@@ -752,9 +767,10 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     if fit == "preserve" or (preserve_frame and fit not in {"camera", "cover"}):
         # Explicit camera/cover presets opt into cropping. Legacy title-only
         # projects keep the entire original frame until the user chooses one.
-        video = {**video, "zoom": min(1., video["zoom"])}
+        if video.get("framing", "layout") == "layout":
+            video = {**video, "zoom": min(1., video["zoom"])}
         clip = {**clip, "camera_mode": "off"}
-    if fit in {"classic", "clean", "cover"}:
+    if fit in {"classic", "clean", "cover"} or video.get("framing", "layout") != "layout":
         clip = {**clip, "camera_mode": "off"}
     if fit == "preserve":
         cues, timed_words = (), ()

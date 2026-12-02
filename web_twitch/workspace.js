@@ -44,7 +44,7 @@ function studioTab(tab) {
     document.querySelector('[data-studio-tab="' + current + '"]').setAttribute("aria-pressed", String(visible));
   }
   if (tab !== "editor") workspace.editor?.suspend();
-  if (tab !== "ready") document.querySelectorAll("#files video").forEach(player => player.pause());
+  if (tab !== "ready") pauseInlineExports();
   if (tab === "editor") showStudioEditor();
   if (tab === "ready" && !state.busy) {
     const id = state.id;
@@ -321,7 +321,9 @@ function studioEditor(clip, presets) {
   const zoom = element("select", {}, [new Option("100%", "1"), new Option("85%", ".85"), new Option("70%", ".7")]);
   zoom.setAttribute("aria-label","Масштаб предпросмотра");
   zoom.addEventListener("change", () => player.style.setProperty("--view-zoom",zoom.value));
-  toolBar.append(titleTool,gameTool,guideButton,zoom);
+  toolBar.append(titleTool,gameTool,guideButton,element("label",{className:"studio-view-zoom"},[
+    element("span",{textContent:"Масштаб предпросмотра"}),zoom
+  ]));
   const audioNote = element("small", {className:"muted", textContent:"Исходный звук"});
   const clock = element("output",{className:"workspace-meta"});
   const jump = element("input",{type:"number",min:0,step:.1,className:"studio-jump",placeholder:"Сек."});
@@ -472,10 +474,13 @@ function studioEditor(clip, presets) {
   }
 
   function syncControl(group, key) {
-    const input = controls.get(group+"."+key);
-    if (input) input.value = values[group][key];
-    const slider = controls.get(group+"."+key+".slider");
-    if (slider) slider.value = values[group][key];
+    const name = group+"."+key;
+    const value = ["video.zoom","video.background_zoom"].includes(name)
+      ? Math.round((values[group][key] ?? 1)*100) : values[group][key];
+    for (const suffix of ["",".slider"]) {
+      const input = controls.get(name+suffix);
+      if (input) input.value = value;
+    }
   }
 
   handle.addEventListener("pointerdown", event => {
@@ -484,7 +489,8 @@ function studioEditor(clip, presets) {
     const box = boxes[tool];
     remember();
     drag = {tool, id:event.pointerId, left:event.clientX, top:event.clientY,
-      x:box.x, y:box.y, height:box.height, viewport:player.getBoundingClientRect()};
+      x:box.x, y:box.y, height:box.height, viewport:player.getBoundingClientRect(),
+      panX:box.panX, panY:box.panY, centerX:values.video.center_x ?? 540, centerY:values.video.center_y};
     clearTimeout(timer);
     generation++;
     image.hidden = true;
@@ -503,7 +509,10 @@ function studioEditor(clip, presets) {
       values.title.y = Math.round(studioClamp(drag.y+dy,Math.max(200,top),Math.min(1520,bottom-drag.height)));
       for (const key of ["placement","x","y"]) syncControl("title",key);
     } else {
-      values.video.center_y = Math.round(studioClamp(drag.y+drag.height/2+dy,240,1680));
+      const dx = (event.clientX-drag.left) * studioCanvasWidth / drag.viewport.width;
+      if (drag.panX) values.video.center_x = Math.round(studioClamp(drag.centerX+dx*1080/drag.panX,0,1080));
+      const center = drag.panY ? drag.centerY+dy*1440/drag.panY : drag.y+drag.height/2+dy;
+      values.video.center_y = Math.round(studioClamp(center,240,1680));
       syncControl("video","center_y");
     }
     preset.value = "";
@@ -711,7 +720,7 @@ function studioEditor(clip, presets) {
     controls.clear();
     const main = {"Заголовок":["title.font","title.size","title.color","title.border_color","title.border",
         "title.placement","title.timing","title.start","title.end","title.animated"],
-      "Видео и вебка":["video.zoom","video.center_y","video.webcam","video.webcam_position"],
+      "Видео и вебка":["video.center_y","video.webcam","video.webcam_position"],
       "Субтитры":appearanceFields.captions.map(([key]) => "captions."+key),
       "Фон":["video.blur","video.background","video.safe_area"]};
     const buckets = Object.fromEntries(Object.keys(main).map(key => [key,[]]));
@@ -742,7 +751,7 @@ function studioEditor(clip, presets) {
           "video.center_y":"Положение видео","title.placement":"Положение заголовка"}[name]
           || (group === "captions" ? label + " · субтитры" : label);
         const bucket = Object.keys(main).find(key => main[key].includes(name));
-        const sliderNames = {"title.size":"Размер заголовка", "video.center_y":"Сдвиг видео", "video.zoom":"Масштаб игрового кадра",
+        const sliderNames = {"title.size":"Размер заголовка", "video.center_y":"Сдвиг видео",
           "video.webcam":"Высота вебки", "video.blur":"Размытие фона", "video.background":"Яркость фона"};
         if (sliderNames[name]) {
           const slider = element("input",{type:"range",min:kind,max,step:step || 1,value:values[group][key]});
@@ -758,6 +767,59 @@ function studioEditor(clip, presets) {
         }
       }
     }
+    function changeVideo(next, key) {
+      remember(key);
+      Object.assign(values.video,next);
+      syncControl("video","center_y");
+      preset.value = "";
+      updateLayoutControls();
+      schedule();
+    }
+
+    function scaleField(key, label) {
+      const name = "video."+key;
+      const input = element("input",{type:"number",step:1});
+      const slider = element("input",{type:"range",step:1});
+      slider.setAttribute("aria-label",label);
+      controls.set(name,input);
+      controls.set(name+".slider",slider);
+      for (const field of [input,slider]) {
+        field.addEventListener("input",() => {
+          if (field.value && field.checkValidity()) changeVideo({[key]:field.valueAsNumber/100},name);
+        });
+      }
+      const reset = button("100%",() => changeVideo({[key]:1}));
+      reset.setAttribute("aria-label","Сбросить: "+label);
+      controls.set(name+".reset",reset);
+      return element("div",{className:"studio-scale"},[
+        field(label+" (%)",input),reset,slider
+      ]);
+    }
+
+    const framing = element("select",{},[new Option("Как в макете","layout"),
+      new Option("Вписать целиком","contain"),new Option("Увеличить с обрезкой","crop")]);
+    framing.addEventListener("change", () => changeVideo({framing:framing.value, crop_target:"width",
+      zoom:framing.value === "contain" ? Math.min(1,values.video.zoom) : values.video.zoom}));
+    controls.set("video.framing",framing);
+    const framingField = field("Кадрирование",framing);
+    framingField.classList.add("studio-scale-mode");
+    const shortcuts = element("div",{className:"studio-scale-actions"},[
+      button("Вписать",() => changeVideo({framing:"contain",zoom:1,center_x:540,center_y:960})),
+      button("Заполнить ширину",() => changeVideo({framing:"crop",crop_target:"width",zoom:1,center_x:540,center_y:960})),
+      button("Заполнить область",() => changeVideo({framing:"crop",crop_target:"area",zoom:1,center_x:540,center_y:960})),
+      button("По центру",() => changeVideo({center_x:540,center_y:960})),
+      button("Сбросить масштаб",() => changeVideo({zoom:1})),
+    ]);
+    const framingNote = element("small",{className:"studio-scale-note"});
+    const webcamNote = element("small",{className:"studio-scale-note"});
+    const backgroundNote = element("small",{className:"studio-scale-note"});
+    controls.set("framingNote",framingNote);
+    controls.set("webcamNote",webcamNote);
+    controls.set("backgroundNote",backgroundNote);
+    buckets["Видео и вебка"].unshift(framingField, framingNote,
+      scaleField("zoom","Масштаб игрового видео"),shortcuts);
+    buckets["Видео и вебка"].push(webcamNote);
+    buckets["Фон"].unshift(scaleField("background_zoom","Масштаб фона"),backgroundNote);
     const mode = element("select",{},[new Option("Как в проекте",""),new Option("Только заголовок","title_only"),
       new Option("Только субтитры","subtitles_only"),new Option("Заголовок + субтитры","subtitles_and_title")]);
     mode.value = values.overlay_mode || "";
@@ -800,19 +862,47 @@ function studioEditor(clip, presets) {
   }
 
   function updateLayoutControls() {
-    const fit = values.video.fit;
+    const {fit,framing = "layout",crop_target} = values.video;
     const mode = values.overlay_mode || config?.project_overlay_mode || state.job.overlay_mode;
     const solid = fit === "clean" || fit === "preserve";
-    const preserve = solid || (mode === "title_only" && !["cover","camera"].includes(fit));
-    for (const name of ["video.zoom","video.zoom.slider"]) {
-      const input = controls.get(name);
-      input.min = fit === "cover" ? 1 : .5;
-      input.max = preserve ? 1 : 1.8;
-      input.title = preserve ? "До полной ширины, чтобы сохранить края кадра" : "";
+    const preserve = framing === "contain" || framing === "layout" &&
+      (solid || (mode === "title_only" && !["cover","camera"].includes(fit)));
+    const hasWebcam = Boolean(config?.cameras.length);
+    const webcam = framing === "layout" && hasWebcam && !preserve && !["classic","cover"].includes(fit);
+    const onlyWebcam = webcam && config.cameras[0][0] === 0
+      && config.cameras.at(-1)[1] >= config.duration - 1/30
+      && config.cameras.every(([start],index) => index === 0 || config.cameras[index-1][1] === start);
+    controls.get("video.framing").value = framing;
+    controls.get("framingNote").textContent = framing === "crop" || framing === "layout" && fit === "cover"
+      ? "При обрезке элементы игры и встроенные субтитры могут выйти за границы."
+      : preserve ? "Края кадра сохраняются. Для масштаба выше 100% включите обрезку."
+      : "Режим «Как в макете» использует исходные настройки.";
+    const fullArea = framing === "crop" && crop_target === "area" && values.video.height === 1920;
+    const inapplicable = solid || fit === "cover" || onlyWebcam || fullArea;
+    for (const [key,min,max,disabled] of [
+      ["zoom",(framing === "layout" && fit === "cover" || framing === "crop" && crop_target === "area") ? 100 : 50,
+        preserve ? 100 : 180,onlyWebcam],
+      ["background_zoom",100,250,inapplicable],
+    ]) {
+      for (const suffix of ["",".slider"]) Object.assign(controls.get("video."+key+suffix),{min,max,disabled});
+      controls.get("video."+key+".reset").disabled = disabled;
+      const visible = studioClamp(Math.round((values.video[key] ?? 1)*100),min,max);
+      controls.get("video."+key).value = controls.get("video."+key+".slider").value = visible;
     }
+    const webcamNote = controls.get("webcamNote");
+    webcamNote.hidden = webcam;
+    webcamNote.textContent = hasWebcam ? "Отдельная панель вебки доступна в совместимом макете в режиме «Как в макете»."
+      : "Для этого клипа область вебки не задана.";
+    for (const name of ["video.webcam","video.webcam.slider","video.webcam_position"]) {
+      const input = controls.get(name);
+      input.disabled = !webcam;
+      input.closest("label").hidden = !webcam;
+    }
+    controls.get("backgroundNote").textContent = fullArea ? "Игровое видео закрывает весь фон."
+      : inapplicable ? "В этом макете нет размытого фонового слоя. Выберите «Классическое игровое», чтобы настроить фон." : "";
     for (const name of ["video.blur","video.background"]) for (const suffix of ["",".slider"]) {
       const input = controls.get(name+suffix);
-      input.disabled = solid || fit === "cover";
+      input.disabled = inapplicable;
       input.title = input.disabled ? "У этого макета фон фиксирован" : "";
     }
   }
@@ -849,13 +939,30 @@ function studioEditor(clip, presets) {
 
   async function commit(batch) {
     const picked = state.job.clips.filter(c => c.selected);
+    const saved = JSON.parse(original)[0];
+    const before = JSON.stringify(saved) === JSON.stringify(values)
+      ? current.previous_style?.appearance || saved : saved;
+    const fields = [];
+    if (batch && !preset.value) {
+      for (const group of ["video","title","captions"]) {
+        for (const [key,value] of Object.entries(values[group])) {
+          if (value !== before[group]?.[key]) fields.push(group+"."+key);
+        }
+      }
+      if (values.overlay_mode !== before.overlay_mode) fields.push("overlay_mode");
+      if (fields.includes("video.zoom") && values.video.framing === "crop") {
+        fields.push("video.framing","video.crop_target");
+      }
+    }
     if (batch && picked.some(c => c.appearance && JSON.stringify(c.appearance) !== JSON.stringify(values))) {
       if (!await confirmStudio("Применить стиль к подборке?",
-        "Индивидуальное оформление выбранных клипов будет заменено. Заголовки сохранятся.")) return;
+        fields.length ? "У выбранных клипов изменятся только отредактированные параметры. Заголовки сохранятся."
+          : "Индивидуальное оформление выбранных клипов будет заменено. Заголовки сохранятся.")) return;
     }
     const payload = {appearance:values,preset:preset.value || null};
     if (batch) Object.assign(payload,{scope:"selected",clip_ids:picked.map(c => c.id),overwrite:true});
     else Object.assign(payload,{clip_id:clip.id,title:title.value});
+    if (fields.length) payload.appearance_fields = [...new Set(fields)];
     return updateStyle(payload);
   }
 

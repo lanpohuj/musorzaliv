@@ -1,0 +1,11 @@
+[
+  {"source":[640,360],"video":{"framing":"contain","zoom":1},"geometry":[540,304,540,304,0,0,0,328]},
+  {"source":[640,360],"video":{"framing":"contain","zoom":0.75},"geometry":[406,228,406,228,0,0,68,366]},
+  {"source":[640,360],"video":{"framing":"crop","zoom":1.25},"geometry":[676,380,540,380,68,0,0,290]},
+  {"source":[640,360],"video":{"framing":"crop","zoom":1.5},"geometry":[810,456,540,456,136,0,0,252]},
+  {"source":[640,360],"video":{"framing":"crop","zoom":1.8},"geometry":[972,546,540,546,216,0,0,208]},
+  {"source":[640,360],"video":{"framing":"crop","zoom":1.5,"center_x":0},"geometry":[810,456,540,456,270,0,0,252]},
+  {"source":[640,360],"video":{"framing":"crop","crop_target":"area","zoom":1},"geometry":[1706,960,540,960,584,0,0,0]},
+  {"source":[360,640],"video":{"framing":"contain","zoom":1},"geometry":[540,960,540,960,0,0,0,0]},
+  {"source":[360,640],"video":{"framing":"crop","zoom":1.25,"center_y":1680},"geometry":[676,1200,540,960,68,0,0,0]}
+]

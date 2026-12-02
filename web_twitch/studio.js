@@ -130,7 +130,9 @@ async function openJob(id) {
     return;
   }
   disposeStudioEditor();
-  for (const id of ["studio-compare","studio-diagnostics","studio-confirm"]) if ($(id).open) $(id).close();
+  for (const id of ["studio-export-player","studio-compare","studio-diagnostics","studio-confirm"])
+    if ($(id).open) $(id).close();
+  pauseInlineExports();
   const generation = ++state.generation;
   state.id = id;
   state.job = null;
@@ -251,6 +253,10 @@ function apply(job, keepDraft = false, fromPoll = false) {
   renderWorkspace(job);
 }
 
+function pauseInlineExports() {
+  $("files").querySelectorAll("video").forEach(video => video.pause());
+}
+
 function renderExports(job) {
   const rows = (job.exports || (job.files || []).map(file => ({file,title:file})))
     .slice().sort((a,b) => Number(Boolean(b.current))-Number(Boolean(a.current)) || (b.version || 1)-(a.version || 1));
@@ -259,6 +265,7 @@ function renderExports(job) {
     job.clips.map(c => [c.id,c.selected,c.restyle_ready,c.appearance_current])]);
   if (state.exportsSignature === signature) return;
   state.exportsSignature = signature;
+  pauseInlineExports();
   const grouped = new Map();
   for (const row of rows) {
     const key = row.clip_id || row.file;
@@ -277,12 +284,30 @@ function renderExports(job) {
       row.appearance_preset || (row.appearance ? "Свой стиль" : ""),
       row.qa_status === "passed" ? "Проверен" : "Сохранённый экспорт"].filter(Boolean).join(" · ");
   }
-  function preview(row) {
-    const details = element("details",{},[element("summary",{textContent:"Предпросмотр"})]);
+  function expand(row) {
+    pauseInlineExports();
+    $("studio-export-heading").textContent = row.title + " · " + versionText(row);
+    $("studio-export-screen").replaceChildren(movie(row));
+    $("studio-export-player").showModal();
+  }
+  function preview(row, archived = false) {
+    const details = element("details",{className:"studio-inline-export"},[
+      element("summary",{textContent:archived ? "Посмотреть" : "Предпросмотр"})]);
     details.addEventListener("toggle",() => {
-      const video = details.querySelector("video");
-      if (!details.open) video?.pause();
-      else if (!video) details.append(movie(row));
+      if (!details.open) {
+        details.querySelector("video")?.pause();
+        details.querySelector(".studio-inline-media")?.remove();
+        return;
+      }
+      pauseInlineExports();
+      for (const other of $("files").querySelectorAll(".studio-inline-export[open]"))
+        if (other !== details) other.open = false;
+      if (!details.querySelector("video")) {
+        const video = movie(row);
+        details.append(element("div",{className:"studio-inline-media"},[
+          video,button("Развернуть",() => expand(row)),
+        ]));
+      }
     });
     return details;
   }
@@ -310,6 +335,7 @@ function renderExports(job) {
     return controls;
   }
   function compare(versions) {
+    pauseInlineExports();
     const dialog = $("studio-compare");
     const content = $("studio-compare-players");
     const options = index => versions.map((row,i) =>
@@ -333,8 +359,14 @@ function renderExports(job) {
     if (older.length) commands.append(button("Сравнить версии",() => compare(versions)));
     const history = element("details",{className:"studio-version-history"},[
       element("summary",{textContent:"История версий · "+older.length})]);
+    history.addEventListener("toggle", () => {
+      if (!history.open) {
+        history.querySelectorAll("video").forEach(video => video.pause());
+        history.querySelectorAll(".studio-inline-export[open]").forEach(details => { details.open = false; });
+      }
+    });
     for (const row of older) history.append(element("article",{className:"studio-version-row"},[
-      element("strong",{textContent:row.title}),element("small",{textContent:metadata(row)}),preview(row),actions(row,true),
+      element("strong",{textContent:row.title}),element("small",{textContent:metadata(row)}),preview(row,true),actions(row,true),
     ]));
     return element("li",{className:"studio-export-group"},[
       element("div",{className:"studio-export-cover"},[...(latest.clip_id ? [
@@ -1294,7 +1326,7 @@ const appearanceFonts = ["Dela Gothic One", "Montserrat ExtraBold", "Obelix Pro"
 const appearanceFields = {
   video: [
     ["safe_area", "Безопасные поля", [["universal", "Общие"], ["tiktok", "TikTok"], ["shorts", "YouTube Shorts"]]],
-    ["center_y", "Центр видео по вертикали", 240, 1680], ["zoom", "Масштаб", .5, 1.8, .05],
+    ["center_y", "Центр видео по вертикали", 240, 1680],
     ["height", "Макс. высота видео", 300, 1920], ["blur", "Размытие", 0, 24],
     ["background", "Яркость фона", -.65, .15, .01], ["webcam", "Высота вебки, %", 25, 60],
     ["webcam_position", "Вебка", [["top", "Сверху"], ["bottom", "Снизу"]]],
@@ -1627,10 +1659,12 @@ async function loadCatalog(reset) {
 }
 
 $("new").addEventListener("click", () => openJob(null));
-$("studio-compare").addEventListener("close",() => {
-  $("studio-compare-players").querySelectorAll("video").forEach(video => video.pause());
-  $("studio-compare-players").replaceChildren();
-});
+for (const [dialog,content] of [["studio-compare","studio-compare-players"],["studio-export-player","studio-export-screen"]]) {
+  $(dialog).addEventListener("close",() => {
+    $(content).querySelectorAll("video").forEach(video => video.pause());
+    $(content).replaceChildren();
+  });
+}
 $("open-exports").addEventListener("click", () => perform(() => json(route("/open"), {method: "POST"})));
 $("fish-credit").addEventListener("click", () => perform(async () => {
   $("fish-credit-result").textContent = "";

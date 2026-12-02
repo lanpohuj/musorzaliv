@@ -1,5 +1,6 @@
 """Studio-only appearance settings. Coordinates use the 1080 × 1920 output canvas."""
 from functools import lru_cache
+import math
 from pathlib import Path
 import re
 from typing import Annotated, Literal
@@ -14,14 +15,41 @@ Color = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
 
 class Video(BaseModel):
     fit: Literal["auto", "classic", "camera", "cover", "clean", "preserve"] = "auto"
+    framing: Literal["layout", "contain", "crop"] = "layout"
+    crop_target: Literal["width", "area"] = "width"
+    center_x: int = Field(540, ge=0, le=1080)
     safe_area: Literal["universal", "tiktok", "shorts"] = "universal"
     center_y: int = Field(960, ge=240, le=1680)
     zoom: FiniteFloat = Field(1, ge=.5, le=1.8)
     height: int = Field(1920, ge=300, le=1920)
     blur: int = Field(10, ge=0, le=24)
     background: FiniteFloat = Field(-.16, ge=-.65, le=.15)
+    background_zoom: FiniteFloat = Field(1, ge=1, le=2.5)
     webcam: int = Field(40, ge=25, le=60)
     webcam_position: Literal["top", "bottom"] = "top"
+
+
+def gameplay_geometry(video, sw, sh, width, height):
+    """Dimensions in output pixels, aligned to even samples for YUV420."""
+    def even(value):
+        return math.floor(value / 2 + .5) * 2
+
+    area = video.get("crop_target") == "area"
+    limit = even(height * video["height"] / 1920)
+    if video["framing"] == "contain":
+        scale = min(width / sw, limit / sh) * min(1, video["zoom"])
+    elif area:
+        scale = max(width / sw, limit / sh) * max(1, video["zoom"])
+    else:
+        scale = width / sw * video["zoom"]
+    scaled_w, scaled_h = max(2, even(sw * scale)), max(2, even(sh * scale))
+    crop_w, crop_h = min(width, scaled_w), min(limit, scaled_h)
+    pan_y = (1680 - video["center_y"]) / 1440
+    crop_x = even((scaled_w - crop_w) * (1 - video.get("center_x", 540) / 1080))
+    crop_y = even((scaled_h - crop_h) * pan_y)
+    x = even((width - crop_w) / 2)
+    y = even(max(0, min(height - crop_h, video["center_y"] * height / 1920 - crop_h / 2)))
+    return scaled_w, scaled_h, crop_w, crop_h, crop_x, crop_y, x, y
 
 
 class TextStyle(BaseModel):
@@ -69,6 +97,17 @@ class Appearance(BaseModel):
     captions: Captions = Field(default_factory=Captions)
 
 
+def appearance_data(appearance: Appearance) -> dict:
+    """Keep default additions out of legacy render identities."""
+    data = appearance.model_dump()
+    video = data["video"]
+    for key, default in {"framing": "layout", "crop_target": "width",
+                         "center_x": 540, "background_zoom": 1}.items():
+        if video[key] == default:
+            del video[key]
+    return data
+
+
 LAYOUT_PRESETS = {
     "Классическое игровое": Appearance(video=Video(fit="classic"), title=Title(placement="top")),
     "Игра и вебка сверху": Appearance(video=Video(fit="camera", webcam_position="top")),
@@ -80,10 +119,10 @@ LAYOUT_PRESETS = {
     "Сохранение исходного кадра": Appearance(video=Video(fit="preserve"), title=Title(placement="top")),
 }
 PRESETS = {
-    **{name: settings.model_dump() for name, settings in LAYOUT_PRESETS.items()},
-    "TikTok Yellow Bold": Appearance().model_dump(),
-    "Clean White": Appearance(title=Title(font="Montserrat ExtraBold", size=72, color="#FFFFFF",
-                                          border=5, uppercase=False)).model_dump(),
+    **{name: appearance_data(settings) for name, settings in LAYOUT_PRESETS.items()},
+    "TikTok Yellow Bold": appearance_data(Appearance()),
+    "Clean White": appearance_data(Appearance(title=Title(font="Montserrat ExtraBold", size=72, color="#FFFFFF",
+                                                         border=5, uppercase=False))),
 }
 GROUPED_NUMBER = re.compile(r"(?<=\d) (?=\d{3}(?:\D|$))")
 # Editorial margins on the output canvas, allowing room for mobile player controls.

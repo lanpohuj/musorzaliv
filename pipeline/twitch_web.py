@@ -38,7 +38,9 @@ from .story_analysis import MAX_STORY_SECONDS, library_from_trace
 from . import twitch_editor as editor
 from . import twitch_media as media
 from .twitch_workflow import BUSY, CLIP_ID, Jobs, ROOT
-from .studio_appearance import Appearance, FONT_FILES, FONT_ROOT, PRESETS, SAFE_AREAS, effective, render_mode
+from .studio_appearance import (
+    Appearance, FONT_FILES, FONT_ROOT, PRESETS, SAFE_AREAS, appearance_data, effective, render_mode,
+)
 
 STATIC = ROOT / "web_twitch"
 FILENAME = {
@@ -147,6 +149,7 @@ class AppearanceEdit(BaseModel):
     all_clips: bool = False
     scope: Literal["selected"] | None = None
     clip_ids: list[str] | None = Field(None, max_length=512)
+    appearance_fields: list[str] | None = Field(None, min_length=1, max_length=50)
     overwrite: bool = False
     restore: bool = False
     restore_version: int | None = Field(None, ge=1)
@@ -1253,7 +1256,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         with manager.lock:
             manager.root.mkdir(parents=True, exist_ok=True)
             presets = editor.read_json(preset_file) or {}
-            presets[name] = options.appearance.model_dump()
+            presets[name] = appearance_data(options.appearance)
             editor.write_json(preset_file, presets)
         return {**PRESETS, **presets}
 
@@ -1281,14 +1284,37 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if options.restore and (target is None or not target.get("previous_style")):
                 raise media.EditError("У этого клипа нет предыдущего стиля.")
             original = {**state, "clips": [dict(clip) for clip in clips]} if options.title is not None else None
-            values = options.appearance.model_dump() if options.appearance else None
+            values = appearance_data(options.appearance) if options.appearance else None
             selection = [c for c in clips if c["selected"]] if options.scope == "selected" else []
+            selected_values = []
             if options.scope == "selected":
                 if target is not None or not selection or values is None:
                     raise media.EditError("Сначала выберите клипы и стиль.")
                 if options.clip_ids is not None and set(options.clip_ids) != {c["id"] for c in selection}:
                     raise HTTPException(409, "Подборка изменилась. Обновите проект и повторите применение стиля.")
-                if not options.overwrite and any(c.get("appearance") and c["appearance"] != values for c in selection):
+                if options.appearance_fields:
+                    supplied = options.appearance.model_dump()
+                    for path in options.appearance_fields:
+                        group, _, field = path.partition(".")
+                        if path != "overlay_mode" and (group not in {"video", "title", "captions"}
+                                                       or field not in supplied[group]):
+                            raise media.EditError("Неизвестная настройка оформления.")
+                    for clip in selection:
+                        merged = Appearance.model_validate(effective(state, clip) or {}).model_dump()
+                        for path in options.appearance_fields:
+                            group, _, field = path.partition(".")
+                            if field:
+                                merged[group][field] = supplied[group][field]
+                            else:
+                                merged[group] = supplied[group]
+                        try:
+                            selected_values.append(appearance_data(Appearance.model_validate(merged)))
+                        except ValueError as exc:
+                            raise media.EditError("Изменения несовместимы с настройками одного из клипов.") from exc
+                else:
+                    selected_values = [values] * len(selection)
+                if not options.overwrite and any(c.get("appearance") and c["appearance"] != style
+                                                 for c, style in zip(selection, selected_values)):
                     raise media.EditError("Подтвердите замену индивидуального оформления выбранных клипов.")
             # Certify old prepared media before changing the legacy title identity.
             if state.get("source") and job.source.is_file():
@@ -1299,10 +1325,10 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 return {field: clip.get(field) for field in ("appearance", "appearance_preset", "overlay_title")}
 
             if selection:
-                for clip in selection:
-                    if (clip.get("appearance"), clip.get("appearance_preset")) != (values, options.preset):
+                for clip, style in zip(selection, selected_values):
+                    if (clip.get("appearance"), clip.get("appearance_preset")) != (style, options.preset):
                         clip["previous_style"] = snapshot(clip)
-                        clip.update(appearance=values, appearance_preset=options.preset)
+                        clip.update(appearance=style, appearance_preset=options.preset)
             elif target is not None:
                 old = snapshot(target)
                 target["appearance"] = values

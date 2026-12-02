@@ -6,6 +6,24 @@ const studioCanvasWidth = 1080;
 const studioCanvasHeight = 1920;
 const studioClamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
+// Same even-pixel geometry as gameplay_geometry in studio_appearance.py.
+function studioGameplayGeometry(video, sw, sh, width, height) {
+  const even = value => Math.round(value / 2) * 2;
+  const limit = even(height * video.height / studioCanvasHeight);
+  let scale = width / sw * video.zoom;
+  if (video.framing === "contain")
+    scale = Math.min(width / sw, limit / sh) * Math.min(1, video.zoom);
+  else if (video.crop_target === "area")
+    scale = Math.max(width / sw, limit / sh) * Math.max(1, video.zoom);
+  const scaledW = Math.max(2, even(sw * scale)), scaledH = Math.max(2, even(sh * scale));
+  const cropW = Math.min(width, scaledW), cropH = Math.min(limit, scaledH);
+  const cropX = even((scaledW - cropW) * (1 - (video.center_x ?? 540) / studioCanvasWidth));
+  const cropY = even((scaledH - cropH) * ((1680 - video.center_y) / 1440));
+  const x = even((width - cropW) / 2);
+  const y = even(studioClamp(video.center_y * height / studioCanvasHeight - cropH / 2, 0, height - cropH));
+  return [scaledW, scaledH, cropW, cropH, cropX, cropY, x, y];
+}
+
 function studioDrawVideo(ctx, source, crop, width, height, x, y, cover) {
   const [sx, sy, sw, sh] = crop;
   const scale = (cover ? Math.max : Math.min)(width / sw, height / sh);
@@ -19,6 +37,59 @@ function studioDrawVideo(ctx, source, crop, width, height, x, y, cover) {
   } finally {
     ctx.restore();
   }
+}
+
+const studioBackgroundCanvas = new WeakMap();
+
+function studioBoxBlur(input, output, lineSize, lines, along, across, radius) {
+  const count = radius * 2 + 1;
+  const reflect = i => i < 0 ? -i-1 : i >= lineSize ? 2*lineSize-i-1 : i;
+  for (let line = 0; line < lines; line++) {
+    const start = line * across;
+    for (let channel = 0; channel < 3; channel++) {
+      const base = start + channel;
+      let sum = 0;
+      for (let i = -radius; i <= radius; i++) sum += input[base + along * reflect(i)];
+      for (let i = 0; i < lineSize; i++) {
+        output[base + along * i] = sum / count;
+        sum += input[base + along * reflect(i+radius+1)] - input[base + along * reflect(i-radius)];
+      }
+    }
+  }
+}
+
+function studioDrawBackground(ctx, media, source, video, w, h) {
+  let layer = studioBackgroundCanvas.get(ctx);
+  if (!layer) {
+    const canvas = document.createElement("canvas");
+    const width = canvas.width = Math.max(2, Math.floor(ctx.canvas.width/8)*2);
+    const height = canvas.height = Math.max(2, Math.floor(ctx.canvas.height/8)*2);
+    layer = {canvas,width,height,context:canvas.getContext("2d",{willReadFrequently:true}),
+      buffer:new Uint8ClampedArray(width*height*4)};
+    studioBackgroundCanvas.set(ctx,layer);
+  }
+  const {canvas,width,height,context,buffer} = layer;
+  const zoom = video.background_zoom ?? 1;
+  const zw = Math.ceil(width*zoom/2)*2, zh = Math.ceil(height*zoom/2)*2;
+  context.imageSmoothingQuality = "high";
+  studioDrawVideo(context, media, source, zw, zh, (width-zw)/2, (height-zh)/2, true);
+  const image = context.getImageData(0,0,width,height);
+  const {data} = image;
+  const radius = Math.min(video.blur, width-1, height-1);
+  if (radius) {
+    // FFmpeg's two box passes at the background working resolution.
+    for (let pass = 0; pass < 2; pass++) {
+      studioBoxBlur(data,buffer,width,height,4,width*4,radius);
+      studioBoxBlur(buffer,data,height,width,width*4,4,radius);
+    }
+  }
+  const shift = video.background * 255 * 255 / 219;
+  for (let i = 0; i < data.length; i += 4) {
+    const adjustment = shift + .2 * (.299*data[i] + .587*data[i+1] + .114*data[i+2]);
+    for (let channel = 0; channel < 3; channel++) data[i+channel] = .8*data[i+channel] + adjustment;
+  }
+  context.putImageData(image,0,0);
+  ctx.drawImage(canvas,0,0,w,h);
 }
 
 function studioWrapTitle(ctx, text, style, width) {
@@ -60,6 +131,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   ctx.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
   const source = [0, 0, media.videoWidth, media.videoHeight];
   const video = values.video;
+  const explicit = Boolean(video.framing && video.framing !== "layout");
   const style = values.title;
   const mode = values.overlay_mode || config?.project_overlay_mode || config?.overlay_mode || "subtitles_and_title";
   const preserving = video.fit === "preserve" || (mode === "title_only" && !["camera","cover"].includes(video.fit));
@@ -67,7 +139,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   const width = Math.min(safe[1]-safe[0], style.width);
   const text = mode === "subtitles_only" ? "" : title.trim().replace(/\s+/g, " ");
   const layout = studioWrapTitle(ctx, text, style, width);
-  const cameraSpan = !preserving && !["cover","classic","clean"].includes(video.fit)
+  const cameraSpan = !explicit && !preserving && !["cover","classic","clean"].includes(video.fit)
     && config?.cameras.find(([lo, hi]) => position >= lo && position < hi);
   ctx.fillStyle = "#090a0e";
   ctx.fillRect(0, 0, w, h);
@@ -94,7 +166,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     }
   }
   if (seam === null) {
-    if (video.fit === "cover" && !preserving) {
+    if (!explicit && video.fit === "cover" && !preserving) {
       const zoom = Math.max(1,video.zoom);
       const scale = Math.max(w/source[2],h/source[3])*zoom;
       const width = source[2]*scale, height = source[3]*scale;
@@ -102,20 +174,21 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
       ctx.drawImage(media,(w-width)/2,-cropY,width,height);
       gameBounds = {x:w/2,y:video.center_y-h/2,width:w,height:h};
     } else {
-      const solid = ["clean","preserve"].includes(video.fit);
-      if (!solid) {
-        ctx.filter = "blur(" + video.blur + "px) saturate(.8)";
-        studioDrawVideo(ctx, media, source, w, h, 0, 0, true);
-        ctx.filter = "none";
-        ctx.fillStyle = (video.background < 0 ? "rgba(0,0,0," : "rgba(255,255,255,") + Math.abs(video.background) + ")";
-        ctx.fillRect(0, 0, w, h);
+      const solid = ["clean","preserve","cover"].includes(video.fit);
+      if (!solid && !(explicit && video.framing === "crop" && video.crop_target === "area" && video.height === h))
+        studioDrawBackground(ctx, media, source, video, w, h);
+      if (explicit) {
+        const [sw,sh,cw,ch,cx,cy,x,y] = studioGameplayGeometry(video,source[2],source[3],w,h);
+        ctx.drawImage(media,cx*source[2]/sw,cy*source[3]/sh,cw*source[2]/sw,ch*source[3]/sh,x,y,cw,ch);
+        gameBounds = {x:x+cw/2,y,width:cw,height:ch,panX:sw-cw,panY:sh-ch};
+      } else {
+        const zoom = preserving || solid ? Math.min(video.zoom,1) : video.zoom;
+        const scale = Math.min(w * zoom / source[2], video.height / source[3]);
+        const width = source[2]*scale, height = source[3]*scale;
+        const y = studioClamp(video.center_y-height/2,0,h-height);
+        ctx.drawImage(media, (w-width)/2, y, width, height);
+        gameBounds = {x:w/2,y,width,height};
       }
-      const zoom = preserving || solid ? Math.min(video.zoom,1) : video.zoom;
-      const scale = Math.min(w * zoom / source[2], video.height / source[3]);
-      const width = source[2]*scale, height = source[3]*scale;
-      const y = studioClamp(video.center_y-height/2,0,h-height);
-      ctx.drawImage(media, (w-width)/2, y, width, height);
-      gameBounds = {x:w/2,y,width,height};
     }
   }
   const step = layout.size * style.line_spacing;

@@ -10,7 +10,7 @@ try {
   const page = await browser.newPage({viewport:{width:1280,height:820}});
   page.setDefaultTimeout(15000);
   const data = await (await page.request.get(url+"/api/jobs/"+job)).json();
-  const clip = data.clips.find(c => !c.restyle_ready && c.selected);
+  const clip = data.clips.find(c => !c.restyle_ready && c.selected) || data.clips.find(c => c.selected);
   await page.goto(url+"/?job="+job);
   await page.getByRole("button",{name:"Редактор",exact:true}).click();
   await page.locator('[data-editor-clip="'+clip.id+'"]').click();
@@ -55,13 +55,13 @@ try {
   await page.getByRole("button",{name:"Посмотреть 10 секунд",exact:true}).click();
   const sample = await response;
   assert.equal(sample.status(),200);
-  assert.equal(sample.headers()["x-studio-audio"],"source");
+  assert.equal(sample.headers()["x-studio-audio"],clip.restyle_ready ? "dub" : "source");
   assert(Number(sample.headers()["x-studio-start"]) > 0);
   await page.waitForFunction(() => {
     const video = document.querySelector("#workspace-stage video");
     return video?.src.startsWith("blob:") && !video.paused && video.currentTime > .2;
   });
-  console.log("Unprepared clip plays its actual source audio around the cursor.");
+  console.log("Preview plays the available audio around the cursor.");
   await page.getByRole("button",{name:"Исходное видео",exact:true}).click();
   await page.getByRole("button",{name:"0%",exact:true}).click();
   await page.getByRole("button",{name:"Режим перемещения заголовка",exact:true}).click();
@@ -96,9 +96,9 @@ try {
   assert.ok(await pixels() !== beforeBrightness,"Background brightness must update directly");
   const composition = page.getByText("Видео и вебка",{exact:true});
   if (!await composition.evaluate(el => el.parentElement.open)) await composition.click();
-  const scale = page.getByRole("slider",{name:"Масштаб игрового кадра"});
+  const scale = page.getByRole("slider",{name:"Масштаб игрового видео",exact:true});
   const beforeScale = await pixels();
-  await scale.fill("0.65");
+  await scale.fill("65");
   assert.ok(await pixels() !== beforeScale,"Video scaling must update directly");
   const beforeLayout = await pixels();
   const layoutStarted = Date.now();

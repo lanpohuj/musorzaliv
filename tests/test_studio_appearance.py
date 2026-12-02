@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,6 +8,62 @@ from pipeline import twitch_media as media
 
 
 class StudioAppearanceTests(unittest.TestCase):
+    def test_gameplay_geometry_matches_shared_browser_cases(self):
+        from pipeline.studio_appearance import Video, gameplay_geometry
+
+        for case in json.loads((Path(__file__).parent/"fixtures/studio_gameplay_geometry.json").read_text()):
+            with self.subTest(case=case):
+                video = Video(**case["video"]).model_dump()
+                self.assertEqual(list(gameplay_geometry(video, *case["source"], 540, 960)), case["geometry"])
+
+    def test_background_zoom_preserves_foreground_and_fills_canvas(self):
+        from pipeline.studio_appearance import Appearance, Video, appearance_data
+
+        self.assertEqual(Video.model_validate({"zoom": 1.25}).background_zoom, 1)
+        self.assertNotIn("background_zoom", appearance_data(Appearance())["video"])
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=blue:size=640x360:rate=30:duration=1",
+                         "-vf", "drawbox=x=0:y=0:w=640:h=90:color=red:t=fill", str(source))
+            views = []
+            for zoom, brightness in ((1, -.16), (1.5, -.16), (1.5, .1)):
+                appearance = Appearance(video=Video(fit="classic", framing="crop", zoom=1.25,
+                                                    background_zoom=zoom, background=brightness)).model_dump()
+                target = root/"frame.png"
+                media.render(source, dict(start=0, end=1), False, root, target, preview=True,
+                             frame_at=.5, appearance=appearance)
+                with Image.open(target) as frame:
+                    views.append(frame.convert("RGB"))
+            for frame in views:
+                self.assertGreater(min(max(frame.getpixel(pixel)) for pixel in [(0,0),(539,0),(0,959),(539,959)]), 35)
+            foreground = (0, 340, 540, 600)
+            self.assertEqual(views[0].crop(foreground).tobytes(), views[1].crop(foreground).tobytes())
+            self.assertNotEqual(views[0].getpixel((270, 208)), views[1].getpixel((270, 208)))
+            self.assertGreater(sum(views[2].getpixel((270, 208))), sum(views[1].getpixel((270, 208))))
+
+    def test_explicit_crop_enlarges_the_source_even_in_title_only(self):
+        from pipeline.studio_appearance import Appearance, Video
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=blue:size=640x360:rate=30:duration=1",
+                         "-vf", "drawbox=x=0:y=0:w=48:h=360:color=red:t=fill", str(source))
+            for framing, zoom, expected_height in (("contain", 1, 304), ("contain", .75, 228),
+                                                    ("crop", 1.25, 380), ("crop", 1.5, 456),
+                                                    ("crop", 1.8, 546)):
+                with self.subTest(framing=framing, zoom=zoom):
+                    target = root/"frame.png"
+                    appearance = Appearance(video=Video(fit="clean", framing=framing, zoom=zoom)).model_dump()
+                    media.render(source, dict(start=0, end=1), False, root, target, preview=True,
+                                 preserve_frame=True, frame_at=.5, appearance=appearance)
+                    with Image.open(target) as frame:
+                        rgb = frame.convert("RGB")
+                        self.assertAlmostEqual(sum(rgb.getpixel((270, y))[2] > 200 for y in range(960)),
+                                               expected_height, delta=2)
+                        self.assertEqual(rgb.getpixel((8, 480))[0] > 200, framing == "contain" and zoom == 1)
+
     def test_sharp_source_stays_centered_with_title_in_real_mp4(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

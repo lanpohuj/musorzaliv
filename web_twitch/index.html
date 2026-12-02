@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>MUSORZALIV Studio</title>
-  <link rel="stylesheet" href="/ui/studio.css?v=editor-rebuild">
-  <script src="/ui/studio.js?v=editor-rebuild" defer></script>
-  <script src="/ui/live_preview.js?v=1" defer></script>
-  <script src="/ui/workspace.js?v=live-preview" defer></script>
+  <link rel="stylesheet" href="/ui/studio.css?v=scale-preview">
+  <script src="/ui/studio.js?v=scale-preview" defer></script>
+  <script src="/ui/live_preview.js?v=scale-preview" defer></script>
+  <script src="/ui/workspace.js?v=scale-preview" defer></script>
 </head>
 <body>
   <header class="masthead">
@@ -114,6 +114,11 @@
             <section id="exports" class="panel" hidden>
               <div class="controls-row"><h2>Готовые клипы</h2><button id="open-exports" type="button" class="button secondary">Открыть папку</button></div>
               <ul id="files"></ul>
+              <dialog id="studio-export-player" aria-labelledby="studio-export-heading">
+                <div class="studio-dialog-heading"><h2 id="studio-export-heading"></h2>
+                  <form method="dialog"><button class="button secondary">Закрыть</button></form></div>
+                <div id="studio-export-screen"></div>
+              </dialog>
               <dialog id="studio-compare" aria-labelledby="studio-compare-heading">
                 <div class="studio-dialog-heading"><h2 id="studio-compare-heading">Сравнение версий</h2>
                   <form method="dialog"><button class="button secondary">Закрыть</button></form></div>
