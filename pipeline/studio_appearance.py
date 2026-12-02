@@ -18,6 +18,8 @@ class Video(BaseModel):
     framing: Literal["layout", "contain", "crop"] = "layout"
     crop_target: Literal["width", "area"] = "width"
     center_x: int = Field(540, ge=0, le=1080)
+    position_x: int | None = Field(None, ge=0, le=1080)
+    position_y: int | None = Field(None, ge=0, le=1920)
     safe_area: Literal["universal", "tiktok", "shorts"] = "universal"
     center_y: int = Field(960, ge=240, le=1680)
     zoom: FiniteFloat = Field(1, ge=.5, le=1.8)
@@ -47,8 +49,11 @@ def gameplay_geometry(video, sw, sh, width, height):
     pan_y = (1680 - video["center_y"]) / 1440
     crop_x = even((scaled_w - crop_w) * (1 - video.get("center_x", 540) / 1080))
     crop_y = even((scaled_h - crop_h) * pan_y)
-    x = even((width - crop_w) / 2)
-    y = even(max(0, min(height - crop_h, video["center_y"] * height / 1920 - crop_h / 2)))
+    position_x = video.get("position_x")
+    position_y = video.get("position_y")
+    x = even(max(0, min(width - crop_w, (540 if position_x is None else position_x) * width / 1080 - crop_w / 2)))
+    y = even(max(0, min(height - crop_h, (video["center_y"] if position_y is None else position_y)
+                        * height / 1920 - crop_h / 2)))
     return scaled_w, scaled_h, crop_w, crop_h, crop_x, crop_y, x, y
 
 
@@ -101,7 +106,7 @@ def appearance_data(appearance: Appearance) -> dict:
     """Keep default additions out of legacy render identities."""
     data = appearance.model_dump()
     video = data["video"]
-    for key, default in {"framing": "layout", "crop_target": "width",
+    for key, default in {"framing": "layout", "crop_target": "width", "position_x": None, "position_y": None,
                          "center_x": 540, "background_zoom": 1}.items():
         if video[key] == default:
             del video[key]

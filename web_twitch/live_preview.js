@@ -19,8 +19,8 @@ function studioGameplayGeometry(video, sw, sh, width, height) {
   const cropW = Math.min(width, scaledW), cropH = Math.min(limit, scaledH);
   const cropX = even((scaledW - cropW) * (1 - (video.center_x ?? 540) / studioCanvasWidth));
   const cropY = even((scaledH - cropH) * ((1680 - video.center_y) / 1440));
-  const x = even((width - cropW) / 2);
-  const y = even(studioClamp(video.center_y * height / studioCanvasHeight - cropH / 2, 0, height - cropH));
+  const x = even(studioClamp((video.position_x ?? 540) * width / studioCanvasWidth - cropW/2,0,width-cropW));
+  const y = even(studioClamp((video.position_y ?? video.center_y) * height / studioCanvasHeight - cropH / 2, 0, height - cropH));
   return [scaledW, scaledH, cropW, cropH, cropX, cropY, x, y];
 }
 

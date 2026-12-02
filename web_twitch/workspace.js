@@ -318,10 +318,11 @@ function studioEditor(clip, presets) {
   titleTool.setAttribute("aria-label","Режим перемещения заголовка");
   gameTool.textContent = "Видео";
   gameTool.setAttribute("aria-label","Режим перемещения видео");
+  const panTool = button("Сдвинуть внутри кадра", () => selectTool("pan"));
   const zoom = element("select", {}, [new Option("100%", "1"), new Option("85%", ".85"), new Option("70%", ".7")]);
   zoom.setAttribute("aria-label","Масштаб предпросмотра");
   zoom.addEventListener("change", () => player.style.setProperty("--view-zoom",zoom.value));
-  toolBar.append(titleTool,gameTool,guideButton,element("label",{className:"studio-view-zoom"},[
+  toolBar.append(titleTool,gameTool,panTool,guideButton,element("label",{className:"studio-view-zoom"},[
     element("span",{textContent:"Масштаб предпросмотра"}),zoom
   ]));
   const audioNote = element("small", {className:"muted", textContent:"Исходный звук"});
@@ -454,7 +455,7 @@ function studioEditor(clip, presets) {
     const [left,right,top,bottom] = boxes.safe;
     Object.assign(safeGuide.style, {left:left/10.8+"%", top:top/19.2+"%",
       width:(right-left)/10.8+"%", height:(bottom-top)/19.2+"%"});
-    const box = tool && boxes[tool];
+    const box = tool && boxes[tool === "pan" ? "game" : tool];
     handle.hidden = !box;
     if (!box) return;
     const visibleWidth = Math.min(studioCanvasWidth,box.width);
@@ -468,28 +469,42 @@ function studioEditor(clip, presets) {
     if (tool) video.pause();
     titleTool.setAttribute("aria-pressed",String(tool === "title"));
     gameTool.setAttribute("aria-pressed",String(tool === "game"));
+    panTool.setAttribute("aria-pressed",String(tool === "pan"));
     paint();
-    if (tool && !boxes?.[tool])
+    if (tool && !boxes?.[tool === "pan" ? "game" : tool])
       status.textContent = tool === "title" ? "Покажите заголовок в этой точке шкалы." : "В этом макете положение видео фиксировано.";
   }
 
   function syncControl(group, key) {
     const name = group+"."+key;
     const value = ["video.zoom","video.background_zoom"].includes(name)
-      ? Math.round((values[group][key] ?? 1)*100) : values[group][key];
+      ? Math.round((values[group][key] ?? 1)*100) : controlValue(group,key);
     for (const suffix of ["",".slider"]) {
       const input = controls.get(name+suffix);
       if (input) input.value = value;
     }
   }
 
+  function controlValue(group,key) {
+    const fallback = {position_x:540,position_y:values.video.center_y,center_x:540};
+    return values[group][key] ?? (group === "video" ? fallback[key] : "");
+  }
+
+  function freeVideo() {
+    if (values.video.framing && values.video.framing !== "layout") return;
+    const cover = values.video.fit === "cover";
+    values.video.framing = cover ? "crop" : "contain";
+    values.video.crop_target = cover ? "area" : "width";
+    if (!cover) values.video.zoom = Math.min(1,values.video.zoom);
+  }
+
   handle.addEventListener("pointerdown", event => {
-    if (!event.isPrimary || event.button !== 0 || !boxes?.[tool]) return;
+    const box = boxes?.[tool === "pan" ? "game" : tool];
+    if (!event.isPrimary || event.button !== 0 || !box) return;
     event.preventDefault();
-    const box = boxes[tool];
     remember();
     drag = {tool, id:event.pointerId, left:event.clientX, top:event.clientY,
-      x:box.x, y:box.y, height:box.height, viewport:player.getBoundingClientRect(),
+      x:box.x, y:box.y, width:box.width, height:box.height, viewport:player.getBoundingClientRect(),
       panX:box.panX, panY:box.panY, centerX:values.video.center_x ?? 540, centerY:values.video.center_y};
     clearTimeout(timer);
     generation++;
@@ -498,9 +513,9 @@ function studioEditor(clip, presets) {
   });
   handle.addEventListener("pointermove", event => {
     if (!drag || drag.id !== event.pointerId) return;
+    const dx = (event.clientX-drag.left) * studioCanvasWidth / drag.viewport.width;
     const dy = (event.clientY-drag.top) * studioCanvasHeight / drag.viewport.height;
     if (drag.tool === "title") {
-      const dx = (event.clientX-drag.left) * studioCanvasWidth / drag.viewport.width;
       const [left,right,top,bottom] = boxes.safe;
       values.title.placement = "manual";
       values.title.free_x = true;
@@ -508,12 +523,22 @@ function studioEditor(clip, presets) {
         Math.min(880,right-boxes.title.width/2)));
       values.title.y = Math.round(studioClamp(drag.y+dy,Math.max(200,top),Math.min(1520,bottom-drag.height)));
       for (const key of ["placement","x","y"]) syncControl("title",key);
-    } else {
-      const dx = (event.clientX-drag.left) * studioCanvasWidth / drag.viewport.width;
+    } else if (drag.tool === "pan") {
       if (drag.panX) values.video.center_x = Math.round(studioClamp(drag.centerX+dx*1080/drag.panX,0,1080));
-      const center = drag.panY ? drag.centerY+dy*1440/drag.panY : drag.y+drag.height/2+dy;
-      values.video.center_y = Math.round(studioClamp(center,240,1680));
+      if (drag.panY) {
+        values.video.position_y ??= Math.round(drag.y+drag.height/2);
+        values.video.center_y = Math.round(studioClamp(drag.centerY+dy*1440/drag.panY,240,1680));
+      }
+      syncControl("video","center_x");
       syncControl("video","center_y");
+      syncControl("video","position_y");
+    } else {
+      freeVideo();
+      values.video.position_x = Math.round(studioClamp(drag.x+dx,drag.width/2,1080-drag.width/2));
+      values.video.position_y = Math.round(studioClamp(drag.y+drag.height/2+dy,drag.height/2,1920-drag.height/2));
+      syncControl("video","position_x");
+      syncControl("video","position_y");
+      updateLayoutControls();
     }
     preset.value = "";
     markDraft();
@@ -720,7 +745,7 @@ function studioEditor(clip, presets) {
     controls.clear();
     const main = {"Заголовок":["title.font","title.size","title.color","title.border_color","title.border",
         "title.placement","title.timing","title.start","title.end","title.animated"],
-      "Видео и вебка":["video.center_y","video.webcam","video.webcam_position"],
+      "Видео и вебка":["video.position_x","video.position_y","video.center_x","video.center_y","video.webcam","video.webcam_position"],
       "Субтитры":appearanceFields.captions.map(([key]) => "captions."+key),
       "Фон":["video.blur","video.background","video.safe_area"]};
     const buckets = Object.fromEntries(Object.keys(main).map(key => [key,[]]));
@@ -735,10 +760,12 @@ function studioEditor(clip, presets) {
         controls.set(name,input);
         if (type === "number") Object.assign(input, {min:kind,max,step:step || 1});
         if (type === "checkbox") input.checked = values[group][key];
-        else input.value = values[group][key];
+        else input.value = controlValue(group,key);
         input.addEventListener(isSelect ? "change" : "input", () => {
           if (!input.checkValidity() || type === "number" && input.value === "") return;
           remember(name);
+          if (group === "video" && key.startsWith("position_")) freeVideo();
+          if (name === "video.center_y") values.video.position_y ??= values.video.center_y;
           values[group][key] = type === "number" ? input.valueAsNumber : type === "checkbox" ? input.checked : input.value;
           if (name === "title.x" && values.title.placement === "manual") values.title.free_x = true;
           syncControl(group,key);
@@ -748,13 +775,13 @@ function studioEditor(clip, presets) {
           schedule();
         });
         const displayed = {"title.end":"Длительность титра / конец показа",
-          "video.center_y":"Положение видео","title.placement":"Положение заголовка"}[name]
+          "title.placement":"Положение заголовка"}[name]
           || (group === "captions" ? label + " · субтитры" : label);
         const bucket = Object.keys(main).find(key => main[key].includes(name));
-        const sliderNames = {"title.size":"Размер заголовка", "video.center_y":"Сдвиг видео",
+        const sliderNames = {"title.size":"Размер заголовка", "video.position_y":"Сдвиг видео",
           "video.webcam":"Высота вебки", "video.blur":"Размытие фона", "video.background":"Яркость фона"};
         if (sliderNames[name]) {
-          const slider = element("input",{type:"range",min:kind,max,step:step || 1,value:values[group][key]});
+          const slider = element("input",{type:"range",min:kind,max,step:step || 1,value:controlValue(group,key)});
           controls.set(name+".slider",slider);
           slider.addEventListener("input",() => {
             input.value = slider.value;
@@ -804,10 +831,10 @@ function studioEditor(clip, presets) {
     const framingField = field("Кадрирование",framing);
     framingField.classList.add("studio-scale-mode");
     const shortcuts = element("div",{className:"studio-scale-actions"},[
-      button("Вписать",() => changeVideo({framing:"contain",zoom:1,center_x:540,center_y:960})),
-      button("Заполнить ширину",() => changeVideo({framing:"crop",crop_target:"width",zoom:1,center_x:540,center_y:960})),
-      button("Заполнить область",() => changeVideo({framing:"crop",crop_target:"area",zoom:1,center_x:540,center_y:960})),
-      button("По центру",() => changeVideo({center_x:540,center_y:960})),
+      button("Вписать",() => changeVideo({framing:"contain",zoom:1,center_x:540,center_y:960,position_x:null,position_y:null})),
+      button("Заполнить ширину",() => changeVideo({framing:"crop",crop_target:"width",zoom:1,center_x:540,center_y:960,position_x:null,position_y:null})),
+      button("Заполнить область",() => changeVideo({framing:"crop",crop_target:"area",zoom:1,center_x:540,center_y:960,position_x:null,position_y:null})),
+      button("По центру",() => changeVideo({center_x:540,center_y:960,position_x:null,position_y:null})),
       button("Сбросить масштаб",() => changeVideo({zoom:1})),
     ]);
     const framingNote = element("small",{className:"studio-scale-note"});
@@ -873,6 +900,14 @@ function studioEditor(clip, presets) {
       && config.cameras.at(-1)[1] >= config.duration - 1/30
       && config.cameras.every(([start],index) => index === 0 || config.cameras[index-1][1] === start);
     controls.get("video.framing").value = framing;
+    for (const key of ["position_x","position_y","center_x","center_y"]) {
+      const input = controls.get("video."+key);
+      const cropOnly = key.startsWith("center_");
+      input.disabled = cropOnly ? framing !== "crop" : onlyWebcam;
+      input.closest("label").hidden = input.disabled;
+      syncControl("video",key);
+    }
+    panTool.disabled = framing !== "crop";
     controls.get("framingNote").textContent = framing === "crop" || framing === "layout" && fit === "cover"
       ? "При обрезке элементы игры и встроенные субтитры могут выйти за границы."
       : preserve ? "Края кадра сохраняются. Для масштаба выше 100% включите обрезку."

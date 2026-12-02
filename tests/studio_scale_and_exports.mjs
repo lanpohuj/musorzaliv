@@ -134,7 +134,7 @@ try {
         [...new Uint8Array(await (await fetch(img.src)).arrayBuffer())]).then(bytes => Buffer.from(bytes)));
     }
   }
-  await button("Режим перемещения видео").click();
+  await button("Сдвинуть внутри кадра").click();
   const box = await page.locator(".studio-drag-handle").boundingBox();
   assert(box);
   const beforePan = await pixels();

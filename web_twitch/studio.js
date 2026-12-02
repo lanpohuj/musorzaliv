@@ -1326,7 +1326,8 @@ const appearanceFonts = ["Dela Gothic One", "Montserrat ExtraBold", "Obelix Pro"
 const appearanceFields = {
   video: [
     ["safe_area", "Безопасные поля", [["universal", "Общие"], ["tiktok", "TikTok"], ["shorts", "YouTube Shorts"]]],
-    ["center_y", "Центр видео по вертикали", 240, 1680],
+    ["position_x", "Положение видео X", 0, 1080], ["position_y", "Положение видео Y", 0, 1920],
+    ["center_x", "Обрезка X", 0, 1080], ["center_y", "Обрезка Y", 240, 1680],
     ["height", "Макс. высота видео", 300, 1920], ["blur", "Размытие", 0, 24],
     ["background", "Яркость фона", -.65, .15, .01], ["webcam", "Высота вебки, %", 25, 60],
     ["webcam_position", "Вебка", [["top", "Сверху"], ["bottom", "Снизу"]]],
