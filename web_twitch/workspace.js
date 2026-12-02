@@ -302,6 +302,19 @@ function studioEditor(clip, presets) {
   seek.setAttribute("aria-label", "Перемотка");
   const scope = element("select", {}, [new Option("Текущему клипу","clip"), new Option("Всем выбранным клипам","selected")]);
   const preset = element("select");
+  const gallery = element("div",{className:"studio-layout-gallery"});
+  const layouts = Object.entries(presets).filter(([,style]) => style.video.fit && style.video.fit !== "auto")
+    .filter(([name]) => ["Классическое игровое","Игра и вебка сверху","Игра и вебка снизу",
+      "Вертикальное кадрирование","Чистый заголовок","Сохранение исходного кадра"].includes(name))
+    .map(([name,style]) => {
+      const thumb = element("canvas",{width:90,height:160,ariaHidden:"true"});
+      const control = element("button",{type:"button",className:"studio-layout-tile"},[
+        thumb,element("span",{textContent:name}),element("small",{hidden:true}),
+      ]);
+      control.addEventListener("click",() => selectPreset(name));
+      gallery.append(control);
+      return {name,style,thumb,control};
+    });
   const settings = element("details", {className:"workspace-more"}, [element("summary", {textContent:"Точные параметры"}), moreFields]);
   settings.addEventListener("toggle", () => { openAdvanced = settings.open; });
   const save = button("Сохранить оформление", () => commit(false), "primary");
@@ -324,6 +337,7 @@ function studioEditor(clip, presets) {
   function fillPresets(selected) {
     preset.replaceChildren(new Option("Свои параметры", ""), ...Object.keys(presets).map(name => new Option(name,name)));
     preset.value = selected || "";
+    updateGallery();
   }
 
   function resetValues() {
@@ -467,6 +481,7 @@ function studioEditor(clip, presets) {
     image.hidden = true;
     generation++;
     markDraft();
+    updateGallery();
     paint();
     if (!video.paused) return;
     status.textContent = "Обновляю контрольный кадр…";
@@ -681,18 +696,43 @@ function studioEditor(clip, presets) {
     personal.disabled = busy;
   }
 
-  preset.addEventListener("change", () => {
-    if (!presets[preset.value]) return;
-    values = structuredClone(presets[preset.value]);
+  function updateGallery() {
+    for (const {name,style,control} of layouts) {
+      const cameraMissing = style.video.fit === "camera" && !config?.cameras.length;
+      control.disabled = cameraMissing;
+      control.setAttribute("aria-pressed",String(preset.value === name));
+      control.setAttribute("aria-label",name);
+      control.lastChild.hidden = !cameraMissing;
+      control.lastChild.textContent = cameraMissing ? "Нет вебки" : "";
+      control.title = cameraMissing ? "В этом клипе нет сохранённой области вебки"
+        : ["cover","camera"].includes(style.video.fit) ? "Макет обрезает часть исходного кадра" : "";
+    }
+  }
+
+  function paintGallery() {
+    if (!playingDraft) return;
+    const seconds = Math.max(0,sourceTime(duration()*point/100));
+    for (const {style,thumb} of layouts) studioLiveCanvas(thumb,video,config,style,title.value,seconds);
+  }
+
+  function selectPreset(name) {
+    if (!presets[name]) return;
+    if (presets[name].video.fit === "camera" && !config?.cameras.length)
+      status.textContent = "Область вебки не сохранена. Будет показано только исходное видео.";
+    values = structuredClone(presets[name]);
+    preset.value = name;
+    updateGallery();
     styleFields();
     schedule(0);
-  });
+  }
+
+  preset.addEventListener("change", () => selectPreset(preset.value));
   title.addEventListener("input", () => schedule());
   scope.addEventListener("change", () => refresh(current));
   seek.addEventListener("input", () => seekTo(Number(seek.value)));
   video.addEventListener("loadedmetadata", () => { if (playingDraft) seekTo(point,false); });
-  video.addEventListener("loadeddata", paint);
-  video.addEventListener("seeked", paint);
+  video.addEventListener("loadeddata", () => { paint(); paintGallery(); });
+  video.addEventListener("seeked", () => { paint(); paintGallery(); });
   video.addEventListener("play", () => {
     clearTimeout(timer);
     queued = false;
@@ -730,10 +770,14 @@ function studioEditor(clip, presets) {
     config = data;
     if (playingDraft) showSource();
     positionControl();
+    updateGallery();
     paint();
+    paintGallery();
   }).catch(error => { if (!lifetime.signal.aborted) status.textContent = error.message; });
-  document.fonts?.ready.then(() => { if (!lifetime.signal.aborted) paint(); });
-  $("workspace-style").append(element("h2",{textContent:"Оформление"}), field("Пресет оформления",preset), field("Текст заголовка",title),
+  document.fonts?.ready.then(() => { if (!lifetime.signal.aborted) { paint(); paintGallery(); } });
+  const galleryPanel = element("details",{className:"studio-property-group studio-gallery",open:Boolean(draft?.gallery)},[
+    element("summary",{textContent:"Макеты"}),gallery,field("Пресет оформления",preset)]);
+  $("workspace-style").append(element("h2",{textContent:"Оформление"}), galleryPanel, field("Текст заголовка",title),
     mainFields, field("Применить к",scope), element("div", {className:"workspace-save"}, [save,build,cancel]), settings,
     element("details", {className:"workspace-more"}, [element("summary", {textContent:"Сброс и свои пресеты"}),
       restore, inherit, field("Свой пресет",custom), personal]));
@@ -755,7 +799,7 @@ function studioEditor(clip, presets) {
   return {clipId:clip.id, refresh, dispose() {
     const dirty = original !== JSON.stringify([values, title.value]);
     workspace.drafts.set(draftKey, {original, values:dirty ? values : null, title:title.value,
-      preset:preset.value, advanced:settings.open, scope:scope.value, point, groups:[...propertyGroups]});
+      preset:preset.value, advanced:settings.open, scope:scope.value, point, groups:[...propertyGroups], gallery:galleryPanel.open});
     lifetime.abort();
     sampleRequest?.abort();
     video.pause();

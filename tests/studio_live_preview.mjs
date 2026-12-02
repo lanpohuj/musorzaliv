@@ -68,6 +68,24 @@ try {
   assert.equal(await page.getByLabel("Положение заголовка").inputValue(),"manual");
   assert(await canvas.isVisible());
   if (process.env.STUDIO_SCREENSHOTS) await page.screenshot({path:process.env.STUDIO_SCREENSHOTS+"/editor-1280.png"});
+  await page.getByText("Точные параметры",{exact:true}).click();
+  await page.getByText("Макеты",{exact:true}).click();
+  const tiles = page.locator(".studio-layout-tile");
+  assert.equal(await tiles.count(),6);
+  assert(await page.getByRole("button",{name:"Игра и вебка сверху",exact:true}).isDisabled());
+  const beforeLayout = await pixels();
+  const layoutStarted = Date.now();
+  await page.getByRole("button",{name:"Вертикальное кадрирование",exact:true}).click();
+  assert.notEqual(await pixels(),beforeLayout);
+  console.log("Live layout change:",Date.now()-layoutStarted,"ms");
+  assert.equal(await page.locator("#workspace-style").getByLabel("Пресет оформления").inputValue(),"Вертикальное кадрирование");
+  assert.deepEqual((await (await page.request.get(url+"/api/jobs/"+job)).json()).clips.map(c => c.appearance),
+    data.clips.map(c => c.appearance));
+  await page.locator(".studio-exact-frame").waitFor();
+  if (process.env.STUDIO_SCREENSHOTS) {
+    await page.locator("#workspace-style").evaluate(node => { node.scrollTop = 0; });
+    await page.screenshot({path:process.env.STUDIO_SCREENSHOTS+"/editor-layouts-1280.png"});
+  }
 } finally {
   await browser.close();
 }

@@ -266,3 +266,9 @@ body:has(#workspace:not([hidden])) main { padding-top:16px; }
 #workspace-clip-nav .studio-clip-nav-item span { white-space:normal; overflow-wrap:anywhere; }
 #workspace-clip-nav .studio-clip-nav-item small { line-height:1.2; }
 .studio-property-group .button, .workspace-save .button { white-space:normal; }
+.studio-layout-gallery { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-bottom:10px; }
+.studio-layout-tile { background:#13141b; color:var(--ink); border:1px solid var(--line); border-radius:7px; padding:5px 3px;
+  display:flex; flex-direction:column; gap:5px; align-items:center; font-size:.66rem; line-height:1.15; overflow-wrap:anywhere; }
+.studio-layout-tile canvas { width:min(100%,47px); height:auto; aspect-ratio:9/16; border-radius:4px; background:#090a0e; }
+.studio-layout-tile:hover, .studio-layout-tile[aria-pressed="true"] { border-color:var(--purple); background:#292139; }
+.studio-layout-tile:disabled { cursor:not-allowed; }

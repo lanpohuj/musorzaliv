@@ -11,6 +11,7 @@ Color = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
 
 
 class Video(BaseModel):
+    fit: Literal["auto", "classic", "camera", "cover", "clean", "preserve"] = "auto"
     safe_area: Literal["universal", "tiktok", "shorts"] = "universal"
     center_y: int = Field(960, ge=240, le=1680)
     zoom: FiniteFloat = Field(1, ge=.5, le=1.8)
@@ -64,7 +65,18 @@ class Appearance(BaseModel):
     captions: Captions = Field(default_factory=Captions)
 
 
+LAYOUT_PRESETS = {
+    "Классическое игровое": Appearance(video=Video(fit="classic"), title=Title(placement="top")),
+    "Игра и вебка сверху": Appearance(video=Video(fit="camera", webcam_position="top")),
+    "Игра и вебка снизу": Appearance(video=Video(fit="camera", webcam_position="bottom")),
+    "Вертикальное кадрирование": Appearance(video=Video(fit="cover"), title=Title(placement="top")),
+    "Чистый заголовок": Appearance(video=Video(fit="clean", center_y=1010),
+                                   title=Title(font="Montserrat ExtraBold", size=72, color="#FFFFFF",
+                                               border=5, uppercase=False, placement="top")),
+    "Сохранение исходного кадра": Appearance(video=Video(fit="preserve"), title=Title(placement="top")),
+}
 PRESETS = {
+    **{name: settings.model_dump() for name, settings in LAYOUT_PRESETS.items()},
     "TikTok Yellow Bold": Appearance().model_dump(),
     "Clean White": Appearance(title=Title(font="Montserrat ExtraBold", size=72, color="#FFFFFF",
                                           border=5, uppercase=False)).model_dump(),

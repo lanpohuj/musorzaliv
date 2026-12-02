@@ -47,6 +47,27 @@ class StudioAppearanceTests(unittest.TestCase):
                         self.assertFalse(any(line.startswith("Dialogue:") and ",Subtitle," in line
                                              for line in ass.splitlines()))
 
+    def test_cover_and_source_preserving_layouts_are_real_render_choices(self):
+        from pipeline.studio_appearance import PRESETS
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=640x360:rate=30:duration=1",
+                         "-vf", "drawbox=x=0:y=0:w=125:h=360:color=red:t=fill", "-c:v", "libx264", str(source))
+            clip = dict(start=0, end=1, camera_mode="off")
+            for name in ("Вертикальное кадрирование", "Сохранение исходного кадра"):
+                frame = root/(name+".png")
+                media.render(source, clip, False, root, frame, appearance=PRESETS[name], frame_at=.5,
+                             preview=True, preserve_frame=True)
+                with Image.open(frame) as image:
+                    pixel = image.convert("RGB").getpixel
+                    if name == "Вертикальное кадрирование":
+                        self.assertGreater(pixel((20, 40))[2], 220)
+                        self.assertLess(pixel((20, 480))[0], 20)
+                    else:
+                        self.assertLess(max(pixel((20, 40))), 30)
+                        self.assertGreater(pixel((20, 480))[0], 220)
+
     def test_webcam_proportions_seam_and_preview_match_export(self):
         from pipeline.studio_appearance import Appearance, Video
         with TemporaryDirectory() as directory:

@@ -615,6 +615,15 @@ def _fit_stream(graph: list[str], source: str, output: str, width: int, height: 
     sharp_w = max(2, round(width*video["zoom"]/2)*2)
     sharp_h = max(2, round(height*video["height"]/1920/2)*2)
     center = round(video["center_y"]*height/1920)
+    if video.get("fit") == "cover":
+        graph.append(f"[{source}]scale={width}:{height}:force_original_aspect_ratio=increase:"
+                     f"force_divisible_by=2,crop={width}:{height},setsar=1[{output}]")
+        return
+    if video.get("fit") in {"clean", "preserve"}:
+        graph.append(f"[{source}]scale={min(sharp_w,width)}:{sharp_h}:force_original_aspect_ratio=decrease:"
+                     f"force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:"
+                     f"'max(0,min(oh-ih,{center}-ih/2))':color=0x090a0e,setsar=1[{output}]")
+        return
     blur = f",boxblur={video['blur']}:2" if video["blur"] else ""
     graph.extend([
         f"[{source}]split=2[{output}soft][{output}sharp]",
@@ -732,10 +741,16 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         raise EditError("Укажите точку рекламной паузы внутри клипа.")
     graph: list[str] = []
     video = (appearance or Appearance().model_dump())["video"]
-    if preserve_frame:
-        # A zoom or a split camera panel can cut captions baked into the frame.
+    fit = video.get("fit", "auto")
+    if fit == "preserve" or (preserve_frame and fit not in {"camera", "cover"}):
+        # Explicit camera/cover presets opt into cropping. Legacy title-only
+        # projects keep the entire original frame until the user chooses one.
         video = {**video, "zoom": min(1., video["zoom"])}
         clip = {**clip, "camera_mode": "off"}
+    if fit in {"classic", "clean", "cover"}:
+        clip = {**clip, "camera_mode": "off"}
+    if fit == "preserve":
+        cues, timed_words = (), ()
     styling = appearance["title"] if appearance else None
     seam_height = CAPTION_BAND
     if title and styling and styling["placement"] == "seam" and styling["timing"] != "hidden":

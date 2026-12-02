@@ -59,12 +59,12 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   const video = values.video;
   const style = values.title;
   const mode = config?.overlay_mode || "subtitles_and_title";
-  const preserving = mode === "title_only" || video.fit === "preserve";
+  const preserving = video.fit === "preserve" || (mode === "title_only" && !["camera","cover"].includes(video.fit));
   const safe = config?.safe_areas[video.safe_area] || [48,1010,200,1510];
   const width = Math.min(safe[1]-safe[0], style.width);
   const text = mode === "subtitles_only" ? "" : title.trim().replace(/\s+/g, " ");
   const layout = studioWrapTitle(ctx, text, style, width);
-  const cameraSpan = !preserving && video.fit !== "cover" && video.fit !== "classic"
+  const cameraSpan = !preserving && !["cover","classic","clean"].includes(video.fit)
     && config?.cameras.find(([lo, hi]) => position >= lo && position < hi);
   ctx.fillStyle = "#090a0e";
   ctx.fillRect(0, 0, w, h);
@@ -74,7 +74,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     const box = cameraSpan[2];
     const camera = [box[0]*source[2], box[1]*source[3], box[2]*source[2], box[3]*source[3]];
     const band = text && style.placement === "seam" && style.timing !== "hidden"
-      ? Math.round(layout.rows.length * layout.size * style.line_spacing + 24) : 84;
+      ? Math.round(layout.rows.length * layout.size * style.line_spacing + 24) : 24;
     const webcam = Math.round((h - band) * video.webcam / 100);
     const gameplay = h - webcam - band;
     const top = video.webcam_position === "top";
@@ -94,12 +94,15 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     if (video.fit === "cover" && !preserving) {
       studioDrawVideo(ctx, media, source, w, h, 0, 0, true);
     } else {
-      ctx.filter = "blur(" + video.blur + "px) saturate(.8)";
-      studioDrawVideo(ctx, media, source, w, h, 0, 0, true);
-      ctx.filter = "none";
-      ctx.fillStyle = (video.background < 0 ? "rgba(0,0,0," : "rgba(255,255,255,") + Math.abs(video.background) + ")";
-      ctx.fillRect(0, 0, w, h);
-      const zoom = preserving ? Math.min(video.zoom,1) : video.zoom;
+      const solid = ["clean","preserve"].includes(video.fit);
+      if (!solid) {
+        ctx.filter = "blur(" + video.blur + "px) saturate(.8)";
+        studioDrawVideo(ctx, media, source, w, h, 0, 0, true);
+        ctx.filter = "none";
+        ctx.fillStyle = (video.background < 0 ? "rgba(0,0,0," : "rgba(255,255,255,") + Math.abs(video.background) + ")";
+        ctx.fillRect(0, 0, w, h);
+      }
+      const zoom = preserving || solid ? Math.min(video.zoom,1) : video.zoom;
       const scale = Math.min(w * zoom / source[2], video.height / source[3]);
       const width = source[2]*scale, height = source[3]*scale;
       const y = studioClamp(video.center_y-height/2,0,h-height);
@@ -114,7 +117,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   const visible = text && style.timing !== "hidden" && (style.timing === "full"
     || (position < style.end && (style.timing !== "range" || position >= style.start)));
   if (visible) layout.rows.forEach((row,index) => studioWriteText(ctx, row, style, x, y+index*step, layout.size, width));
-  if (mode !== "title_only") {
+  if (mode !== "title_only" && video.fit !== "preserve") {
     const words = config?.captions || [];
     const active = words.findIndex(word => position >= word.start && position < word.end);
     const captions = values.captions;
