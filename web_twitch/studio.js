@@ -130,7 +130,7 @@ async function openJob(id) {
     return;
   }
   disposeStudioEditor();
-  for (const id of ["studio-compare","studio-diagnostics"]) if ($(id).open) $(id).close();
+  for (const id of ["studio-compare","studio-diagnostics","studio-confirm"]) if ($(id).open) $(id).close();
   const generation = ++state.generation;
   state.id = id;
   state.job = null;
@@ -288,8 +288,8 @@ function renderExports(job) {
   function actions(row, archived) {
     const controls = element("div",{className:"studio-version-actions"},[open(row)]);
     if (archived && row.clip_id && row.appearance && job.clips.some(c => c.id === row.clip_id)) {
-      const restore = button("Использовать этот стиль",() => {
-        if (!window.confirm("Использовать оформление и заголовок этой версии в редакторе?")) return;
+      const restore = button("Использовать этот стиль",async () => {
+        if (!await confirmStudio("Восстановить оформление?", "В редакторе появятся стиль и заголовок выбранной версии.")) return;
         return perform(async () => {
           await json(route("/appearance"),{method:"PUT",json:{clip_id:row.clip_id,restore_version:row.version}});
           apply(await json(route()));
@@ -445,6 +445,18 @@ function analysisProgress(stats) {
     + " · повторы " + ((stats.transport_retries || 0) + (stats.schema_retries || 0))
     + " · таймауты " + (stats.timeouts || 0)
     + " · ответов AI сохранено " + (stats.cache_saved || 0) + ", из кеша " + (stats.cache_hit || 0) + cost;
+}
+
+function confirmStudio(title,note) {
+  const dialog = $("studio-confirm");
+  if (dialog.open) return Promise.resolve(false);
+  $("studio-confirm-heading").textContent = title;
+  $("studio-confirm-note").textContent = note;
+  dialog.returnValue = "";
+  return new Promise(resolve => {
+    dialog.addEventListener("close",() => resolve(dialog.returnValue === "yes"),{once:true});
+    dialog.showModal();
+  });
 }
 
 function confirmAnalysis(label, run, note = analysisNote()) {

@@ -62,9 +62,9 @@ try {
   await page.keyboard.press("Escape");
   if (process.env.STUDIO_SCREENSHOTS) await page.screenshot({path:process.env.STUDIO_SCREENSHOTS+"/ready-1280.png"});
   await groups.first().locator(".studio-version-history > summary").click();
-  page.once("dialog",dialog => dialog.accept());
   const restore = response("/appearance");
   await button("Использовать этот стиль").first().click();
+  await button("Подтвердить").click();
   assert.equal((await restore).status(),200);
   await page.getByRole("textbox",{name:"Текст заголовка"}).waitFor();
   assert.equal((await read()).exports.length,initial.exports.length);

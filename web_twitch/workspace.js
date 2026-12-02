@@ -212,7 +212,7 @@ function renderWorkspace(job) {
     if (reason && !issues.has(c.id)) issues.set(c.id,[c.overlay_title?.text || c.title,reason]);
   }
   const signature = JSON.stringify([busy, items.map(i => [i.key,i.story?.decision,studioTitle(i),
-    i.clip?.selected,i.clip?.start,i.clip?.end,studioTechnical(i.clip),i.clip?.can_prepare,studioExport(i.clip)?.file]),
+    i.clip?.selected,i.clip?.start,i.clip?.end,Boolean(i.clip?.appearance),studioTechnical(i.clip),i.clip?.can_prepare,studioExport(i.clip)?.file]),
     [...issues], availableToRender.map(c => c.id), job.status]);
   if (workspace.cards !== signature) {
     workspace.cards = signature;
@@ -222,18 +222,21 @@ function renderWorkspace(job) {
     $("workspace-diagnostics").replaceChildren(...(details.length ? details
       : [element("p",{className:"muted",textContent:"Нет замечаний к клипам."})]));
     const actions = [];
+    const hasEdited = selected.some(c => c.appearance || c.overlay_title?.origin === "manual");
+    const next = pending.length && hasEdited ? "prepare" : !pending.length && availableToRender.length ? "build" : "editor";
     const edit = button("Открыть выбранные в редакторе",() =>
-      studioOpenClip(selected.find(c => c.id === workspace.clipId)?.id || selected[0].id),"primary");
+      studioOpenClip(selected.find(c => c.id === workspace.clipId)?.id || selected[0].id),next === "editor" ? "primary" : "secondary");
     edit.disabled = !selected.length;
     actions.push(edit);
     if (pending.length) {
-      const prepare = button("Подготовить " + pending.length,() => studioPrepare(pending.map(c => c.id)));
+      const prepare = button("Подготовить " + pending.length,() => studioPrepare(pending.map(c => c.id)),
+        next === "prepare" ? "primary" : "secondary");
       prepare.disabled = busy;
       actions.push(prepare);
     }
     if (availableToRender.length) {
       const build = button("Собрать готовые · " + availableToRender.length,() => studioRefresh(() =>
-        studioAction("rebuild",{restyle_clip_ids:availableToRender.map(c => c.id)})),pending.length ? "secondary" : "primary");
+        studioAction("rebuild",{restyle_clip_ids:availableToRender.map(c => c.id)})),next === "build" ? "primary" : "secondary");
       build.disabled = busy;
       actions.push(build);
     }
@@ -328,12 +331,26 @@ function studioEditor(clip, presets) {
   zoom.addEventListener("change", () => player.style.setProperty("--view-zoom",zoom.value));
   toolBar.append(titleTool,gameTool,guideButton,zoom);
   const audioNote = element("small", {className:"muted", textContent:"Исходный звук"});
-  const clock = element("output", {className:"workspace-meta"});
+  const clock = element("output",{className:"workspace-meta"});
+  const jump = element("input",{type:"number",min:0,step:.1,className:"studio-jump",placeholder:"Сек."});
+  jump.setAttribute("aria-label","Перейти к секунде");
+  jump.addEventListener("change",() => {
+    if (Number.isFinite(jump.valueAsNumber)) seekTo(jump.valueAsNumber/duration()*100);
+  });
   const play = button("Воспроизвести", () => video.paused ? video.play().catch(() => {}) : video.pause());
   const volume = element("input", {type:"range", min:0, max:100, value:100});
   volume.setAttribute("aria-label","Громкость");
   volume.addEventListener("input", () => { video.volume = Number(volume.value)/100; });
-  const status = element("p", {className:"muted", role:"status"});
+  const status = element("p",{className:"muted",role:"status"});
+  const lastFrame = button("Последний точный кадр",() => { image.hidden = !image.hidden; });
+  lastFrame.hidden = true;
+  const loop = button("Повтор фрагмента",() => {
+    video.loop = !video.loop;
+    loop.setAttribute("aria-pressed",String(video.loop));
+  });
+  loop.hidden = true;
+  loop.setAttribute("aria-pressed","false");
+  const captionNote = element("small",{className:"muted",hidden:true});
   const title = element("input", {type:"text", maxLength:90});
   const mainFields = element("div", {className:"workspace-fields"});
   const moreFields = element("div", {className:"workspace-fields"});
@@ -369,14 +386,16 @@ function studioEditor(clip, presets) {
   const restore = button("Вернуть предыдущий стиль", () => updateStyle({clip_id:clip.id, restore:true}));
   const inherit = button("Сбросить к общему стилю", () => updateStyle({clip_id:clip.id}));
   const custom = element("input", {type:"text", maxLength:70, placeholder:"Название пресета"});
-  const personal = button("Сохранить пресет", () => perform(async () => {
+  const personal = button("Сохранить пресет",async () => {
     const name = custom.value.trim();
     if (!name) { custom.focus(); return; }
-    if (presets[name] && !window.confirm("Заменить сохранённый пресет «"+name+"»?")) return;
-    presets = await json("/appearance/presets", {method:"PUT", json:{name,appearance:values}});
-    fillPresets(custom.value.trim());
-    status.textContent = "Пресет сохранён.";
-  }));
+    if (presets[name] && !await confirmStudio("Заменить пресет?", "Сохранённые параметры «"+name+"» будут обновлены.")) return;
+    return perform(async () => {
+      presets = await json("/appearance/presets",{method:"PUT",json:{name,appearance:values}});
+      fillPresets(name);
+      status.textContent = "Пресет сохранён.";
+    });
+  });
 
   function field(label, input) {
     input.setAttribute("aria-label", label);
@@ -428,7 +447,7 @@ function studioEditor(clip, presets) {
     handle.hidden = !box;
     if (!box) return;
     const visibleWidth = Math.min(studioCanvasWidth,box.width);
-    Object.assign(handle.style, {left:Math.max(0,box.x-visibleWidth/2)/10.8+"%", top:box.y/19.2+"%",
+    Object.assign(handle.style, {left:Math.max(0,box.x-visibleWidth/2)/10.8+"%", top:Math.max(0,box.y)/19.2+"%",
       width:visibleWidth/10.8+"%", height:box.height/19.2+"%"});
   }
 
@@ -467,9 +486,11 @@ function studioEditor(clip, presets) {
     const dy = (event.clientY-drag.top) * studioCanvasHeight / drag.viewport.height;
     if (drag.tool === "title") {
       const dx = (event.clientX-drag.left) * studioCanvasWidth / drag.viewport.width;
-      const [,, top,bottom] = boxes.safe;
+      const [left,right,top,bottom] = boxes.safe;
       values.title.placement = "manual";
-      values.title.x = Math.round(studioClamp(drag.x+dx,200,880));
+      values.title.free_x = true;
+      values.title.x = Math.round(studioClamp(drag.x+dx,Math.max(200,left+boxes.title.width/2),
+        Math.min(880,right-boxes.title.width/2)));
       values.title.y = Math.round(studioClamp(drag.y+dy,Math.max(200,top),Math.min(1520,bottom-drag.height)));
       for (const key of ["placement","x","y"]) syncControl("title",key);
     } else {
@@ -524,6 +545,10 @@ function studioEditor(clip, presets) {
     cancel.disabled = !dirty;
     undo.disabled = !past.length;
     redo.disabled = !future.length;
+    const mode = values.overlay_mode || config?.project_overlay_mode;
+    const lacksCaptions = config && !config.captions.length && !config.cues.length;
+    captionNote.hidden = !lacksCaptions || mode === "title_only" || values.video.fit === "preserve";
+    captionNote.textContent = "Речевые субтитры появятся после подготовки.";
     savedState.textContent = state.job.status === "rebuilding" ? "Сборка видео…"
       : dirty ? "Есть несохранённые изменения."
       : current.appearance_current ? "Текущая версия готова."
@@ -534,6 +559,8 @@ function studioEditor(clip, presets) {
   function positionControl() {
     seek.value = point;
     clock.textContent = formatTime(duration()*point/100) + " / " + formatTime(duration());
+    jump.max = duration();
+    if (document.activeElement !== jump) jump.value = (duration()*point/100).toFixed(1);
   }
 
   function seekTo(next, confirmFrame = true) {
@@ -551,6 +578,9 @@ function studioEditor(clip, presets) {
 
   function showSource() {
     playingDraft = true;
+    video.loop = false;
+    loop.hidden = true;
+    loop.setAttribute("aria-pressed","false");
     canvas.hidden = false;
     image.hidden = true;
     const url = "/api" + route("/source") + "#t=" + rangeStart + "," + rangeEnd;
@@ -570,6 +600,7 @@ function studioEditor(clip, presets) {
     }
     if (!playingDraft) { showSource(); seekTo(point,false); }
     image.hidden = true;
+    lastFrame.hidden = true;
     generation++;
     markDraft();
     updateGallery();
@@ -612,6 +643,7 @@ function studioEditor(clip, presets) {
     } catch (error) {
       if (wanted === generation && !lifetime.signal.aborted) {
         image.hidden = true;
+        lastFrame.hidden = !frameUrl;
         status.textContent = "Точный кадр недоступен. Черновик остаётся видимым.";
       }
     } finally {
@@ -640,6 +672,10 @@ function studioEditor(clip, presets) {
       if (sampleUrl) URL.revokeObjectURL(sampleUrl);
       sampleUrl = URL.createObjectURL(blob);
       playingDraft = false;
+      loop.hidden = whole;
+      video.loop = false;
+      loop.setAttribute("aria-pressed","false");
+      lastFrame.hidden = true;
       canvas.hidden = image.hidden = handle.hidden = true;
       video.src = sampleUrl;
       if (whole) video.addEventListener("loadedmetadata", () => seekTo(requestedPoint,false), {once:true});
@@ -681,6 +717,7 @@ function studioEditor(clip, presets) {
           if (!input.checkValidity() || type === "number" && input.value === "") return;
           remember(name);
           values[group][key] = type === "number" ? input.valueAsNumber : type === "checkbox" ? input.checked : input.value;
+          if (name === "title.x" && values.title.placement === "manual") values.title.free_x = true;
           syncControl(group,key);
           preset.value = "";
           updateTiming();
@@ -725,7 +762,7 @@ function studioEditor(clip, presets) {
     }), button("Вернуть позицию", () => {
       remember();
       const base = presets[preset.value] || presets["TikTok Yellow Bold"];
-      for (const key of ["x","y","placement"]) {
+      for (const key of ["x","y","placement","free_x"]) {
         values.title[key] = base.title[key];
         syncControl("title",key);
       }
@@ -773,10 +810,11 @@ function studioEditor(clip, presets) {
     });
   }
 
-  function commit(batch) {
+  async function commit(batch) {
     const picked = state.job.clips.filter(c => c.selected);
     if (batch && picked.some(c => c.appearance && JSON.stringify(c.appearance) !== JSON.stringify(values))) {
-      if (!window.confirm("Заменить индивидуальное оформление выбранных клипов? Заголовки сохранятся.")) return;
+      if (!await confirmStudio("Применить стиль к подборке?",
+        "Индивидуальное оформление выбранных клипов будет заменено. Заголовки сохранятся.")) return;
     }
     const payload = {appearance:values,preset:preset.value || null};
     if (batch) Object.assign(payload,{scope:"selected",clip_ids:picked.map(c => c.id),overwrite:true});
@@ -839,6 +877,11 @@ function studioEditor(clip, presets) {
     else stepHistory(past,future);
   }
   seek.addEventListener("input", () => seekTo(Number(seek.value)));
+  video.addEventListener("error",() => {
+    if (!lifetime.signal.aborted) status.textContent = playingDraft
+      ? "Исходное видео не воспроизводится. Откройте контрольный кадр или видеопредпросмотр."
+      : "Видеопредпросмотр недоступен. Создайте его повторно.";
+  });
   video.addEventListener("loadedmetadata", () => { if (playingDraft) seekTo(point,false); });
   video.addEventListener("loadeddata", () => { paint(); paintGallery(); });
   video.addEventListener("seeked", () => { paint(); paintGallery(); });
@@ -868,17 +911,18 @@ function studioEditor(clip, presets) {
   });
   const stage = $("workspace-stage");
   stage.append(toolBar,player,
-    seek, element("div",{className:"workspace-transport"},[play,clock,volume]),
+    seek, element("div",{className:"workspace-transport"},[play,clock,jump,volume]),
     element("div", {className:"workspace-frame-actions"}, [
       ...[0,25,50,75,100].map(value => button(value+"%", () => { seekTo(value,false); schedule(0); })),
       button("Исходное видео", () => { showSource(); seekTo(point,false); status.textContent = "Визуальный черновик"; }),
-      sample, full,
-    ]), audioNote, status);
+      sample,full,loop,
+    ]), audioNote, status,lastFrame);
   json(route("/appearance/" + clip.id + "/draft"), {signal:lifetime.signal}).then(data => {
     if (lifetime.signal.aborted) return;
     config = data;
     if (playingDraft) showSource();
     positionControl();
+    markDraft();
     updateGallery();
     paint();
     paintGallery();
@@ -887,7 +931,7 @@ function studioEditor(clip, presets) {
   const galleryPanel = element("details",{className:"studio-property-group studio-gallery",open:draft?.gallery ?? true},[
     element("summary",{textContent:"Макеты"}),gallery,field("Пресет оформления",preset)]);
   $("workspace-style").append(element("h2",{textContent:"Оформление"}), galleryPanel, field("Текст заголовка",title),
-    mainFields, savedState, element("div",{className:"workspace-save"},[save,applySelected,build]),
+    mainFields, captionNote, savedState, element("div",{className:"workspace-save"},[save,applySelected,build]),
     element("div",{className:"workspace-save studio-history-controls"},[undo,redo,cancel]),settings,
     element("details", {className:"workspace-more"}, [element("summary", {textContent:"Сброс и свои пресеты"}),
       restore, inherit, field("Свой пресет",custom), personal]));

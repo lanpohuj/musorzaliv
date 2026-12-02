@@ -36,7 +36,7 @@ try {
   await page.goto(url+"/?job="+job);
   await page.locator(".workspace-card").first().waitFor();
   assert.equal(await page.locator(".workspace-card").count(), 9);
-  assert.equal(await page.getByText("Одобрено вами", {exact:true}).count(), 4);
+  assert.equal(await page.getByText("Выбран вами", {exact:true}).count(), 4);
   assert.match(await page.locator("#workspace-counts").innerText(), /Выбрано: 9/);
   const oldTitle = approvedClip.overlay_title?.text || approvedClip.title;
   await check("/story-map","POST",() => card(oldTitle).getByRole("button",{name:"Убрать из подборки"}).click());
@@ -61,12 +61,14 @@ try {
   const draftTitle = "Проверка оформления Studio";
   await style.getByLabel("Пресет оформления",{exact:true}).selectOption("TikTok Yellow Bold");
   await page.getByLabel("Шрифт",{exact:true}).selectOption("DejaVu Sans");
-  await page.getByLabel("Размер",{exact:true}).fill("73");
+  await page.getByRole("slider",{name:"Размер заголовка",exact:true}).fill("73");
   await page.getByLabel("Цвет текста",{exact:true}).fill("#f9d44b");
   await page.getByLabel("Цвет обводки",{exact:true}).fill("#161219");
   await page.getByLabel("Обводка",{exact:true}).fill("6");
-  await page.getByLabel("Положение видео",{exact:true}).fill("884");
+  await page.getByText("Видео и вебка",{exact:true}).click();
+  await page.getByRole("slider",{name:"Сдвиг видео",exact:true}).fill("884");
   await page.getByLabel("Положение заголовка",{exact:true}).selectOption("top");
+  await field.focus();
   const before = await page.evaluate(() => window.scrollY);
   await field.fill(draftTitle);
   await page.waitForFunction(() => document.querySelector(".workspace-player img")?.src.startsWith("blob:"));
@@ -77,44 +79,43 @@ try {
     await check("/frame","POST",() => button(point+"%").click());
     await page.getByText("Контрольный кадр · "+point+"%",{exact:true}).waitFor();
   }
-  await check("/sample","POST",() => button("6 с со звуком").click());
+  await check("/sample","POST",() => button("Посмотреть 10 секунд").click());
   await page.waitForFunction(() => {
     const v = document.querySelector(".workspace-player video");
-    return v?.src.startsWith("blob:") && v.duration > 5 && v.duration <= 6.1;
+    return v?.src.startsWith("blob:") && v.duration > 9 && v.duration <= 10.1;
   });
-  await button("Видео").click();
-  await page.getByText("Дополнительные настройки",{exact:true}).click();
+  await button("Исходное видео").click();
+  await page.getByText("Точные параметры",{exact:true}).click();
   await page.getByRole("textbox",{name:"Текст заголовка"}).fill("Черновик после смены клипа");
   const nav = page.locator("#workspace-clip-nav");
   const alternative = initial.clips.find(c => c.id !== clip.id);
   await nav.locator('[data-editor-clip="'+alternative.id+'"]').click();
   await nav.locator('[data-editor-clip="'+clip.id+'"]').click();
-  await page.waitForFunction(() => document.querySelector('#workspace-style input[type="text"]')?.value === "Черновик после смены клипа");
-  assert.equal(await page.getByText("Дополнительные настройки",{exact:true}).evaluate(s => s.parentElement.open),true);
+  await page.waitForFunction(() => document.querySelector('#workspace-style [aria-label="Текст заголовка"]')?.value === "Черновик после смены клипа");
+  assert.equal(await page.getByText("Точные параметры",{exact:true}).evaluate(s => s.parentElement.open),true);
   await button("Отменить изменения").click();
   assert.equal(await field.inputValue(),baseTitle);
 
   await field.fill(draftTitle);
-  await page.getByLabel("Размер",{exact:true}).fill("73");
+  await page.getByRole("slider",{name:"Размер заголовка",exact:true}).fill("73");
   await check("/appearance","PUT",() => button("Сохранить оформление").click());
-  await page.getByText("Оформление сохранено.",{exact:true}).waitFor();
+  await page.getByText("Дизайн сохранён. Видео можно собрать.",{exact:true}).waitFor();
   let data = await state();
   assert.equal(data.clips.find(c => c.id === clip.id).overlay_title.text,draftTitle);
   assert.deepEqual(data.clips.find(c => c.id === alternative.id).appearance ?? null, alternative.appearance ?? null);
   await page.reload();
   await field.waitFor();
   assert.equal(await field.inputValue(),draftTitle);
-  assert.equal(await page.getByLabel("Размер",{exact:true}).inputValue(),"73");
+  assert.equal(await page.getByRole("slider",{name:"Размер заголовка",exact:true}).inputValue(),"73");
 
   const titles = Object.fromEntries(data.clips.map(c => [c.id,c.overlay_title?.text]));
-  await page.getByLabel("Применить к",{exact:true}).selectOption("selected");
   await style.getByLabel("Пресет оформления",{exact:true}).selectOption("Clean White");
-  page.once("dialog", dialog => dialog.dismiss());
-  await button("Сохранить оформление").click();
+  await button("Применить к выбранным").click();
+  await button("Отмена").click();
   assert.equal((await state()).clips.find(c => c.id === clip.id).appearance.title.size,73);
-  page.once("dialog", dialog => dialog.accept());
-  await check("/appearance","PUT",() => button("Сохранить оформление").click());
-  await page.getByText("Оформление сохранено.",{exact:true}).waitFor();
+  await button("Применить к выбранным").click();
+  await check("/appearance","PUT",() => button("Подтвердить").click());
+  await page.getByText("Дизайн сохранён. Видео можно собрать.",{exact:true}).waitFor();
   data = await state();
   assert(data.clips.filter(c => c.selected).every(c => c.appearance.title.size === 72));
   assert.deepEqual(Object.fromEntries(data.clips.map(c => [c.id,c.overlay_title?.text])),titles);
@@ -122,17 +123,18 @@ try {
   await page.getByText("Сброс и свои пресеты",{exact:true}).click();
   await check("/appearance","PUT",() => button("Вернуть предыдущий стиль").click());
   await page.waitForFunction(() => document.querySelector('#workspace-style [aria-label="Размер"]')?.value === "73");
-  assert.equal(await page.getByLabel("Размер",{exact:true}).inputValue(),"73");
+  assert.equal(await page.getByRole("slider",{name:"Размер заголовка",exact:true}).inputValue(),"73");
   await check("/appearance","PUT",() => button("Сбросить к общему стилю").click());
-  await page.getByText("Оформление сохранено.",{exact:true}).waitFor();
+  await page.getByText("Дизайн сохранён. Видео можно собрать.",{exact:true}).waitFor();
   assert.equal((await state()).clips.find(c => c.id === clip.id).appearance,null);
   await page.getByRole("textbox",{name:"Свой пресет"}).fill("UI recovery test");
   await check("/appearance/presets","PUT",() => button("Сохранить пресет").click());
   await page.getByText("Пресет сохранён.",{exact:true}).waitFor();
 
-  await page.getByLabel("Применить к",{exact:true}).selectOption("clip");
   await field.fill("Новая локальная версия");
-  await check("/action","POST",() => button("Сохранить и пересобрать").click());
+  await check("/appearance","PUT",() => button("Сохранить оформление").click());
+  await button("Пересобрать клип").waitFor();
+  await check("/action","POST",() => button("Пересобрать клип").click());
   const deadline = Date.now() + 180000;
   let completed;
   do {
@@ -143,12 +145,8 @@ try {
   assert.notEqual(completed.status, "rebuilding", completed.error);
   assert(completed.exports.some(row => row.current && row.file !== ready.file), completed.error);
   await button("Готовые").click();
-  await page.waitForFunction(total => document.querySelectorAll("#files li").length === total, initial.exports.length+1)
-    .catch(async error => {
-      console.error("Export view:",await page.locator("#workspace-ready").innerText(),(await state()).exports.map(r => r.file),errors);
-      throw error;
-    });
-  assert.equal(await page.locator("#files li").count(),initial.exports.length+1);
+  await page.waitForFunction(() => document.querySelectorAll("#files .studio-export-group").length === 1);
+  assert.equal(await page.locator("#files .studio-version-row").count(),initial.exports.length);
   await page.locator("#files summary").first().click();
   await page.locator("#files video").first().waitFor();
   for (const row of initial.exports) {
@@ -164,7 +162,8 @@ try {
   }
   await button("Клипы").click();
   await button("Подробнее").click();
-  assert.equal(await page.locator("#advanced-editor").evaluate(n => n.open),true);
+  await page.getByRole("dialog",{name:"Диагностика клипов"}).waitFor();
+  await page.keyboard.press("Escape");
   const history = page.getByRole("searchbox",{name:"Найти задачу"});
   await history.fill("нет такой задачи 574");
   assert.equal(await page.locator("#jobs button").count(),0);
@@ -180,8 +179,8 @@ try {
   await page.locator("#workspace-clips").waitFor();
   if (process.env.STUDIO_TEST_PREPARATION === "1") {
     const pending = page.locator(".workspace-card").filter(
-      {has:page.getByRole("button",{name:"Повторить",exact:true})}).first();
-    const response = await check("/action","POST",() => pending.getByRole("button",{name:"Повторить",exact:true}).click());
+      {has:page.getByRole("button",{name:"Повторить подготовку",exact:true})}).first();
+    const response = await check("/action","POST",() => pending.getByRole("button",{name:"Повторить подготовку",exact:true}).click());
     const result = await response.json();
     assert.equal(result.status,"automating");
     assert.equal(result.prepare_focus_ids.length,1);
@@ -190,7 +189,7 @@ try {
     const preparationDeadline = Date.now()+20000;
     while ((await state()).status === "automating" && Date.now() < preparationDeadline)
       await new Promise(resolve => setTimeout(resolve,300));
-    const prepareBatch = page.getByRole("button",{name:/^Подготовить клипы/});
+    const prepareBatch = page.getByRole("button",{name:/^Подготовить [0-9]/});
     const batch = await check("/action","POST",() => prepareBatch.click());
     const batchState = await batch.json();
     assert(batchState.prepare_focus_ids.length > 1);

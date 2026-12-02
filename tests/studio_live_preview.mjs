@@ -69,7 +69,8 @@ try {
   assert(await canvas.isVisible());
   if (process.env.STUDIO_SCREENSHOTS) await page.screenshot({path:process.env.STUDIO_SCREENSHOTS+"/editor-1280.png"});
   await page.getByText("Точные параметры",{exact:true}).click();
-  await page.getByText("Макеты",{exact:true}).click();
+  if (!await page.getByRole("button",{name:"Вертикальное кадрирование",exact:true}).isVisible())
+    await page.getByText("Макеты",{exact:true}).click();
   const tiles = page.locator(".studio-layout-tile");
   assert.equal(await tiles.count(),6);
   assert(await page.getByRole("button",{name:"Игра и вебка сверху",exact:true}).isDisabled());
@@ -82,6 +83,44 @@ try {
   assert.deepEqual((await (await page.request.get(url+"/api/jobs/"+job)).json()).clips.map(c => c.appearance),
     data.clips.map(c => c.appearance));
   await page.locator(".studio-exact-frame").waitFor();
+  const exactFrame = page.locator(".studio-exact-frame");
+  const previous = await exactFrame.getAttribute("src");
+  let unhold;
+  const held = new Promise(resolve => { unhold = resolve; });
+  const arrived = page.waitForRequest(r => r.url().endsWith("/frame") && r.postDataJSON()?.title === "Первый ответ");
+  await page.route("**/appearance/*/frame", async route => {
+    if (route.request().postDataJSON().title === "Первый ответ") await held;
+    else {
+      assert.equal(await exactFrame.getAttribute("src"),previous);
+      assert(!await exactFrame.isVisible(),"A stale frame must never become current");
+    }
+    await route.continue();
+  });
+  await field.fill("Первый ответ");
+  await arrived;
+  await field.fill("Последний ответ");
+  unhold();
+  await page.waitForFunction(previous => {
+    const frame = document.querySelector(".studio-exact-frame");
+    return !frame.hidden && frame.getAttribute("src") !== previous;
+  }, previous);
+  await page.unroute("**/appearance/*/frame");
+  for (const code of [429,500]) {
+    await page.route("**/appearance/*/frame",route => route.fulfill({status:code}),{times:1});
+    await field.fill("Проверка "+code);
+    await page.getByText("Точный кадр недоступен. Черновик остаётся видимым.").waitFor();
+    assert(await canvas.isVisible());
+    await page.getByRole("button",{name:"Последний точный кадр"}).click();
+    assert(await exactFrame.isVisible());
+  }
+  await page.route("**/appearance/*/sample",route => route.fulfill({status:404}),{times:1});
+  await page.getByRole("button",{name:"Посмотреть 10 секунд",exact:true}).click();
+  await page.getByText(/HTTP 404/).waitFor();
+  const full = page.waitForResponse(r => r.url().endsWith("/sample") && r.request().postDataJSON()?.full);
+  await page.getByRole("button",{name:"Просмотреть весь клип",exact:true}).click();
+  assert.equal((await full).status(),200);
+  await page.waitForFunction(() => document.querySelector("#workspace-stage video")?.duration > 20);
+  console.log("Latest response wins; 429, 500 and missing MP4 recover; full preview is playable.");
   if (process.env.STUDIO_SCREENSHOTS) {
     await page.locator("#workspace-style").evaluate(node => { node.scrollTop = 0; });
     await page.screenshot({path:process.env.STUDIO_SCREENSHOTS+"/editor-layouts-1280.png"});

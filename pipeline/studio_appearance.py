@@ -35,6 +35,7 @@ class TextStyle(BaseModel):
 
 class Title(TextStyle):
     x: int = Field(520, ge=200, le=880)
+    free_x: bool = False
     y: int = Field(270, ge=200, le=1520)
     width: int = Field(866, ge=340, le=900)
     line_spacing: FiniteFloat = Field(1.13, ge=1, le=1.5)

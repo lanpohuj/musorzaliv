@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from .subtitles import format_ass_time
 from .overlay import title_event, title_style
-from .studio_appearance import Appearance, FONT_FILES, ass_color, safe_area, title_lines
+from .studio_appearance import Appearance, FONT_FILES, ass_color, measuring_font, safe_area, title_lines
 
 ASR_AUDIO_FILTER = "highpass=f=85,dynaudnorm"
 ASR_SAMPLE_RATE = 16000
@@ -515,7 +515,11 @@ def _styled_title_events(title, style, duration, positions, split, ad_length, sa
     width = min(right-left, style["width"])
     size, rows = title_lines(title, {**style, "width": width})
     step = size * style["line_spacing"]
-    x = round(max(left + width/2, min(right - width/2, style["x"])))
+    align_width = width
+    if style["placement"] == "manual" and style.get("free_x"):
+        font = measuring_font(style["font"], size)
+        align_width = min(width, max(font.getlength(row) for row in rows) + 2*style["border"] + 20)
+    x = round(max(left + align_width/2, min(right - align_width/2, style["x"])))
     chunks = []
     for lo, hi, seam in positions or [(0, duration-ad_length, None)]:
         if split is None or hi <= split:
@@ -616,8 +620,11 @@ def _fit_stream(graph: list[str], source: str, output: str, width: int, height: 
     sharp_h = max(2, round(height*video["height"]/1920/2)*2)
     center = round(video["center_y"]*height/1920)
     if video.get("fit") == "cover":
-        graph.append(f"[{source}]scale={width}:{height}:force_original_aspect_ratio=increase:"
-                     f"force_divisible_by=2,crop={width}:{height},setsar=1[{output}]")
+        zoom = max(1., video["zoom"])
+        scaled_w, scaled_h = round(width*zoom/2)*2, round(height*zoom/2)*2
+        graph.append(f"[{source}]scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=increase:"
+                     f"force_divisible_by=2,crop={width}:{height}:(iw-ow)/2:"
+                     f"'max(0,min(ih-oh,(ih-oh)/2+{height/2-center}))',setsar=1[{output}]")
         return
     if video.get("fit") in {"clean", "preserve"}:
         graph.append(f"[{source}]scale={min(sharp_w,width)}:{sharp_h}:force_original_aspect_ratio=decrease:"

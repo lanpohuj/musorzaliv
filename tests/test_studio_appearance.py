@@ -273,6 +273,29 @@ class StudioAppearanceTests(unittest.TestCase):
                                   json={"appearance":clip_style,"position":100})
                 self.assertEqual(sample.status_code, 200)
                 self.assertEqual(sample.headers["content-type"], "image/png")
+                cue = dict(text="ТЕСТ", start=0, end=.9)
+                cache = editor.read_json(work/"prepared.json")
+                cache["timed_words"] = [cue]
+                editor.write_json(work/"prepared.json", cache)
+                from io import BytesIO
+                def overlay_pixels(mode):
+                    style = {**clip_style, "overlay_mode":mode,
+                             "captions":{**clip_style["captions"], "active":"#00FF00"}}
+                    result = api.post(base+"/"+clip["id"]+"/frame",headers=headers,
+                                      json={"appearance":style,"position":50,"title":"ЖЁЛТЫЙ"})
+                    self.assertEqual(result.status_code,200)
+                    with Image.open(BytesIO(result.content)) as image:
+                        pixels = list(image.convert("RGB").getdata())
+                    return (sum(r>180 and g>130 and b<70 for r,g,b in pixels),
+                            sum(g>180 and r<70 and b<70 for r,g,b in pixels))
+                title_only, subtitles_only, combined = [overlay_pixels(mode) for mode in
+                    ("title_only","subtitles_only","subtitles_and_title")]
+                self.assertGreater(title_only[0],150)
+                self.assertEqual(title_only[1],0)
+                self.assertEqual(subtitles_only[0],0)
+                self.assertGreater(subtitles_only[1],80)
+                self.assertGreater(combined[0],150)
+                self.assertGreater(combined[1],80)
                 unprepared = dict(clip, id="b"*20, title="Ждёт обработки", preview_key=None)
                 job.update(clips=[job.read()["clips"][0], unprepared], restyle_focus_ids=[clip["id"]])
                 job.restyle()

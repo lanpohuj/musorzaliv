@@ -47,9 +47,9 @@ try {
   if (!await page.getByRole("button",{name:"Чистый заголовок",exact:true}).isVisible())
     await page.getByText("Макеты",{exact:true}).click();
   await button("Чистый заголовок").click();
-  page.once("dialog",dialog => dialog.accept());
   const bulk = changed("/appearance");
   await button("Применить к выбранным").click();
+  await button("Подтвердить").click();
   const bulkResponse = await bulk;
   assert.equal(bulkResponse.status(),200);
   assert.equal(bulkResponse.request().postDataJSON().clip_ids.length,8);

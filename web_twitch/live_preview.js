@@ -92,7 +92,12 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   }
   if (seam === null) {
     if (video.fit === "cover" && !preserving) {
-      studioDrawVideo(ctx, media, source, w, h, 0, 0, true);
+      const zoom = Math.max(1,video.zoom);
+      const scale = Math.max(w/source[2],h/source[3])*zoom;
+      const width = source[2]*scale, height = source[3]*scale;
+      const cropY = studioClamp((height-h)/2+h/2-video.center_y,0,height-h);
+      ctx.drawImage(media,(w-width)/2,-cropY,width,height);
+      gameBounds = {x:w/2,y:video.center_y-h/2,width:w,height:h};
     } else {
       const solid = ["clean","preserve"].includes(video.fit);
       if (!solid) {
@@ -111,7 +116,12 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     }
   }
   const step = layout.size * style.line_spacing;
-  const x = studioClamp(style.x, safe[0] + width/2, safe[1] - width/2);
+  const measured = Math.min(width, Math.max(...layout.rows.map(row => {
+    ctx.font = layout.size + 'px "' + style.font + '"';
+    return ctx.measureText(row).width + 2*style.border + 20;
+  })));
+  const alignWidth = style.placement === "manual" && style.free_x ? measured : width;
+  const x = studioClamp(style.x,safe[0]+alignWidth/2,safe[1]-alignWidth/2);
   const rawY = style.placement === "seam" && seam !== null ? seam - layout.rows.length * step / 2 : style.y;
   const y = studioClamp(rawY, safe[2], safe[3] - layout.rows.length*step);
   const visible = text && style.timing !== "hidden" && (style.timing === "full"
@@ -142,9 +152,5 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     }
   }
   canvas.dataset.drawn = "true";
-  const measured = Math.min(width, Math.max(...layout.rows.map(row => {
-    ctx.font = layout.size + 'px "' + style.font + '"';
-    return ctx.measureText(row).width + 2 * style.border + 20;
-  })));
   return {title:visible ? {x,y,width:measured,height:layout.rows.length*step} : null, game:gameBounds, safe};
 }
