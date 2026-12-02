@@ -621,6 +621,8 @@ function studioEditor(clip, presets) {
   });
 
   const draftState = () => JSON.stringify([values,title.value,captionEdits]);
+  const changedCaptions = () => JSON.stringify(captionEdits) !== JSON.stringify(JSON.parse(original)[2])
+    ? captionEdits : undefined;
   const snapshot = () => ({values:structuredClone(values), title:title.value, preset:preset.value,
     captionEdits:structuredClone(captionEdits)});
 
@@ -767,7 +769,7 @@ function studioEditor(clip, presets) {
     try {
       const response = await api(route("/appearance/" + clip.id + "/frame"), {
         method:"POST", signal:lifetime.signal, json:{appearance:values, title:title.value,
-          position:capturedPoint,caption_edits:captionEdits}});
+          position:capturedPoint,caption_edits:changedCaptions()}});
       const blob = await response.blob();
       if (wanted !== generation || lifetime.signal.aborted) return;
       const url = URL.createObjectURL(blob);
@@ -816,7 +818,7 @@ function studioEditor(clip, presets) {
     try {
       const response = await api(route("/appearance/" + clip.id + "/sample"), {
         method:"POST", signal, json:{appearance:values, title:title.value, position:point,
-          sample_length:10,full:whole,caption_edits:captionEdits}});
+          sample_length:10,full:whole,caption_edits:changedCaptions()}});
       const blob = await response.blob();
       if (signal.aborted || !video.isConnected) return;
       sampleStart = Number(response.headers.get("X-Studio-Start")) || 0;
@@ -1226,7 +1228,7 @@ function studioEditor(clip, presets) {
     }
     const payload = {appearance:values,preset:preset.value || null};
     if (batch) Object.assign(payload,{scope:"selected",clip_ids:picked.map(c => c.id),overwrite:true});
-    else Object.assign(payload,{clip_id:clip.id,title:title.value,caption_edits:captionEdits});
+    else Object.assign(payload,{clip_id:clip.id,title:title.value,caption_edits:changedCaptions()});
     if (fields.length) payload.appearance_fields = [...new Set(fields)];
     return updateStyle(payload);
   }
