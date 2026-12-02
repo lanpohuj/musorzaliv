@@ -76,6 +76,12 @@ def story_clip(state, row):
     return clip
 
 
+def retryable_audio_review(block):
+    from .dub_timing import TIMING_REVIEW
+    return block.get("coverage_status") in {"equivalent", "human_verified"} and block.get("timing_status") in {
+        "tts_review", TIMING_REVIEW}
+
+
 def preview_selected(worker):
     from .twitch_media import EditError
 
@@ -88,7 +94,7 @@ def preview_selected(worker):
             continue
         if not clip["selected"] or state.get("dubbing") and not clip.get("scripted"):
             continue
-        if worker.exportable_preview(state, clip):
+        if worker.exportable_preview(state, clip) and not (state.get("studio_finalize") and clip.get("dub_gaps")):
             continue
         worker.update(preview_focus=clip["id"])
         try:
@@ -119,7 +125,10 @@ def publish_ready(worker):
         return state, {}
     worker.update(export_focus_ids=ready_ids)
     try:
-        worker.export()
+        if state.get("studio_finalize"):
+            worker.export(focus=ready_ids, appearance_only=True)
+        else:
+            worker.export()
     except RiverAnalysisStop:
         raise
     except EditError:
@@ -174,6 +183,18 @@ def run(job):
                 job.update(status="review", auto_stage="review", progress=None, error=None)
                 return
             worker.update(auto_stage="script")
+        if state.get("studio_finalize"):
+            from . import translation_coverage as coverage
+            for clip in state["clips"]:
+                if clip["id"] not in focus:
+                    continue
+                blocks = clip.get("translation_blocks", [])
+                for block in blocks:
+                    if retryable_audio_review(block):
+                        block["timing_status"] = "ready"
+                if blocks and not clip.get("scripted"):
+                    coverage.publish(clip, blocks)
+            worker.update(clips=state["clips"])
         blocked = None
         if job.read()["auto_stage"] == "script":
             try:
@@ -225,7 +246,9 @@ def run(job):
         if not files and not issues:
             notice = "Не найдено эпизодов, прошедших редакционную проверку."
         job.update(status="review" if issues else "done", auto_stage="finished", export_focus_ids=None, auto_retry_clip=None,
-                   auto_issues=issues, files=files, error=notice, progress=None, prepare_focus_ids=None)
+                   auto_issues=issues, files=files, error=notice, progress=None, prepare_focus_ids=None,
+                   **({"studio_finalize":False, "repair_delivery":False, "reuse_translations_only":False,
+                       "studio_finalized":True} if state.get("studio_finalize") else {}))
     except BudgetExceeded as error:
         job.update(status="paused", error=str(error), progress=None)
     finally:

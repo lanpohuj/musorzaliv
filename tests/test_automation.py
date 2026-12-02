@@ -33,6 +33,13 @@ class BudgetTests(unittest.TestCase):
 
 
 class StoryReviewTests(unittest.TestCase):
+    def test_existing_take_review_is_retried_without_reopening_translation(self):
+        from pipeline import translation_coverage as coverage
+        block = {"coverage_status":"equivalent","timing_status":"tts_review"}
+        self.assertTrue(automation.retryable_audio_review(block))
+        self.assertFalse(automation.retryable_audio_review({**block,"coverage_status":"suspected"}))
+        self.assertFalse(automation.retryable_audio_review({**block,"timing_status":"overlap"}))
+
     def test_studio_waits_for_explicit_preparation_after_analysis(self):
         from unittest.mock import patch
         from pipeline.twitch_workflow import Jobs, Job

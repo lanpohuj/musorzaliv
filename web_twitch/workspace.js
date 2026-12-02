@@ -78,6 +78,10 @@ function studioSelect(item) {
   });
 }
 
+function studioAssemble(ids) {
+  return studioRefresh(() => studioAction("assemble",{prepare_clip_ids:ids}));
+}
+
 function studioPrepare(ids, retryFailed = false) {
   const pending = state.job.river_uncertain;
   if (pending) {
@@ -222,21 +226,14 @@ function renderWorkspace(job) {
     $("workspace-diagnostics").replaceChildren(...(details.length ? details
       : [element("p",{className:"muted",textContent:"Нет замечаний к клипам."})]));
     const actions = [];
-    const hasEdited = selected.some(c => c.appearance || c.overlay_title?.origin === "manual");
-    const next = pending.length && hasEdited ? "prepare" : !pending.length && availableToRender.length ? "build" : "editor";
-    const edit = button("Открыть выбранные в редакторе",() =>
-      studioOpenClip(selected.find(c => c.id === workspace.clipId)?.id || selected[0].id),next === "editor" ? "primary" : "secondary");
+    const hasEdited = selected.length && selected.every(c => c.appearance);
+    const edit = button("Оформить " + selected.length + " клипов",() =>
+      studioOpenClip(selected.find(c => c.id === workspace.clipId)?.id || selected[0].id),hasEdited ? "secondary" : "primary");
     edit.disabled = !selected.length;
     actions.push(edit);
-    if (pending.length) {
-      const prepare = button("Подготовить " + pending.length,() => studioPrepare(pending.map(c => c.id)),
-        next === "prepare" ? "primary" : "secondary");
-      prepare.disabled = busy;
-      actions.push(prepare);
-    }
-    if (availableToRender.length) {
-      const build = button("Собрать готовые · " + availableToRender.length,() => studioRefresh(() =>
-        studioAction("rebuild",{restyle_clip_ids:availableToRender.map(c => c.id)})),next === "build" ? "primary" : "secondary");
+    if (hasEdited && selected.some(c => !c.appearance_current)) {
+      const build = button("Подготовить и собрать " + selected.length + " клипов",() =>
+        studioAssemble(selected.map(c => c.id)),"primary");
       build.disabled = busy;
       actions.push(build);
     }

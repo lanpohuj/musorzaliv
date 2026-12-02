@@ -39,6 +39,7 @@ CLIP_ID = re.compile(r"[a-f0-9]{20}")
 BUSY = {
     "automatic": "automating",
     "prepare": "automating",
+    "assemble": "automating",
     "load": "loading",
     "analyze": "analyzing",
     "manual-asr": "transcribing",
@@ -52,6 +53,7 @@ BUSY = {
 NEXT = {
     "automatic": {"source_ready", "review", "failed", "paused"},
     "prepare": {"review", "scripted", "preview", "done", "failed", "paused"},
+    "assemble": {"review", "scripted", "preview", "done", "failed", "paused"},
     "load": {"created"},
     "analyze": {"source_ready"},
     "manual-asr": {"review"},
@@ -164,6 +166,8 @@ class Job:
             if paid_analysis:
                 self.river_state.complete(cache_id)
             return result, {"input": 0, "output": 0}
+        if self.read().get("reuse_translations_only"):
+            raise media.EditError("Проверенный перевод этой реплики не найден в сохранённых данных.")
         if paid_analysis:
             self.river_state.check(cache_id, self.read().get("river_retry_confirmation"))
         if trace is None:
@@ -1226,7 +1230,7 @@ class Job:
             speech_data or self._clip_speech(clip, speech, has_audio))
         state = self.read()
         automatic = state.get("status") == "automating"
-        if automatic and not state.get("manual_mode") and manual_trace is None:
+        if automatic and not state.get("studio_finalize") and not state.get("manual_mode") and manual_trace is None:
             refined_end = dub_timing.unfinished_transition_end(clip, transcript)
             if refined_end is not None:
                 clip.update(end=refined_end, editorial_end_repair=dict(previous_end=end, end=refined_end,
@@ -1522,7 +1526,7 @@ class Job:
                 previous_end = turn["end"]
             work = self.folder / clip["id"]
             work.mkdir(exist_ok=True)
-            if not original_manual and mode != "title_only" and clip.get("camera_mode") == "auto":
+            if not original_manual and not data.get("reuse_translations_only") and mode != "title_only" and clip.get("camera_mode") == "auto":
                 if model is None:
                     model = editor.create_editor()
                 self._review_camera(clip, model, work)
@@ -1573,10 +1577,10 @@ class Job:
             if title_enabled:
                 if trace and not original_manual and not clip.get("manual_content"):
                     self._manual_content(clip, speech, data["source_info"]["audio"], get_model, trace)
-                if not original_manual and needs_title and model is None and editor.analysis_config()[2]:
+                if not original_manual and not data.get("studio_finalize") and needs_title and model is None and editor.analysis_config()[2]:
                     model = editor.create_editor()
                 clip["overlay_title"] = self._overlay_title(clip, model, transcript, work, used_titles, trace=trace,
-                                                           allow_remote=not original_manual)
+                                                           allow_remote=not original_manual and not data.get("studio_finalize"))
                 used_titles.add(clip["overlay_title"]["text"].casefold())
                 self.update(clips=clips)
             title = clip["overlay_title"]["text"] if title_enabled else ""
@@ -1591,7 +1595,7 @@ class Job:
                     return
             parts, cues, resolved = [], [], []
             clip.pop("delivery_issue", None)
-            if trace:
+            if trace or data.get("studio_finalize"):
                 clip.pop("tts_issues", None)
             if captions_enabled and not synthesize:
                 cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
@@ -1623,9 +1627,15 @@ class Job:
                 repair_block = (block or coverage.delivery_repair_block(turn, clip.get("translation_blocks", []))) if auto else None
                 try:
                     try:
-                        path, spoken, captions = synthesize_turn(turn)
+                        try:
+                            path, spoken, captions = synthesize_turn(turn)
+                        except editor.DubVerificationError as error:
+                            if (not data.get("studio_finalize") or not data.get("reuse_translations_only")
+                                    or error.timing_status == dub_timing.TIMING_REVIEW):
+                                raise
+                            path, spoken, captions = synthesize_turn(turn, alternate_take=True)
                     except editor.DubVerificationError as error:
-                        if repair_block is None:
+                        if repair_block is None or data.get("reuse_translations_only"):
                             raise
                         compact = error.timing_status == dub_timing.TIMING_REVIEW
                         repair_flag = "compact_dub_repaired" if compact else "pronunciation_dub_repaired"
@@ -1703,7 +1713,7 @@ class Job:
                     raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
                 if auto and resolved:
                     same_voice = (data.get("manual_mode") and not ad and resolved[-1]["role"] == spoken["role"])
-                    advance = (dub_timing.repair_advance(resolved[-1], spoken, source_speech) if repairing_gap else
+                    advance = (dub_timing.repair_advance(resolved[-1], spoken, source_speech) if data.get("repair_delivery") else
                                dub_timing.bounded_advance(resolved[-1], spoken, source_speech,
                                                          manual_same_voice=bool(same_voice)))
                     if split is not None and spoken["start"] >= split:
@@ -2074,7 +2084,8 @@ class Job:
             evidence = editor.read_json(report)
             previous_export = (manifest or {}).get("clips", {}).get(clip["id"]) or {}
             has_verified_export = previous_export.get("qa_status") == "passed"
-            require_final_speech = focus is not None and voice and (not appearance_only or not has_verified_export)
+            same_voice = previous_export.get("voice_identity") == prepared.get("voice_sha256")
+            require_final_speech = focus is not None and voice and (not appearance_only or not has_verified_export or not same_voice)
             if (output.is_file() and evidence and evidence.get("key") == prepared["key"]
                     and (focus is None or evidence.get("overlay_qa") is not None)
                     and evidence.get("voice_sha256") == prepared.get("voice_sha256")
@@ -2459,7 +2470,7 @@ class Jobs:
                     raise RiverUncertain(pending)
                 changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
                 job.pause_marker.unlink(missing_ok=True)
-            if action in {"automatic", "prepare", "script"} or (state.get("manual_mode") and action == "preview"):
+            if action in {"automatic", "prepare", "assemble", "script"} or (state.get("manual_mode") and action == "preview"):
                 pending = state.get("river_uncertain")
                 if pending and pending["token"] != river_confirmation:
                     raise RiverUncertain(pending)
@@ -2489,7 +2500,7 @@ class Jobs:
             operations = {"analyze": job.analyze, "manual-asr": job.manual_asr, "script": job.script,
                           "preview": job.preview, "restyle": job.restyle, "rebuild": job.rebuild, "export": job.export,
                           "asr-retry": job.retry_asr_interval}
-            if action in {"automatic", "prepare"}:
+            if action in {"automatic", "prepare", "assemble"}:
                 from .automation import run
                 run(job)
             elif action in {"load", "auto-ready"}:

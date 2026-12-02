@@ -123,7 +123,7 @@ class Action(BaseModel):
     title_settings: TitleSettings | None = None
     dubbing: bool | None = None
     budget_usd: FiniteFloat | None = Field(default=None, ge=0)
-    action: Literal["automatic", "prepare", "load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "rebuild", "story-local", "asr-retry"]
+    action: Literal["automatic", "prepare", "assemble", "load", "analyze", "script", "preview", "export", "retry", "back", "more", "pause", "manual-asr", "restyle", "rebuild", "story-local", "asr-retry"]
     voices: Voices | None = None
     confirm_manual_cost: bool = False
     river_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -1052,6 +1052,28 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 limit = options.budget_usd if "budget_usd" in options.model_fields_set else state.get("budget_usd")
                 return manager.start_automatic(job, dubbing=options.dubbing, budget_usd=limit,
                                                river_confirmation=options.river_confirmation)
+            if action == "assemble":
+                from .automation import Budget
+                from .river_analysis_state import positive_env
+
+                if not state.get("source") or not job.source.is_file() or not state.get("source_info"):
+                    raise media.EditError("Исходное видео недоступно.")
+                selected = {c["id"]: c for c in state["clips"] if c["selected"]}
+                requested = set(options.prepare_clip_ids) if options.prepare_clip_ids is not None else set(selected)
+                if not requested or requested - selected.keys():
+                    raise media.EditError("Подборка изменилась. Выберите клипы и повторите сборку.")
+                clips = [c for cid, c in selected.items() if cid in requested]
+                used = sum(row["usd"] for row in Budget(job.folder, None).entries().values())
+                cap = used + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD", .30)
+                if state.get("budget_usd") is not None:
+                    cap = min(cap, state["budget_usd"])
+                return manager.start(job, action, river_confirmation=options.river_confirmation, changes=dict(
+                    prepare_focus_ids=[c["id"] for c in clips], prepare_budget_limit=cap, prepare_defer_export=False,
+                    studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
+                    translation_focus=None, preview_focus=None,
+                    reuse_translations_only=all(c.get("translation_blocks") or c.get("scripted") for c in clips),
+                    voices=(state.get("voices") or manager.reusable_voices(state)) if state.get("dubbing") else state.get("voices"),
+                ))
             if action == "prepare":
                 from .automation import Budget
                 from .river_analysis_state import positive_env

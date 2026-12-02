@@ -187,6 +187,19 @@ class StudioAppearanceTests(unittest.TestCase):
                 info = media.probe(job.output / row["file"])
                 self.assertEqual((info.width, info.height, info.audio_codec, info.duration), (1080, 1920, "aac", 3.0))
 
+                # The main workspace can prepare and publish a second selection in one request.
+                fresh = {**clip, "id":"2"*20, "title":"Следующая нарезка"}
+                first = job.read()["clips"][0]
+                first["selected"] = False
+                job.update(status="review", clips=[first,fresh])
+                assembled = api.post(jobpath+"/action", headers=token,
+                                     json=dict(action="assemble",prepare_clip_ids=[fresh["id"]]))
+                self.assertEqual(assembled.status_code,200,assembled.text)
+                final = wait()
+                self.assertEqual(final["status"],"done",final.get("error"))
+                self.assertEqual(len(final["exports"]),2)
+                self.assertEqual(final["exports"][0]["file"],row["file"])
+
     def test_visual_draft_works_before_audio_preparation(self):
         from pipeline.studio_appearance import PRESETS
         from unittest.mock import patch
