@@ -159,6 +159,17 @@ try {
   assert.equal(fragment.headers()["x-studio-audio"],"dub");
   assert.deepEqual((await get()).exports,before.exports);
   if (editable === "1") {
+    await button("Исходное видео").click();
+    const corrections = page.getByText("Исправить слово и интервал",{exact:true});
+    if (!await corrections.evaluate(node => node.parentElement.open)) await corrections.click();
+    await page.getByLabel("Метка слова",{exact:true}).selectOption("0");
+    const editText = page.getByLabel("Текст слова",{exact:true});
+    await editText.fill("Первое");
+    const realEnd = draft.captions[0].end;
+    await page.getByLabel("Конец слова, с",{exact:true}).fill(String(realEnd-.02));
+    await button("Применить правку к черновику").click();
+    await button("Отменить правку").click();
+    await button("Повторить правку").click();
     const save = reply("/appearance","PUT");
     await button("Сохранить оформление").click();
     assert.equal((await save).status(),200);
@@ -166,7 +177,24 @@ try {
     const target = saved.clips.find(row => row.id === clip.id);
     assert.equal(target.appearance.captions.enabled,true);
     assert.equal(target.appearance.captions.active,"#00ff00");
+    assert.deepEqual(target.caption_edits.map(row => [row.index,row.text,row.end]),[[0,"Первое",realEnd-.02]]);
     assert.deepEqual(saved.exports,before.exports);
+    assert.deepEqual(saved.clips.filter(row => row.id !== clip.id).map(row => row.appearance),
+      before.clips.filter(row => row.id !== clip.id).map(row => row.appearance));
+    await page.reload();
+    await open("Субтитры");
+    assert.equal(await page.getByLabel("Активное слово · субтитры",{exact:true}).inputValue(),"#00ff00");
+    await page.getByLabel("Активное слово · субтитры",{exact:true}).fill("#ff00ff");
+    const bulk = reply("/appearance","PUT");
+    await page.getByRole("button",{name:/^Применить ко всем выбранным/}).click();
+    await button("Подтвердить").click();
+    assert.equal((await bulk).status(),200);
+    const batch = await get();
+    assert.deepEqual(batch.clips.map(row => [row.start,row.end,row.overlay_title]),before.clips.map(row =>
+      [row.start,row.end,row.overlay_title]));
+    assert.deepEqual(batch.clips.find(row => row.id === clip.id).caption_edits,target.caption_edits);
+    assert(batch.clips.filter(row => row.selected).every(row => row.appearance.captions.active === "#ff00ff"));
+    assert.deepEqual(batch.exports,before.exports);
   }
   assert.deepEqual(errors,[]);
   console.log("Layer drag, Canvas playback, Russian word timing, saved voice and five real FFmpeg checkpoints verified.");

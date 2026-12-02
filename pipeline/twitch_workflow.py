@@ -1836,6 +1836,8 @@ class Job:
                 key.append("keep-number-groups")
         if version >= 7 and params[5] == "title_only":
             key.append("uncropped-source-frame")
+        if layers(mode)[0] and clip.get("caption_edits"):
+            key.append(clip["caption_edits"])
         if clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
             key.append(["visible-opening-frame", clip["visual_lead_frames"]])
         return editor.stable_id(key)
@@ -1861,6 +1863,8 @@ class Job:
     @staticmethod
     def appearance_args(data, clip, timed_words):
         appearance = effective(data, clip)
+        if timed_words and clip.get("caption_edits"):
+            timed_words = media.corrected_caption_words(timed_words,clip["caption_edits"],clip["end"]-clip["start"])
         return {"appearance": appearance, "timed_words": timed_words} if appearance else {}
 
     @staticmethod
@@ -2140,7 +2144,7 @@ class Job:
                          preserve_frame=prepared.get("overlay_mode") == "title_only", dialogue=prepared.get("dialogue"),
                          **({"overlay_qa": overlay_qa} if overlay_qa is not None else {}),
                          **({"audio_copy": audio_copy} if audio_copy is not None else {}),
-                         **self.appearance_args(data, clip, prepared.get("timed_words", []) if captions else []))
+                         **self.appearance_args(data, clip, self.prepared_caption_words(clip, prepared) if captions else []))
             if data.get("studio_finalize"):
                 self.progress("Проверяю видео и звук", n - 1, len(clips))
             measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []

@@ -288,6 +288,8 @@ function studioEditor(clip, presets) {
   const draftKey = state.id + ":" + clip.id;
   const draft = workspace.drafts.get(draftKey);
   let values, original, timer, frameUrl, sampleUrl, point = draft?.point || 0;
+  let captionEdits = [];
+  let editedCaptionWords = {base:null, edits:null, words:null};
   let config, generation = 0, queued = false, frameBusy = false, drawing = 0;
   let playingDraft = true, sampleStart = 0;
   let past = draft?.past || [], future = draft?.future || [], lastEdit = null;
@@ -419,7 +421,8 @@ function studioEditor(clip, presets) {
     const name = current.appearance_preset || Object.keys(presets).find(name => JSON.stringify(presets[name]) === JSON.stringify(values));
     fillPresets(name);
     title.value = current.overlay_title?.text || current.title;
-    original = JSON.stringify([values, title.value]);
+    captionEdits = structuredClone(current.caption_edits || []);
+    original = draftState();
     lastEdit = null;
     styleFields();
   }
@@ -448,7 +451,8 @@ function studioEditor(clip, presets) {
     const ctx = draftBuffer.getContext("2d");
     ctx.save();
     try {
-      const next = studioLiveCanvas(draftBuffer, video, config && {...config,showingAd,outputTime}, values, title.value, seconds);
+      const next = studioLiveCanvas(draftBuffer, video, config && {...config,showingAd,outputTime,captions:previewWords()},
+        values, title.value, seconds);
       if (!next) return false;
       canvas.getContext("2d").drawImage(draftBuffer,0,0);
       canvas.dataset.drawn = "true";
@@ -600,7 +604,23 @@ function studioEditor(clip, presets) {
     schedule(80);
   });
 
-  const snapshot = () => ({values:structuredClone(values), title:title.value, preset:preset.value});
+  const draftState = () => JSON.stringify([values,title.value,captionEdits]);
+  const snapshot = () => ({values:structuredClone(values), title:title.value, preset:preset.value,
+    captionEdits:structuredClone(captionEdits)});
+
+  function previewWords() {
+    const base = config?.captions || [];
+    if (!captionEdits.length) return base;
+    if (editedCaptionWords.base !== base || editedCaptionWords.edits !== captionEdits) {
+      const words = base.slice();
+      for (const edit of captionEdits) {
+        if (!words[edit.index] || ["text","start","end"].some(key => edit.base[key] !== words[edit.index][key])) continue;
+        words[edit.index] = {text:edit.text,start:edit.start,end:edit.end};
+      }
+      editedCaptionWords = {base,edits:captionEdits,words};
+    }
+    return editedCaptionWords.words;
+  }
 
   function remember(key) {
     const at = performance.now();
@@ -618,6 +638,7 @@ function studioEditor(clip, presets) {
     const entry = from.pop();
     values = entry.values;
     title.value = entry.title;
+    captionEdits = entry.captionEdits || [];
     preset.value = entry.preset;
     lastEdit = null;
     styleFields();
@@ -625,7 +646,7 @@ function studioEditor(clip, presets) {
   }
 
   function markDraft() {
-    const dirty = original !== JSON.stringify([values,title.value]);
+    const dirty = original !== draftState();
     const item = $("workspace-clip-nav").querySelector('[data-editor-clip="'+clip.id+'"]');
     item?.classList.toggle("has-draft",dirty);
     const busy = active.has(state.job.status);
@@ -729,7 +750,8 @@ function studioEditor(clip, presets) {
     const capturedPoint = point;
     try {
       const response = await api(route("/appearance/" + clip.id + "/frame"), {
-        method:"POST", signal:lifetime.signal, json:{appearance:values, title:title.value, position:capturedPoint}});
+        method:"POST", signal:lifetime.signal, json:{appearance:values, title:title.value,
+          position:capturedPoint,caption_edits:captionEdits}});
       const blob = await response.blob();
       if (wanted !== generation || lifetime.signal.aborted) return;
       const url = URL.createObjectURL(blob);
@@ -777,7 +799,8 @@ function studioEditor(clip, presets) {
     const requestedPoint = point;
     try {
       const response = await api(route("/appearance/" + clip.id + "/sample"), {
-        method:"POST", signal, json:{appearance:values, title:title.value, position:point, sample_length:10,full:whole}});
+        method:"POST", signal, json:{appearance:values, title:title.value, position:point,
+          sample_length:10,full:whole,caption_edits:captionEdits}});
       const blob = await response.blob();
       if (signal.aborted || !video.isConnected) return;
       sampleStart = Number(response.headers.get("X-Studio-Start")) || 0;
@@ -806,6 +829,66 @@ function studioEditor(clip, presets) {
         sample.disabled = full.disabled = false;
       }
     }
+  }
+
+  function captionCorrectionPanel() {
+    const source = config?.caption_source_preview ? [] : config?.captions || [];
+    const select = element("select",{},source.map((word,index) =>
+      new Option(word.start.toFixed(2)+" с · "+word.text,String(index))));
+    const text = element("input",{type:"text",maxLength:160});
+    const start = element("input",{type:"number",min:0,step:"any"});
+    const end = element("input",{type:"number",min:0,step:"any"});
+    const feedback = element("p",{className:"muted",role:"status"});
+    const pick = () => {
+      const word = previewWords()[Number(select.value)];
+      if (!word) return;
+      text.value = word.text;
+      start.value = word.start;
+      end.value = word.end;
+      feedback.textContent = "";
+    };
+    select.addEventListener("change",pick);
+    pick();
+    function update(edits) {
+      remember();
+      captionEdits = edits;
+      pick();
+      schedule();
+    }
+    const actions = [
+      button("Слово у указателя",() => {
+        const at = sourceTime(duration()*point/100);
+        const index = previewWords().findIndex(word => word.start <= at && at < word.end);
+        if (index < 0) {
+          feedback.textContent = "В этой точке нет сохранённой метки слова.";
+          return;
+        }
+        select.value = String(index);
+        pick();
+      }),
+      button("Применить правку к черновику",() => {
+        const index = Number(select.value);
+        const words = previewWords();
+        const base = source[index];
+        const word = {text:text.value.trim(),start:start.valueAsNumber,end:end.valueAsNumber};
+        const changeTiming = word.start !== base.start || word.end !== base.end;
+        const lo = words[index-1]?.end ?? 0;
+        const hi = words[index+1]?.start ?? rangeEnd-rangeStart;
+        if (!word.text || changeTiming && !(lo <= word.start && word.start < word.end && word.end <= hi)) {
+          feedback.textContent = "Введите текст и укажите интервал между соседними словами.";
+          return;
+        }
+        const edits = captionEdits.filter(edit => edit.index !== index);
+        if (changeTiming || word.text !== base.text) edits.push({index,base,...word});
+        update(edits.sort((a,b) => a.index-b.index));
+      }),
+      button("Вернуть исходную метку",() => update(captionEdits.filter(edit => edit.index !== Number(select.value)))),
+    ];
+    return element("details",{className:"studio-caption-correction",hidden:!source.length},[
+      element("summary",{textContent:"Исправить слово и интервал"}),
+      field("Метка слова",select),field("Текст слова",text),field("Начало слова, с",start),field("Конец слова, с",end),
+      ...actions,feedback,
+    ]);
   }
 
   function styleFields() {
@@ -964,6 +1047,9 @@ function studioEditor(clip, presets) {
       preset.value = "";
       schedule();
     }));
+    const corrections = captionCorrectionPanel();
+    controls.set("captionCorrections",corrections);
+    buckets["Субтитры"].push(corrections);
     buckets["Заголовок"].push(button("Выровнять по центру", () => {
       remember();
       values.title.x = 520;
@@ -1079,6 +1165,7 @@ function studioEditor(clip, presets) {
       generation++;
       queued = false;
       const pendingTitle = payload.scope === "selected" && title.value !== JSON.parse(original)[1] ? title.value : null;
+      const pendingEdits = payload.scope === "selected" ? captionEdits : null;
       await json(route("/appearance"), {method:"PUT", json:payload});
       const result = await json(route());
       current = result.clips.find(c => c.id === clip.id);
@@ -1086,6 +1173,10 @@ function studioEditor(clip, presets) {
       past = [];
       future = [];
       if (pendingTitle !== null) title.value = pendingTitle;
+      if (pendingEdits !== null) {
+        captionEdits = pendingEdits;
+        styleFields();
+      }
       apply(result);
       markDraft();
       if (payload.scope === "selected")
@@ -1106,7 +1197,8 @@ function studioEditor(clip, presets) {
         }
       }
       if (values.overlay_mode !== before.overlay_mode) fields.push("overlay_mode");
-      if (fields.includes("video.zoom") && values.video.framing === "crop") {
+      if (fields.some(path => ["video.zoom","video.position_x","video.position_y","video.center_x","video.center_y"].includes(path))
+          && values.video.framing && values.video.framing !== "layout") {
         fields.push("video.framing","video.crop_target");
       }
     }
@@ -1117,15 +1209,15 @@ function studioEditor(clip, presets) {
     }
     const payload = {appearance:values,preset:preset.value || null};
     if (batch) Object.assign(payload,{scope:"selected",clip_ids:picked.map(c => c.id),overwrite:true});
-    else Object.assign(payload,{clip_id:clip.id,title:title.value});
+    else Object.assign(payload,{clip_id:clip.id,title:title.value,caption_edits:captionEdits});
     if (fields.length) payload.appearance_fields = [...new Set(fields)];
     return updateStyle(payload);
   }
 
   function refresh(updated) {
-    const wasDirty = original !== JSON.stringify([values,title.value]);
-    const changed = JSON.stringify([updated.appearance,updated.overlay_title])
-      !== JSON.stringify([current.appearance,current.overlay_title]);
+    const wasDirty = original !== draftState();
+    const changed = JSON.stringify([updated.appearance,updated.overlay_title,updated.caption_edits])
+      !== JSON.stringify([current.appearance,current.overlay_title,current.caption_edits]);
     current = updated;
     if (changed && !wasDirty) resetValues();
     const busy = active.has(state.job.status);
@@ -1244,6 +1336,9 @@ function studioEditor(clip, presets) {
     if (lifetime.signal.aborted) return;
     config = data;
     adTool.hidden = data.ad_at == null;
+    const corrections = captionCorrectionPanel();
+    controls.get("captionCorrections").replaceWith(corrections);
+    controls.set("captionCorrections",corrections);
     updateLayoutControls();
     if (playingDraft) showSource();
     positionControl();
@@ -1265,6 +1360,7 @@ function studioEditor(clip, presets) {
     if (draft.original === original && draft.values) {
       values = draft.values;
       title.value = draft.title;
+      captionEdits = draft.captionEdits || [];
       fillPresets(draft.preset);
       styleFields();
       schedule();
@@ -1286,9 +1382,10 @@ function studioEditor(clip, presets) {
   }
 
   return {clipId:clip.id,refresh,suspend,reset() { resetValues(); past=[]; future=[]; schedule(0); },dispose() {
-    const dirty = original !== JSON.stringify([values, title.value]);
+    const dirty = original !== draftState();
     workspace.drafts.set(draftKey, {original, values:dirty ? values : null, title:title.value,
-      preset:preset.value, advanced:settings.open, point, past, future, groups:[...propertyGroups], gallery:galleryPanel.open});
+      preset:preset.value, captionEdits, advanced:settings.open, point, past, future,
+      groups:[...propertyGroups], gallery:galleryPanel.open});
     $("workspace-style").removeEventListener("keydown",historyKey);
     lifetime.abort();
     sampleRequest?.abort();

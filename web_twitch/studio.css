@@ -324,6 +324,8 @@ body:has(#workspace:not([hidden])) main { padding-top:16px; }
 .studio-scale-actions { display:flex; flex-wrap:wrap; gap:5px; }
 .studio-scale-note { color:var(--muted); font-size:.75rem; margin:3px 0; }
 .studio-scale-note:empty { display:none; }
+.studio-caption-correction { grid-column:1/-1; min-width:0; }
+.studio-caption-correction summary { cursor:pointer; margin:.3rem 0; }
 .studio-view-zoom { display:flex; align-items:center; gap:5px; white-space:nowrap; }
 @media (max-width:560px) {
   #studio-compare-players { grid-template-columns:minmax(0,1fr); }

@@ -142,6 +142,17 @@ class Action(BaseModel):
     restyle_clip_ids: list[str] | None = Field(None, min_length=1, max_length=512)
 
 
+class CaptionWord(BaseModel):
+    text: str = Field(min_length=1, max_length=160)
+    start: FiniteFloat = Field(ge=0)
+    end: FiniteFloat = Field(gt=0)
+
+
+class CaptionEdit(CaptionWord):
+    index: int = Field(ge=0)
+    base: CaptionWord
+
+
 class AppearanceEdit(BaseModel):
     appearance: Appearance | None = None
     clip_id: str | None = Field(None, pattern=r"^[0-9a-f]{20}$")
@@ -150,6 +161,7 @@ class AppearanceEdit(BaseModel):
     scope: Literal["selected"] | None = None
     clip_ids: list[str] | None = Field(None, max_length=512)
     appearance_fields: list[str] | None = Field(None, min_length=1, max_length=50)
+    caption_edits: list[CaptionEdit] | None = Field(None, max_length=1000)
     overwrite: bool = False
     restore: bool = False
     restore_version: int | None = Field(None, ge=1)
@@ -171,6 +183,7 @@ class AppearanceFrame(BaseModel):
     position: FiniteFloat = Field(0, ge=0, le=100)
     sample_length: FiniteFloat = Field(6, ge=1, le=10)
     full: bool = False
+    caption_edits: list[CaptionEdit] | None = Field(None, max_length=1000)
 
 
 class SavedAppearance(BaseModel):
@@ -1283,6 +1296,17 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     raise media.EditError("Оформление этой версии недоступно.")
             if options.restore and (target is None or not target.get("previous_style")):
                 raise media.EditError("У этого клипа нет предыдущего стиля.")
+            if options.caption_edits is not None:
+                if target is None:
+                    raise media.EditError("Правка субтитров доступна только для одного клипа.")
+                edits = [edit.model_dump() for edit in options.caption_edits]
+                cached = job.prepared_media(state, target)
+                words = job.prepared_caption_words(target,cached[0]) if cached else []
+                media.corrected_caption_words(words,edits,target["end"]-target["start"],strict=True)
+                if edits:
+                    target["caption_edits"] = edits
+                else:
+                    target.pop("caption_edits",None)
             original = {**state, "clips": [dict(clip) for clip in clips]} if options.title is not None else None
             values = appearance_data(options.appearance) if options.appearance else None
             selection = [c for c in clips if c["selected"]] if options.scope == "selected" else []
@@ -1405,7 +1429,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 clips.extend(story_clip(state, row) for sid, row in parts.items() if sid not in known and suitable(row))
             return job.update(clips=clips)
 
-    def draft_inputs(job_id, clip_id, title, appearance):
+    def draft_inputs(job_id, clip_id, title, appearance, corrected=None):
         job = manager.get(job_id)
         state = job.read()
         clip = next((c for c in state["clips"] if c["id"] == clip_id and CLIP_ID.fullmatch(clip_id)), None)
@@ -1421,10 +1445,12 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         total = media.frames(clip["end"] - clip["start"])
         duration = (total + (media.frames(info.duration) if info else 0)) / media.FPS
         text = title if title is not None else (clip.get("overlay_title") or {}).get("text", "")
+        words = job.prepared_caption_words(clip,prepared) if prepared else []
+        edits = clip.get("caption_edits") if corrected is None else [edit.model_dump() for edit in corrected]
+        words = media.corrected_caption_words(words,edits,clip["end"]-clip["start"],strict=corrected is not None)
         config = dict(ad=ad, ad_info=info, cues=prepared.get("cues", []) if captions else [],
                       title=clean_title(text) if title_enabled else "", preserve_frame=mode == "title_only",
-                      appearance=appearance, timed_words=job.prepared_caption_words(clip, prepared)
-                      if captions and prepared else [])
+                      appearance=appearance, timed_words=words if captions else [])
         return job, state, clip, config, duration, prepared, voice
 
     @app.get("/api/appearance/fonts/{family}")
@@ -1454,6 +1480,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     voice=bool(voice), overlay_mode=render_mode(state, clip),
                     project_overlay_mode=state.get("overlay_mode", "subtitles_only"),
                     captions=words, cues=cues, caption_source_preview=source_preview,
+                    caption_edits=clip.get("caption_edits", []),
                     lead=(clip.get("visual_lead_frames", 0) / media.FPS
                           if clip.get("visual_lead_start") == clip["start"] else 0))
 
@@ -1467,7 +1494,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     @app.post("/api/jobs/{job_id}/appearance/{clip_id}/frame", dependencies=write)
     async def appearance_frame(job_id: str, clip_id: str, options: AppearanceFrame, request: Request):
         def frame_input():
-            args = draft_inputs(job_id, clip_id, options.title, options.appearance.model_dump())
+            args = draft_inputs(job_id, clip_id, options.title, options.appearance.model_dump(),options.caption_edits)
             job, state, clip, config, duration, prepared, _ = args
             source_stat = job.source.stat()
             ad_stat = config["ad"].stat() if config["ad"] else None
@@ -1503,7 +1530,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     async def appearance_sample(job_id: str, clip_id: str, options: AppearanceFrame, request: Request):
         def make_sample():
             job, state, clip, config, duration, prepared, voice = draft_inputs(
-                job_id, clip_id, options.title, options.appearance.model_dump())
+                job_id, clip_id, options.title, options.appearance.model_dump(),options.caption_edits)
             start = 0 if options.full else max(0, min(duration - options.sample_length,
                                                       duration * options.position / 100 - options.sample_length / 2))
             start = media.frames(start) / media.FPS

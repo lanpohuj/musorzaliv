@@ -436,6 +436,35 @@ def caption_groups(words, limit, split):
     return groups
 
 
+def corrected_caption_words(words, corrections, duration, *, strict=False):
+    """Apply clip-local display edits against the recorded word evidence."""
+    result = list(words)
+    changed = set()
+    for edit in corrections or ():
+        index = edit["index"]
+        base = edit["base"]
+        if index in changed or not 0 <= index < len(words) or any(
+                base[key] != words[index][key] for key in ("text", "start", "end")):
+            if strict:
+                raise EditError("Сохранённые метки речи изменились. Откройте клип заново.")
+            continue
+        changed.add(index)
+        result[index] = {key: edit[key] for key in ("text", "start", "end")}
+    for index in changed:
+        word = result[index]
+        minimum = result[index-1]["end"] if index else 0
+        maximum = result[index+1]["start"] if index+1 < len(result) else duration
+        # Existing measurements may overlap slightly. A text-only correction
+        # keeps their timing; an interval edit may not introduce overlap.
+        old = words[index]
+        timing_changed = (word["start"],word["end"]) != (old["start"],old["end"])
+        if not word["text"].strip() or timing_changed and not minimum <= word["start"] < word["end"] <= maximum:
+            if strict:
+                raise EditError("Интервал слова должен помещаться между соседними словами клипа.")
+            return list(words)
+    return result
+
+
 def caption_layout(tokens, style, safe):
     left, right, top, bottom = safe
     width = right - left

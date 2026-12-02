@@ -8,6 +8,19 @@ from pipeline import twitch_media as media
 
 
 class StudioAppearanceTests(unittest.TestCase):
+    def test_visual_caption_corrections_are_bound_to_recorded_word_times(self):
+        words = [dict(text="РАЗ",start=.1,end=.3),dict(text="ДВА",start=.4,end=.7)]
+        edit = dict(index=0,base=dict(words[0]),text="ОДИН",start=.12,end=.32)
+        changed = media.corrected_caption_words(words,[edit],1,strict=True)
+        self.assertEqual(changed[0],dict(text="ОДИН",start=.12,end=.32))
+        self.assertEqual(words[0]["text"],"РАЗ")
+        with self.assertRaises(media.EditError):
+            media.corrected_caption_words(words,[{**edit,"end":.42}],1,strict=True)
+        stale = [{**edit,"base":{**edit["base"],"start":.11}}]
+        self.assertEqual(media.corrected_caption_words(words,stale,1),words)
+        with self.assertRaises(media.EditError):
+            media.corrected_caption_words(words,stale,1,strict=True)
+
     def test_preserve_layout_renders_explicit_captions_at_timed_words(self):
         from pipeline.studio_appearance import Appearance, Captions, Video, appearance_data
 
