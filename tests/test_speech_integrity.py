@@ -25,6 +25,21 @@ class SpeechIntegrityTests(TestCase):
         self.assertFalse(same_unsubtitled_speech("Не стой у бронированных фургонов.",
                                                 "Стои у бронированных фургонов."))
 
+    def test_game_names_and_four_digit_codes_preserve_the_spoken_content(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech as match
+        self.assertTrue(match("Код банка Донована — ноль, один, ноль, четыре.",
+                              "Код банка Денована 0104."))
+        self.assertFalse(match("Код банка Донована — ноль, один, ноль, четыре.",
+                               "Код банка Денована 014."))
+        self.assertTrue(match("Тропик Хейз Смоук Шоп в Литл-Кьюбе.",
+                              "Тропик Хейс Смоук Шоп в Литл Кюбе."))
+        self.assertTrue(match("Ещё я забрал хот-род «32 Хастлер».", "Еще я забрал Hot Rod 32 Hustler."))
+        self.assertFalse(match("Ещё я забрал хот-род «32 Хастлер».", "Еще я забрал Hot Rod 23 Hustler."))
+        self.assertTrue(match("Скидка на «Эври Райд Ми» — 20 процентов. На покупки в гараже — тоже 20 процентов.",
+                              "Скидка на EveryWrite .me 20%, на покупки в гараже тоже 20%."))
+        self.assertFalse(match("Скидка 20 процентов.", "Скидка 200%."))
+
+
     def test_game_names_use_spoken_forms_without_masking_a_different_name_or_number(self):
         written = "В GTA 6 Halifax и Yasmani обсуждают Pink Growler и Randy."
         spoken = "В ГТА шесть Галифакс и Ясмани обсуждают Пинк Граулер и Рэнди."

@@ -1773,6 +1773,8 @@ class Job:
             clip.update(preview_key=identity, spoken=resolved, rendered_duration=duration,
                         dub_status=("audition" if dialogue and dialogue["audition_gaps"] else "ready") if voice else None,
                         dub_gaps=dialogue["audition_gaps"] if dialogue else [])
+            if data.get("repair_delivery") and self.repair_cached_gap(data, clip):
+                self.reuse_appearance(data, clip)
             if trace:
                 clip["manual_stage"] = {**clip.get("manual_stage", {}), "asr": True,
                                         "tts": bool(voice), "sync": bool(voice), "preview": True}
