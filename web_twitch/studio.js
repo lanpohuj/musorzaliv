@@ -1558,7 +1558,7 @@ $("fish-credit").addEventListener("click", () => perform(async () => {
 let pendingFile = null;
 function newOptions() {
   return {overlay_mode: $("new-overlay").value, automatic_mode: $("new-mode").value,
-    dubbing: $("new-dub").checked, preset: $("new-preset").value, start_when_ready: true,
+    dubbing: $("new-dub").checked, preset: $("new-preset").value, start_when_ready: true, review_before_preparation:true,
     budget_usd: $("new-budget").value === "" ? null : $("new-budget").valueAsNumber};
 }
 $("advanced-editor").addEventListener("toggle", () => { if (state.job) renderActions(); });

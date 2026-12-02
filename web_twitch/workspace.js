@@ -82,11 +82,11 @@ function studioPrepare(ids, retryFailed = false) {
   const pending = state.job.river_uncertain;
   if (pending) {
     confirmAnalysis("Подтвердить повтор запроса", () => studioRefresh(() =>
-      studioAction("prepare", {prepare_clip_ids: ids, retry_failed:retryFailed, river_confirmation: pending.token})),
+      studioAction("prepare", {prepare_clip_ids: ids, retry_failed:retryFailed, defer_export:true, river_confirmation: pending.token})),
       "Предыдущий запрос мог быть оплачен. Подтвердите повтор только этого запроса.");
     return;
   }
-  return studioRefresh(() => studioAction("prepare", {prepare_clip_ids: ids, retry_failed:retryFailed}));
+  return studioRefresh(() => studioAction("prepare", {prepare_clip_ids:ids,retry_failed:retryFailed,defer_export:true}));
 }
 
 function studioDiagnostics() {
@@ -184,8 +184,8 @@ function renderWorkspace(job) {
   const busy = active.has(job.status);
   const selected = job.clips.filter(c => c.selected);
   const ready = selected.filter(c => studioExport(c));
-  const pending = selected.filter(c => !studioExport(c) && !c.restyle_ready && !c.dub_gaps?.length);
-  const availableToRender = selected.filter(c => c.restyle_ready);
+  const pending = selected.filter(c => c.can_prepare);
+  const availableToRender = selected.filter(c => c.restyle_ready && !c.appearance_current);
   const counts = "Найдено: " + items.length + " · Выбрано: " + selected.length + " · Готово: " + ready.length
     + " · Ожидают сборки: " + (selected.length-ready.length);
   if ($("workspace-counts").textContent !== counts) $("workspace-counts").textContent = counts;
@@ -207,7 +207,8 @@ function renderWorkspace(job) {
       actions.push(prepare);
     }
     if (availableToRender.length) {
-      const build = button("Пересобрать выбранные клипы", () => studioRefresh(() => studioAction("rebuild")));
+      const build = button("Собрать готовые клипы · " + availableToRender.length, () => studioRefresh(() =>
+        studioAction("rebuild",{restyle_clip_ids:availableToRender.map(c => c.id)})));
       build.disabled = busy;
       actions.push(build);
     }

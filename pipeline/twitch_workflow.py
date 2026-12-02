@@ -2006,6 +2006,9 @@ class Job:
             output = existing if existing.is_file() else target
             report = output.with_suffix(".sync.json")
             evidence = editor.read_json(report)
+            previous_export = (manifest or {}).get("clips", {}).get(clip["id"]) or {}
+            has_verified_export = previous_export.get("qa_status") == "passed"
+            require_final_speech = focus is not None and voice and (not appearance_only or not has_verified_export)
             if (output.is_file() and evidence and evidence.get("key") == prepared["key"]
                     and (focus is None or evidence.get("overlay_qa") is not None)
                     and evidence.get("voice_sha256") == prepared.get("voice_sha256")
@@ -2015,7 +2018,7 @@ class Job:
                 if focus is not None and not evidence.get("visual_qa"):
                     evidence["visual_qa"] = media.verify_visual_export(output, prepared["duration"])
                     refreshed = True
-                if focus is not None and voice and not appearance_only and not evidence.get("final_speech"):
+                if require_final_speech and not evidence.get("final_speech"):
                     evidence["final_speech"] = dub_timing.inspect_final_speech(output, work, prepared["timeline"],
                                                                               prepared["duration"], self.local_speech)
                     refreshed = True
@@ -2059,7 +2062,7 @@ class Job:
             if visual_qa is not None and clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
                 visual_qa["held_lead_frames"] = clip["visual_lead_frames"]
             final_speech = (dub_timing.inspect_final_speech(target, work, prepared["timeline"], prepared["duration"], self.local_speech)
-                            if focus is not None and voice and not appearance_only else None)
+                            if require_final_speech else None)
             editor.write_json(report, {"key": prepared["key"], "mp4_sha256": source_hash(output),
                                        "source_start": clip["start"], "source_end": clip["end"],
                                        "event_id": clip.get("annotation_event_id"), "timeline": prepared["timeline"],
@@ -2306,6 +2309,18 @@ class Jobs:
             job.pause_marker.touch()
             return dict(job.read(), pause_requested=True)
 
+    def reusable_voices(self, state):
+        def valid(voices):
+            return all(editor.VOICE_ID.fullmatch(voices.get(role) or "") for role in ("streamer", "guest"))
+        voices = state.get("voices") or {}
+        if valid(voices):
+            return voices
+        for entry in self.all():
+            saved = self.get(entry["id"]).read().get("voices") or {}
+            if valid(saved):
+                return saved
+        return dict(streamer=voices.get("streamer"), guest=voices.get("guest"))
+
     def start_automatic(self, job: Job, *, dubbing=None, budget_usd=None, river_confirmation=None) -> dict:
         with self.lock:
             state = job.read()
@@ -2314,7 +2329,7 @@ class Jobs:
                 raise media.EditError("Выберите режим нарезки.")
             if dubbing is None:
                 dubbing = state.get("dubbing", True)
-            if state.get("auto_stage") == "finished" or not state.get("source_info"):
+            if state.get("auto_stage") in {"review", "finished"} or not state.get("source_info"):
                 raise media.EditError("Обработка недоступна для этого состояния задачи.")
             if mode == "manual" and (not state.get("manual_mode") or not any(c["selected"] for c in state["clips"])):
                 raise media.EditError("Добавьте ручную разметку.")
@@ -2329,13 +2344,7 @@ class Jobs:
                     raise media.EditError("Одна из ручных меток выходит за границы исходника.")
             if (mode != "manual" or dubbing) and editor.analysis_config()[0] != "River":
                 raise media.EditError("Для автоматической обработки с учётом расходов настройте River.")
-            voices = state.get("voices")
-            if not voices:
-                for entry in self.all():
-                    saved = self.get(entry["id"]).read().get("voices") or {}
-                    if all(editor.VOICE_ID.fullmatch(saved.get(role) or "") for role in ("streamer", "guest")):
-                        voices = saved
-                        break
+            voices = self.reusable_voices(state)
             initial_stage = "analysis"
             if mode == "manual":
                 initial_stage = "script" if dubbing else "preview"

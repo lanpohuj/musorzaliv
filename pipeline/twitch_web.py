@@ -59,6 +59,7 @@ class TitleSettings(BaseModel):
 
 
 class NewJob(BaseModel):
+    review_before_preparation: bool = False
     automatic_mode: Literal["stories", "highlights", "manual"] | None = None
     start_when_ready: bool = False
     budget_usd: FiniteFloat | None = Field(default=None, ge=0)
@@ -135,6 +136,8 @@ class Action(BaseModel):
     restyle_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
     prepare_clip_ids: list[str] | None = Field(default=None, max_length=512)
     retry_failed: bool = False
+    defer_export: bool = False
+    restyle_clip_ids: list[str] | None = Field(None, min_length=1, max_length=512)
 
 
 class AppearanceEdit(BaseModel):
@@ -515,7 +518,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if not appearance:
                 raise media.EditError("Пресет оформления недоступен.")
             job.update(automatic_mode=options.automatic_mode, appearance=appearance,
-                       start_when_ready=options.start_when_ready, budget_usd=options.budget_usd,
+                       start_when_ready=options.start_when_ready,
+                       review_before_preparation=options.review_before_preparation, budget_usd=options.budget_usd,
                        analysis_mode="stories" if options.automatic_mode == "manual" else options.automatic_mode)
         return manager.start(job, "load") if options.url.strip() else job.read()
 
@@ -563,7 +567,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             current = {row.get("clip_id"): row.get("key") for row in state["exports"] if row.get("current")}
             settled = set()
             for clip in state["clips"]:
-                clip["restyle_ready"] = bool(job.prepared_media(state, clip)) and not clip.get("dub_gaps")
+                prepared = bool(job.prepared_media(state, clip))
+                clip["restyle_ready"] = prepared and not clip.get("dub_gaps")
+                clip["can_prepare"] = not prepared and not clip.get("dub_gaps") and clip["id"] not in current
                 identity = job.preview_identity(state, clip)
                 clip["preview_current"] = clip.get("preview_key") == identity
                 clip["appearance_current"] = current.get(clip["id"]) == identity
@@ -780,7 +786,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                                  title_settings=state.get("title_settings"), error=None, progress=None)
             if job.id != source_job.id:
                 source_job.update(manual_imports={**state.get("manual_imports", {}), key: job.id})
-            if clips and state.get("start_when_ready") and job.id == source_job.id:
+            if clips and state.get("start_when_ready") and not state.get("review_before_preparation") and job.id == source_job.id:
                 return manager.start_automatic(job, budget_usd=state.get("budget_usd"))
             return updated
 
@@ -1052,7 +1058,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     raise media.EditError("Сначала добавьте эти клипы в подборку.")
                 published = {row.get("clip_id") for row in export_rows(job, state)}
                 ids = [cid for cid, clip in selected.items() if cid in requested and cid not in published
-                       and not job.prepared_media(state, clip)]
+                       and not clip.get("dub_gaps") and not job.prepared_media(state, clip)]
                 if not ids:
                     raise media.EditError("У выбранных клипов есть дорожки. Для них доступна пересборка оформления.")
                 if options.retry_failed and len(ids) != 1:
@@ -1063,6 +1069,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     cap = min(cap, state["budget_usd"])
                 return manager.start(job, action, river_confirmation=options.river_confirmation,
                                      changes=dict(prepare_focus_ids=ids, prepare_budget_limit=cap,
+                                                  prepare_defer_export=options.defer_export,
+                                                  voices=(state.get("voices") or manager.reusable_voices(state))
+                                                  if state.get("dubbing") else state.get("voices"),
                                                   auto_stage="script", auto_retry_clip=ids[0] if options.retry_failed else None,
                                                   translation_focus=None, preview_focus=None))
             if action == "pause":
@@ -1087,10 +1096,12 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 return job.update(status=state["previous"], error=None)
             changes = {}
             if action in {"restyle", "rebuild"}:
-                if options.restyle_clip and not any(c["id"] == options.restyle_clip and c["selected"]
-                                                   for c in state["clips"]):
-                    raise media.EditError("Сначала добавьте клип в подборку.")
-                changes["restyle_focus_ids"] = [options.restyle_clip] if options.restyle_clip else None
+                if options.restyle_clip_ids is not None and options.restyle_clip:
+                    raise media.EditError("Укажите один способ выбора клипов.")
+                focus = options.restyle_clip_ids or ([options.restyle_clip] if options.restyle_clip else None)
+                if focus and set(focus) - {c["id"] for c in state["clips"] if c["selected"]}:
+                    raise media.EditError("Сначала добавьте клипы в подборку.")
+                changes["restyle_focus_ids"] = focus
             if action == "analyze":
                 mode = options.analysis_mode or state.get("analysis_mode") or full_story.default_mode(state)
                 changes.update(analysis_mode=mode, story_visual=mode == "stories" and options.story_visual)

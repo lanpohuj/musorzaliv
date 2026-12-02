@@ -124,6 +124,69 @@ class StudioAppearanceTests(unittest.TestCase):
             media.write_ass(path, [], title="СКРЫТО", duration=5, appearance=style)
             self.assertNotIn("Dialogue:", path.read_text())
 
+    def test_prepare_and_export_are_separate_local_operations(self):
+        from time import monotonic, sleep
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from pipeline import twitch_editor as editor
+        from pipeline.twitch_web import create_app
+        from pipeline.twitch_workflow import Jobs
+
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            jobs = Jobs(base/"jobs", base/"exports")
+            with (patch.object(editor, "create_editor", side_effect=AssertionError("River called")),
+                  patch.object(editor, "FishVoices", side_effect=AssertionError("Fish called")),
+                  patch.object(editor.LocalSpeech, "read", side_effect=AssertionError("Whisper called")),
+                  TestClient(create_app(jobs), base_url="http://localhost") as api):
+                token = {"x-twitch-token":api.get("/api/status").json()["token"]}
+                made = api.post("/api/jobs", headers=token, json=dict(automatic_mode="manual",
+                                overlay_mode="title_only", dubbing=False, review_before_preparation=True))
+                assert made.status_code == 200, made.text
+                job = jobs.get(made.json()["id"])
+                jobpath = "/api/jobs/"+job.id
+                source = job.folder/"source.mp4"
+                media.ffmpeg("-f","lavfi","-i","testsrc2=size=320x180:rate=30:duration=3",
+                             "-f","lavfi","-i","sine=frequency=620:duration=3",
+                             "-c:v","libx264",str(source))
+                clip = dict(id="1"*20, start=0.,end=3.,title="Контрольное видео",selected=True,
+                            camera_mode="off",turns=[],ad_enabled=False,scripted=True)
+                job.update(status="review", source=source.name, source_info={"audio":True,"duration":3},
+                           clips=[clip],manual_mode=True)
+                read = lambda: api.get(jobpath).json()
+                style = api.get("/api/appearance/presets").json()["Чистый заголовок"]
+                saved = api.put(jobpath+"/appearance",headers=token,json=dict(clip_id=clip["id"],
+                                                                              title="Мой заголовок",appearance=style))
+                assert saved.status_code == 200, saved.text
+                scope = jobpath+"/appearance/"+clip["id"]
+                draft = api.post(scope+"/sample",headers=token,json=dict(appearance=style,full=True,title="Мой заголовок"))
+                assert draft.status_code == 200 and draft.headers["x-studio-audio"] == "source"
+                assert not read()["exports"]
+                def wait():
+                    end = monotonic()+25
+                    while monotonic()<end:
+                        state = read()
+                        if state["status"] not in {"automating","rebuilding"}:
+                            return state
+                        sleep(.12)
+                    raise AssertionError("timeout")
+                started = api.post(jobpath+"/action",headers=token,json=dict(action="prepare",
+                                   prepare_clip_ids=[clip["id"]],defer_export=True))
+                assert started.status_code == 200, started.text
+                prepared = wait()
+                assert prepared["status"] == "preview" and not prepared["exports"], prepared.get("error")
+                assert prepared["clips"][0]["restyle_ready"] and not prepared["clips"][0]["can_prepare"]
+                prepared_path = job.folder/clip["id"]/"prepared.json"
+                assert prepared_path.is_file()
+                started = api.post(jobpath+"/action",headers=token,json=dict(action="rebuild",restyle_clip_ids=[clip["id"]]))
+                assert started.status_code == 200, started.text
+                final = wait()
+                assert final["status"] == "done" and len(final["exports"]) == 1, final.get("error")
+                row = final["exports"][0]
+                assert row["qa_status"] == "passed"
+                info = media.probe(job.output / row["file"])
+                self.assertEqual((info.width, info.height, info.audio_codec, info.duration), (1080, 1920, "aac", 3.0))
+
     def test_visual_draft_works_before_audio_preparation(self):
         from pipeline.studio_appearance import PRESETS
         from unittest.mock import patch

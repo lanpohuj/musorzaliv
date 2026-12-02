@@ -33,6 +33,44 @@ class BudgetTests(unittest.TestCase):
 
 
 class StoryReviewTests(unittest.TestCase):
+    def test_studio_waits_for_explicit_preparation_after_analysis(self):
+        from unittest.mock import patch
+        from pipeline.twitch_workflow import Jobs, Job
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            jobs = Jobs(root/"jobs", root/"exports")
+            self.addCleanup(jobs.close)
+            job = jobs.create("", "Studio")
+            job.update(status="automating", auto_stage="analysis", analysis_mode="highlights",
+                       review_before_preparation=True)
+            clips = [dict(id="1"*20, selected=True)]
+            with (patch.object(Job, "analyze", lambda self: self.update(clips=clips)),
+                  patch.object(Job, "script", side_effect=AssertionError("Paid preparation started")),
+                  patch.object(automation, "preview_selected", side_effect=AssertionError("Preview started")),
+                  patch.object(automation, "publish_ready", side_effect=AssertionError("Export started"))):
+                automation.run(job)
+            self.assertEqual(job.read()["status"], "review")
+            self.assertEqual(job.read()["auto_stage"], "review")
+            self.assertEqual(job.read()["clips"], clips)
+
+    def test_studio_preparation_defers_export(self):
+        from unittest.mock import patch
+        from pipeline.twitch_workflow import Jobs, Job
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            jobs = Jobs(root/"jobs", root/"exports")
+            self.addCleanup(jobs.close)
+            job = jobs.create("", "Studio")
+            clip = dict(id="1"*20, selected=True)
+            job.update(status="automating", auto_stage="script", prepare_focus_ids=[clip["id"]],
+                       clips=[clip], prepare_defer_export=True, dubbing=False)
+            with (patch.object(automation, "preview_selected", return_value=None),
+                  patch.object(Job, "exportable_preview", return_value=True),
+                  patch.object(automation, "publish_ready", side_effect=AssertionError("Export started"))):
+                automation.run(job)
+            self.assertEqual(job.read()["status"], "preview")
+            self.assertEqual(job.read().get("files", []), [])
+
     def test_bad_river_reply_stays_on_the_story_card(self):
         from unittest.mock import Mock, patch
 

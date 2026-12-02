@@ -170,6 +170,9 @@ def run(job):
                         clip["id"] = stable_id(["automatic-story", clip["story_id"], clip["start"], clip["end"]])
                         clips.append(clip)
                 worker.update(clips=clips)
+            if state.get("review_before_preparation"):
+                job.update(status="review", auto_stage="review", progress=None, error=None)
+                return
             worker.update(auto_stage="script")
         blocked = None
         if job.read()["auto_stage"] == "script":
@@ -186,6 +189,22 @@ def run(job):
             blocked = preview_selected(worker) or blocked
             if blocked is None:
                 worker.update(auto_stage="export")
+        if focus is not None and state.get("prepare_defer_export"):
+            current = job.read()
+            ready = {c["id"] for c in current["clips"] if c["id"] in focus and c["selected"]
+                     and not c.get("dub_gaps") and not c.get("manual_error")
+                     and worker.exportable_preview(current, c)}
+            if blocked is not None:
+                job.update(status="paused", error=str(blocked), progress=None)
+                return
+            issues = [row for row in current.get("auto_issues", []) if row["id"] not in focus]
+            issues.extend(dict(id=c["id"], title=c["title"], status="NEEDS_ATTENTION",
+                               reason=c.get("manual_error") or "Звук требует проверки.")
+                          for c in current["clips"] if c["id"] in focus and c["id"] not in ready)
+            job.update(status="preview" if ready else "review", auto_stage="finished",
+                       auto_issues=issues, progress=None, prepare_focus_ids=None, auto_retry_clip=None,
+                       export_focus_ids=None, error=f"Требуют внимания: {len(issues)}" if issues else None)
+            return
         state, exported = publish_ready(worker)
         files = list(dict.fromkeys([*(state.get("files") or []), *exported.values()])) if focus is not None else list(exported.values())
         if blocked is not None:
