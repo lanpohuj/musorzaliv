@@ -41,6 +41,25 @@ try {
     await page.screenshot({path:output+"/editor-"+size.width+".png"});
   }
   await page.setViewportSize({width:1440,height:900});
+  const cue = page.waitForResponse(r=>r.url().endsWith("/sample"));
+  await button("Посмотреть 10 секунд").click();
+  const dub = await cue;
+  assert.equal(dub.status(),200);
+  assert.equal(dub.headers()["x-studio-audio"],"dub");
+  await dub.body();
+  for (const clip of project.clips) {
+    const selector = page.locator('[data-editor-clip="'+clip.id+'"]');
+    await selector.click();
+    assert.equal(await selector.getAttribute("aria-current"),"true");
+    const title = page.getByRole("textbox",{name:"Текст заголовка"});
+    const canvas = page.locator(".studio-live-canvas");
+    await title.waitFor();
+    await page.waitForFunction(() => document.querySelector(".studio-live-canvas")?.dataset.drawn === "true");
+    const before = await canvas.evaluate(node=>node.toDataURL());
+    await title.fill("ПРОВЕРКА ВИЗУАЛЬНОГО ЧЕРНОВИКА");
+    assert.notEqual(await canvas.evaluate(node=>node.toDataURL()),before);
+    await button("Отменить изменения").click();
+  }
   await page.locator('[data-editor-clip="'+unprepared.id+'"]').click();
   await page.waitForFunction(() => document.querySelector(".studio-live-canvas")?.dataset.drawn === "true");
   const preparedSample = page.waitForResponse(r=>r.url().endsWith("/sample"));
@@ -61,7 +80,7 @@ try {
   assert.deepEqual(after.exports,project.exports);
   assert.deepEqual(after.clips.map(c=>[c.id,c.start,c.end,c.selected]),project.clips.map(c=>[c.id,c.start,c.end,c.selected]));
   assert.deepEqual(errors,[]);
-  console.log("Three real viewport snapshots, nine stories, source audio playback and verified export history.");
+  console.log("Three real viewport snapshots, nine editable clips, cached dub and source audio, grouped export history.");
 } finally {
   await browser.close();
 }
