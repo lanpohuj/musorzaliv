@@ -88,13 +88,13 @@ try {
   assert.equal(await tiles.count(),6);
   assert(await page.getByRole("button",{name:"Игра и вебка сверху",exact:true}).isDisabled());
   await page.getByRole("button",{name:"Классическое игровое",exact:true}).click();
-  const color = page.getByText("Фон",{exact:true});
+  const color = page.locator("#workspace-style summary").getByText("Фон",{exact:true});
   if (!await color.evaluate(el => el.parentElement.open)) await color.click();
   const brightness = page.getByRole("slider",{name:"Яркость фона"});
   const beforeBrightness = await pixels();
   await brightness.fill("0.12");
   assert.ok(await pixels() !== beforeBrightness,"Background brightness must update directly");
-  const composition = page.getByText("Видео и вебка",{exact:true});
+  const composition = page.locator("#workspace-style summary").getByText("Видео",{exact:true});
   if (!await composition.evaluate(el => el.parentElement.open)) await composition.click();
   const scale = page.getByRole("slider",{name:"Масштаб игрового видео",exact:true});
   const beforeScale = await pixels();

@@ -65,7 +65,7 @@ try {
   await page.getByLabel("Цвет текста",{exact:true}).fill("#f9d44b");
   await page.getByLabel("Цвет обводки",{exact:true}).fill("#161219");
   await page.getByLabel("Обводка",{exact:true}).fill("6");
-  await page.getByText("Видео и вебка",{exact:true}).click();
+  await page.locator("#workspace-style summary").getByText("Видео",{exact:true}).click();
   await page.getByRole("slider",{name:"Сдвиг видео",exact:true}).fill("884");
   await page.getByLabel("Положение заголовка",{exact:true}).selectOption("top");
   await field.focus();

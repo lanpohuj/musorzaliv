@@ -75,10 +75,10 @@ try {
     studioGameplayGeometry({height:1920,center_y:960,...video},...source,540,960)),geometry),
     geometry.map(row => row.geometry));
   const open = async name => {
-    const summary = page.getByText(name,{exact:true});
+    const summary = page.locator("#workspace-style summary").getByText(name,{exact:true});
     if (!await summary.evaluate(el => el.parentElement.open)) await summary.click();
   };
-  await open("Видео и вебка");
+  await open("Видео");
   await open("Фон");
   const framing = page.locator("#workspace-style").getByLabel("Кадрирование",{exact:true});
   const gameplay = page.getByRole("spinbutton",{name:"Масштаб игрового видео (%)",exact:true});
@@ -87,7 +87,7 @@ try {
   assert.equal(await gameplay.getAttribute("max"),"100");
   await open("Макеты");
   await button("Классическое игровое").click();
-  await open("Видео и вебка");
+  await open("Видео");
   await open("Фон");
   await framing.selectOption("crop");
   assert.equal(await gameplay.getAttribute("max"),"180");
@@ -160,11 +160,11 @@ try {
   await gameplay.fill("125");
   const second = initial.clips.find(c => c.id !== clip.id);
   await page.locator('[data-editor-clip="'+second.id+'"]').click();
-  await open("Видео и вебка");
+  await open("Видео");
   await gameplay.waitFor();
   assert.equal(await gameplay.inputValue(),String(Math.round(second.appearance.video.zoom*100)));
   await page.locator('[data-editor-clip="'+clip.id+'"]').click();
-  await open("Видео и вебка");
+  await open("Видео");
   await gameplay.waitFor();
   assert.equal(await gameplay.inputValue(),"125");
   const sample = page.waitForResponse(r => r.url().endsWith("/sample"));
@@ -183,7 +183,7 @@ try {
     assert.equal(saved.clips.find(c => c.id === clip.id).appearance.video.background_zoom,1.5);
     assert.deepEqual(saved.clips.find(c => c.id === second.id).appearance,second.appearance);
     await page.reload();
-    await open("Видео и вебка");
+    await open("Видео");
     await gameplay.waitFor();
     assert.equal(await gameplay.inputValue(),"125");
     await open("Сброс и свои пресеты");

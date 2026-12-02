@@ -153,6 +153,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   let seam = null;
   let gameBounds = null;
   let backgroundBounds = null;
+  let webcamBounds = null;
   if (cameraSpan) {
     const box = cameraSpan[2];
     const camera = [box[0]*source[2], box[1]*source[3], box[2]*source[2], box[3]*source[3]];
@@ -170,6 +171,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     if (game[2] > 0 && game[3] > 0) {
       studioDrawVideo(ctx, media, game, w, gameplay, 0, top ? webcam+band : 0, true);
       studioDrawVideo(ctx, media, camera, w, webcam, 0, top ? 0 : gameplay+band, true);
+      webcamBounds = {x:w/2,y:top ? 0 : gameplay+band,width:w,height:webcam};
       seam = (top ? webcam : gameplay) + band/2;
     }
   }
@@ -237,5 +239,5 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   }
   canvas.dataset.drawn = "true";
   return {title:visible ? {x,y,width:measured,height:layout.rows.length*step} : null,
-    game:gameBounds, background:backgroundBounds, safe};
+    game:gameBounds, background:backgroundBounds, webcam:webcamBounds, safe};
 }
