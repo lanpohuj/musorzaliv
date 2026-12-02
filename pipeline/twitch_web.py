@@ -39,7 +39,7 @@ from . import twitch_editor as editor
 from . import twitch_media as media
 from .twitch_workflow import BUSY, CLIP_ID, Jobs, ROOT
 from .studio_appearance import (
-    Appearance, FONT_FILES, FONT_ROOT, PRESETS, SAFE_AREAS, appearance_data, effective, render_mode,
+    Appearance, FONT_FILES, FONT_ROOT, PRESETS, SAFE_AREAS, appearance_data, effective, measuring_font, render_mode,
 )
 
 STATIC = ROOT / "web_twitch"
@@ -1470,12 +1470,16 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         cues = prepared.get("cues", [])
         source_preview = False
         transcript = clip.get("transcript_file")
-        if not words and not cues and transcript and Path(transcript).name == transcript:
+        transcript_bounds = (clip.get("asr_review") or {}).get("bounds")
+        if (not words and not cues and transcript and Path(transcript).name == transcript
+                and transcript_bounds == [clip["start"],clip["end"]]
+                and clip.get("source_sha256") == source_hash(job.source)):
             cached = editor.read_json(job.folder / clip_id / transcript) or []
             words = [word for word in job.caption_words([], cached)
                      if 0 <= word["start"] < word["end"] <= clip["end"]-clip["start"]]
             source_preview = bool(words)
         return dict(size=[source.width, source.height], cameras=camera, safe_areas=SAFE_AREAS,
+                    font_ratios={family:sum(measuring_font(family,1000).getmetrics())/1000 for family in FONT_FILES},
                     duration=duration, ad_at=clip.get("ad_at") if config["ad"] else None,
                     voice=bool(voice), overlay_mode=render_mode(state, clip),
                     project_overlay_mode=state.get("overlay_mode", "subtitles_only"),

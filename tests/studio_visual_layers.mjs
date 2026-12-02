@@ -154,10 +154,22 @@ try {
   await mode.selectOption("subtitles_and_title");
   assert(await captionToggle.isChecked());
   for (const at of [0,25,50,75,100]) {
+    const previous = await exactImage.getAttribute("src");
     const frame = page.waitForResponse(r => r.url().endsWith("/frame")
       && r.request().postDataJSON().position === at);
     await stage.getByRole("button",{name:at+"%",exact:true}).click();
-    assert.equal((await frame).status(),200);
+    const response = await frame;
+    assert.equal(response.status(),200);
+    await page.waitForFunction(old => {
+      const image = document.querySelector(".studio-exact-frame");
+      const video = document.querySelector("#workspace-stage video");
+      return !image.hidden && image.src !== old && image.complete && !video.seeking;
+    },previous);
+    if (process.env.STUDIO_SCREENSHOTS) {
+      const directory = process.env.STUDIO_SCREENSHOTS;
+      await writeFile(directory+"/canvas-"+at+".png",Buffer.from((await pixels()).split(",")[1],"base64"));
+      await writeFile(directory+"/ffmpeg-"+at+".png",await response.body());
+    }
   }
   const sample = reply("/sample","POST");
   await button("Посмотреть 10 секунд").click();
@@ -202,6 +214,27 @@ try {
     assert.deepEqual(batch.clips.find(row => row.id === clip.id).caption_edits,target.caption_edits);
     assert(batch.clips.filter(row => row.selected).every(row => row.appearance.captions.active === "#ff00ff"));
     assert.deepEqual(batch.exports,before.exports);
+    await open("Сброс и свои пресеты");
+    await page.getByRole("textbox",{name:"Свой пресет",exact:true}).fill("QA · Визуальные слои");
+    const preset = reply("/appearance/presets","PUT");
+    await button("Сохранить пресет").click();
+    const stored = (await (await preset).json())["QA · Визуальные слои"];
+    assert.equal(stored.captions.active,"#ff00ff");
+    assert(!("caption_edits" in stored));
+  }
+  if (process.env.STUDIO_NO_VOICE_JOB) {
+    const alternate = process.env.STUDIO_NO_VOICE_JOB;
+    const raw = await (await page.request.get(url+"/api/jobs/"+alternate)).json();
+    await page.goto(url+"/?job="+alternate);
+    await button("Редактор").click();
+    for (const [index,entry] of raw.clips.entries()) {
+      await page.locator('[data-editor-clip="'+entry.id+'"]').click();
+      await open("Субтитры");
+      await captionToggle.check();
+      const expected = index === 0 ? "Черновик из сохранённых меток" : "Пример стиля на холсте";
+      await page.getByText(new RegExp(expected)).waitFor();
+      assert.equal(await stage.locator("audio").getAttribute("src"),null);
+    }
   }
   assert.deepEqual(errors,[]);
   console.log("Layer drag, Canvas playback, Russian word timing, saved voice and five real FFmpeg checkpoints verified.");

@@ -312,7 +312,17 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
       studioWriteText(ctx, cue.text.toUpperCase(), captions, 490, captionY, captions.size, safe[1]-safe[0]);
     }
   }
-  if (visible) layout.rows.forEach((row,index) => studioWriteText(ctx, row, style, x, y+index*step, layout.size, width));
+  if (visible) {
+    // The legacy ASS title size stays intact. Convert to the corresponding Canvas em.
+    const actualSize = layout.size/(config?.font_ratios?.[style.font] ?? 1);
+    const start = style.timing === "range" ? style.start : 0;
+    const end = style.timing === "full" ? config?.duration ?? Infinity : style.end;
+    ctx.save();
+    if (style.animated && end-start >= .35)
+      ctx.globalAlpha = studioClamp(Math.min(titleTime-start,end-titleTime)/.12,0,1);
+    layout.rows.forEach((row,index) => studioWriteText(ctx,row,style,x,y+index*step,actualSize,width));
+    ctx.restore();
+  }
   canvas.dataset.drawn = "true";
   return {title:visible ? {x,y,width:measured,height:layout.rows.length*step} : null,
     game:gameBounds, background:backgroundBounds, webcam:webcamBounds, captions:captionBounds, safe};
