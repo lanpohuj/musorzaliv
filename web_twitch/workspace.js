@@ -362,7 +362,7 @@ function studioEditor(clip, presets) {
   const propertyGroups = new Set(draft?.groups || ["Заголовок"]);
   const sample = button("Посмотреть 10 секунд", () => requestSample(false));
   const full = button("Просмотреть весь клип", () => requestSample(true));
-  const seek = element("input", {type:"range", min:0, max:100, value:0});
+  const seek = element("input", {type:"range", min:0, max:100, step:.01, value:0});
   seek.setAttribute("aria-label", "Перемотка");
   const preset = element("select");
   const gallery = element("div",{className:"studio-layout-gallery"});

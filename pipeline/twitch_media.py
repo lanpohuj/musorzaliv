@@ -440,7 +440,7 @@ def caption_layout(tokens, style, safe):
     left, right, top, bottom = safe
     width = right - left
     size, rows = title_lines(" ".join(tokens), {**style, "width":width, "uppercase":True,
-                                              "rows":style.get("lines", 2)})
+                                              "rows":style.get("lines", 2)}, group_numbers=False)
     font = measuring_font(style["font"], size)
     outline = style["border"]
     span = min(width, max(font.getlength(row) for row in rows) + 2*outline + 12)
@@ -507,7 +507,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 continue
             if tokens not in layouts:
                 layouts[tokens] = caption_layout(tokens,captions,safe)
-            size, rows, x, y, step = layouts[tokens]
+            size, rows, x, caption_top, step = layouts[tokens]
+            # libass sizes against the font's ascent + descent; Canvas sizes against the em.
+            font_ratio = sum(measuring_font(captions["font"],1000).getmetrics()) / 1000
+            ass_size = round(size*font_ratio,2)
             formatted = []
             index = 0
             for row in rows:
@@ -531,7 +534,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     if styled_captions:
                         fade = r"\fad(45,45)" if captions["animated"] else ""
                         for n, row in enumerate(formatted):
-                            tags = rf"{{\an8\q2\pos({x},{round(y+n*step)})\fs{size}\shad0{fade}}}"
+                            tags = rf"{{\an8\q2\pos({x},{round(caption_top+n*step)})\fs{ass_size}\shad0{fade}}}"
                             lines.append(f"Dialogue: 0,{format_ass_time(lo)},{format_ass_time(hi)},Subtitle,,0,0,0,,{tags}{row}")
                         continue
                     y_out = max(safe[2], min(safe[3], captions["y"])) if captions else y

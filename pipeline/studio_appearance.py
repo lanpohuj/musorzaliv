@@ -165,10 +165,11 @@ def measuring_font(family, size):
         return ImageFont.truetype(str(FONT_ROOT / FONT_FILES["Dela Gothic One"]), size)
 
 
-def title_lines(text, style):
+def title_lines(text, style, *, group_numbers=True):
     """Wrap measured glyphs and shrink sufficiently for the selected line count."""
     text = text.upper() if style["uppercase"] else text
-    text = GROUPED_NUMBER.sub("\u00a0", text)
+    if group_numbers:
+        text = GROUPED_NUMBER.sub("\u00a0", text)
     usable_width = style["width"] - 2*style["border"] - 12
     for size in range(style["size"], 19, -2):
         font = measuring_font(style["font"], size)
@@ -183,7 +184,8 @@ def title_lines(text, style):
         if len(lines) <= style["rows"] and all(font.getlength(row) <= usable_width for row in lines):
             return size, lines
     # Bound long custom strings even when the user explicitly chooses a narrow single line.
-    return max(8, int(18*usable_width / max(1, measuring_font(style["font"], 18).getlength(text)))), [text]
+    minimum = 8 if group_numbers else 1
+    return max(minimum, int(18*usable_width / max(1, measuring_font(style["font"], 18).getlength(text)))), [text]
 
 
 def effective(data, clip):

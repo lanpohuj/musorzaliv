@@ -1,5 +1,6 @@
 // Run against a disposable Studio job with prepared Russian voice and timings.
 import assert from "node:assert/strict";
+import {writeFile} from "node:fs/promises";
 import {pathToFileURL} from "node:url";
 
 const {STUDIO_UI_URL:url, STUDIO_UI_JOB:job, STUDIO_PLAYWRIGHT_MODULE:provider,
@@ -91,14 +92,44 @@ try {
   assert.notDeepEqual(await Promise.all([captionX.inputValue(),captionY.inputValue()]),captionPosition);
   const seek = stage.getByRole("slider",{name:"Перемотка"});
   const word = draft.captions.find(row => row.start < 2 && row.end-row.start > .20);
-  await seek.fill(String((word.start+word.end)/2/draft.duration*100));
-  await page.waitForFunction(() => {
-    const canvas = document.querySelector(".studio-live-canvas");
-    const data = canvas.getContext("2d").getImageData(0,450,540,340).data;
-    let green = 0;
-    for (let i=0;i<data.length;i+=4) if (data[i+1]>210 && data[i]<60 && data[i+2]<60) green++;
-    return green > 100;
+  const atWord = Math.round((word.start+word.end)/2/draft.duration*10000)/100;
+  const exactImage = stage.locator(".studio-exact-frame");
+  const previousExact = await exactImage.getAttribute("src");
+  const exact = page.waitForResponse(r => r.url().endsWith("/frame") && r.request().postDataJSON().position === atWord);
+  await seek.fill(String(atWord));
+  const exactResponse = await exact;
+  assert.equal(exactResponse.status(),200);
+  await page.waitForFunction(old => {
+    const image = document.querySelector(".studio-exact-frame");
+    return !image.hidden && image.src !== old && image.complete;
+  },previousExact);
+  const captionPixels = await stage.evaluate(node => {
+    const live = node.querySelector("canvas");
+    const reference = document.createElement("canvas");
+    reference.width = live.width;
+    reference.height = live.height;
+    reference.getContext("2d").drawImage(node.querySelector(".studio-exact-frame"),0,0);
+    return [live,reference].map(canvas => {
+      const data = canvas.getContext("2d").getImageData(0,450,540,340).data;
+      let count = 0, x = 0, y = 0;
+      for (let p=0;p<data.length;p+=4) if (data[p+1]>190 && data[p]<75 && data[p+2]<75) {
+        count++;
+        x += (p/4)%540;
+        y += Math.floor(p/4/540)+450;
+      }
+      return {count,x:x/count,y:y/count};
+    });
   });
+  for (const view of captionPixels) assert(view.count > 100);
+  const [live,render] = captionPixels;
+  if (process.env.STUDIO_SCREENSHOTS) {
+    const out = process.env.STUDIO_SCREENSHOTS;
+    await writeFile(out+"/word-canvas.png",Buffer.from((await pixels()).split(",")[1],"base64"));
+    await writeFile(out+"/word-ffmpeg.png",await exactResponse.body());
+    await writeFile(out+"/word-payload.json",JSON.stringify(exactResponse.request().postDataJSON(),null,2));
+  }
+  assert(Math.abs(live.x-render.x) < 24 && Math.abs(live.y-render.y) < 24,JSON.stringify(captionPixels));
+  console.log("Active-word centroid Canvas/FFmpeg",JSON.stringify(captionPixels));
   await button("Воспроизвести").click();
   await page.waitForFunction(() => {
     const player = document.querySelector("#workspace-stage video");

@@ -99,9 +99,9 @@ function studioDrawBackground(ctx, media, source, video, w, h) {
     offsetX:x*w/width,offsetY:y*h/height};
 }
 
-function studioWrapTitle(ctx, text, style, width) {
-  const words = (style.uppercase ? text.toUpperCase() : text)
-    .replace(/(\d) (?=\d{3}(?:\D|$))/g, "$1\u00a0").split(" ");
+function studioWrapTitle(ctx, text, style, width, groupNumbers = true) {
+  const formatted = style.uppercase ? text.toUpperCase() : text;
+  const words = (groupNumbers ? formatted.replace(/(\d) (?=\d{3}(?:\D|$))/g,"$1\u00a0") : formatted).split(" ");
   const usable = width - 2 * style.border - 12;
   for (let size = style.size; size >= 20; size -= 2) {
     ctx.font = size + 'px "' + style.font + '"';
@@ -114,7 +114,10 @@ function studioWrapTitle(ctx, text, style, width) {
     }
     if (rows.length <= style.rows && rows.every(row => ctx.measureText(row).width <= usable)) return {size, rows};
   }
-  return {size:18, rows:[words.join(" ")]};
+  const row = words.join(" ");
+  if (groupNumbers) return {size:18,rows:[row]};
+  ctx.font = '18px "' + style.font + '"';
+  return {size:Math.max(1,Math.floor(18*usable/Math.max(1,ctx.measureText(row).width))),rows:[row]};
 }
 
 function studioWriteText(ctx, text, style, x, y, size, width) {
@@ -169,7 +172,7 @@ function studioTimedCaption(words, limit, split, position, exactEnds) {
 function studioStyledCaption(ctx, style, tokens, active, safe, opacity) {
   const [left,right,top,bottom] = safe;
   const width = right-left;
-  const layout = studioWrapTitle(ctx,tokens.join(" "),{...style,uppercase:true,rows:style.lines ?? 2},width);
+  const layout = studioWrapTitle(ctx,tokens.join(" "),{...style,uppercase:true,rows:style.lines ?? 2},width,false);
   const {size,rows} = layout;
   ctx.font = size + 'px "' + style.font + '"';
   const measure = text => ctx.measureText(text).width;
