@@ -254,6 +254,7 @@ function studioEditor(clip, presets) {
   let values, original, timer, frameUrl, sampleUrl, point = draft?.point || 0;
   let config, generation = 0, queued = false, frameBusy = false, drawing = 0;
   let playingDraft = true, sampleStart = 0;
+  let past = draft?.past || [], future = draft?.future || [], lastEdit = null;
   const lifetime = new AbortController();
   let sampleRequest;
   let rangeStart = current.start, rangeEnd = current.end;
@@ -300,7 +301,6 @@ function studioEditor(clip, presets) {
   const full = button("Просмотреть весь клип", () => requestSample(true));
   const seek = element("input", {type:"range", min:0, max:100, value:0});
   seek.setAttribute("aria-label", "Перемотка");
-  const scope = element("select", {}, [new Option("Текущему клипу","clip"), new Option("Всем выбранным клипам","selected")]);
   const preset = element("select");
   const gallery = element("div",{className:"studio-layout-gallery"});
   const layouts = Object.entries(presets).filter(([,style]) => style.video.fit && style.video.fit !== "auto")
@@ -318,13 +318,20 @@ function studioEditor(clip, presets) {
   const settings = element("details", {className:"workspace-more"}, [element("summary", {textContent:"Точные параметры"}), moreFields]);
   settings.addEventListener("toggle", () => { openAdvanced = settings.open; });
   const save = button("Сохранить оформление", () => commit(false), "primary");
-  const build = button("Сохранить и пересобрать", () => commit(true));
-  const cancel = button("Отменить изменения", () => { resetValues(); status.textContent = "Черновик отменён."; schedule(0); });
+  const build = button("Пересобрать клип", () => studioRefresh(() => studioAction("rebuild",{restyle_clip:clip.id})));
+  const applySelected = button("Применить к выбранным", () => commit(true));
+  const undo = button("Отменить правку", () => stepHistory(past,future));
+  const redo = button("Повторить правку", () => stepHistory(future,past));
+  const savedState = element("p",{className:"studio-save-state",role:"status"});
+  const cancel = button("Отменить изменения", () => { remember(); resetValues(); schedule(0); });
   const restore = button("Вернуть предыдущий стиль", () => updateStyle({clip_id:clip.id, restore:true}));
   const inherit = button("Сбросить к общему стилю", () => updateStyle({clip_id:clip.id}));
   const custom = element("input", {type:"text", maxLength:70, placeholder:"Название пресета"});
   const personal = button("Сохранить пресет", () => perform(async () => {
-    presets = await json("/appearance/presets", {method:"PUT", json:{name:custom.value, appearance:values}});
+    const name = custom.value.trim();
+    if (!name) { custom.focus(); return; }
+    if (presets[name] && !window.confirm("Заменить сохранённый пресет «"+name+"»?")) return;
+    presets = await json("/appearance/presets", {method:"PUT", json:{name,appearance:values}});
     fillPresets(custom.value.trim());
     status.textContent = "Пресет сохранён.";
   }));
@@ -346,6 +353,7 @@ function studioEditor(clip, presets) {
     fillPresets(name);
     title.value = current.overlay_title?.text || current.title;
     original = JSON.stringify([values, title.value]);
+    lastEdit = null;
     styleFields();
   }
 
@@ -404,6 +412,7 @@ function studioEditor(clip, presets) {
     if (!event.isPrimary || event.button !== 0 || !boxes?.[tool]) return;
     event.preventDefault();
     const box = boxes[tool];
+    remember();
     drag = {tool, id:event.pointerId, left:event.clientX, top:event.clientY,
       x:box.x, y:box.y, height:box.height, viewport:player.getBoundingClientRect()};
     clearTimeout(timer);
@@ -435,9 +444,49 @@ function studioEditor(clip, presets) {
     schedule(80);
   });
 
+  const snapshot = () => ({values:structuredClone(values), title:title.value, preset:preset.value});
+
+  function remember(key) {
+    const at = performance.now();
+    if (!key || lastEdit?.key !== key || at-lastEdit.at > 550) {
+      past.push(snapshot());
+      if (past.length > 35) past.shift();
+    }
+    lastEdit = key ? {key,at} : null;
+    future.length = 0;
+  }
+
+  function stepHistory(from,to) {
+    if (!from.length) return;
+    to.push(snapshot());
+    const entry = from.pop();
+    values = entry.values;
+    title.value = entry.title;
+    preset.value = entry.preset;
+    lastEdit = null;
+    styleFields();
+    schedule(0);
+  }
+
   function markDraft() {
+    const dirty = original !== JSON.stringify([values,title.value]);
     const item = $("workspace-clip-nav").querySelector('[data-editor-clip="'+clip.id+'"]');
-    item?.classList.toggle("has-draft", original !== JSON.stringify([values,title.value]));
+    item?.classList.toggle("has-draft",dirty);
+    const busy = active.has(state.job.status);
+    const selected = state.job.clips.some(c => c.selected);
+    save.disabled = busy || !dirty;
+    applySelected.disabled = busy || !selected;
+    build.disabled = busy || dirty || current.appearance_current || !current.selected || !current.restyle_ready;
+    build.title = dirty ? "Сначала сохраните оформление" : current.appearance_current ? "Сохранённый стиль уже собран"
+      : !current.restyle_ready ? "Подготовьте звук этого клипа в разделе «Клипы»" : "";
+    cancel.disabled = !dirty;
+    undo.disabled = !past.length;
+    redo.disabled = !future.length;
+    savedState.textContent = state.job.status === "rebuilding" ? "Сборка видео…"
+      : dirty ? "Есть несохранённые изменения."
+      : current.appearance_current ? "Текущая версия готова."
+      : current.restyle_ready ? "Дизайн сохранён. Видео можно собрать."
+      : "Дизайн сохранён. Подготовьте звук перед экспортом.";
   }
 
   function positionControl() {
@@ -588,6 +637,7 @@ function studioEditor(clip, presets) {
         else input.value = values[group][key];
         input.addEventListener(isSelect ? "change" : "input", () => {
           if (!input.checkValidity() || type === "number" && input.value === "") return;
+          remember(name);
           values[group][key] = type === "number" ? input.valueAsNumber : type === "checkbox" ? input.checked : input.value;
           syncControl(group,key);
           preset.value = "";
@@ -614,12 +664,24 @@ function studioEditor(clip, presets) {
         }
       }
     }
+    const mode = element("select",{},[new Option("Как в проекте",""),new Option("Только заголовок","title_only"),
+      new Option("Только субтитры","subtitles_only"),new Option("Заголовок + субтитры","subtitles_and_title")]);
+    mode.value = values.overlay_mode || "";
+    mode.addEventListener("change",() => {
+      remember();
+      values.overlay_mode = mode.value || null;
+      preset.value = "";
+      schedule(0);
+    });
+    buckets["Субтитры"].unshift(field("Слои на видео",mode));
     buckets["Заголовок"].push(button("Выровнять по центру", () => {
+      remember();
       values.title.x = 520;
       syncControl("title","x");
       preset.value = "";
       schedule();
     }), button("Вернуть позицию", () => {
+      remember();
       const base = presets[preset.value] || presets["TikTok Yellow Bold"];
       for (const key of ["x","y","placement"]) {
         values.title[key] = base.title[key];
@@ -651,49 +713,46 @@ function studioEditor(clip, presets) {
     }
   }
 
-  async function updateStyle(payload, rebuild = false) {
+  async function updateStyle(payload) {
     return perform(async () => {
       clearTimeout(timer);
       generation++;
       queued = false;
+      const pendingTitle = payload.scope === "selected" && title.value !== JSON.parse(original)[1] ? title.value : null;
       await json(route("/appearance"), {method:"PUT", json:payload});
-      if (rebuild) {
-        await studioAction("rebuild", {restyle_clip:payload.scope === "selected" ? null : clip.id});
-      }
       const result = await json(route());
       current = result.clips.find(c => c.id === clip.id);
       resetValues();
+      past = [];
+      future = [];
+      if (pendingTitle !== null) title.value = pendingTitle;
       apply(result);
-      status.textContent = rebuild ? "Пересборка запущена." : "Оформление сохранено.";
+      markDraft();
     });
   }
 
-  function commit(rebuild) {
-    const batch = scope.value === "selected";
-    if (batch && state.job.clips.some(c => c.selected && c.appearance && JSON.stringify(c.appearance) !== JSON.stringify(values))) {
+  function commit(batch) {
+    const picked = state.job.clips.filter(c => c.selected);
+    if (batch && picked.some(c => c.appearance && JSON.stringify(c.appearance) !== JSON.stringify(values))) {
       if (!window.confirm("Заменить индивидуальное оформление выбранных клипов? Заголовки сохранятся.")) return;
     }
-    const payload = {appearance:values, preset:preset.value || null};
-    if (batch) Object.assign(payload, {scope:"selected",overwrite:true});
-    else Object.assign(payload, {clip_id:clip.id,title:title.value});
-    return updateStyle(payload, rebuild);
+    const payload = {appearance:values,preset:preset.value || null};
+    if (batch) Object.assign(payload,{scope:"selected",clip_ids:picked.map(c => c.id),overwrite:true});
+    else Object.assign(payload,{clip_id:clip.id,title:title.value});
+    return updateStyle(payload);
   }
 
   function refresh(updated) {
-    const wasDirty = original !== JSON.stringify([values, title.value]);
-    const saved = JSON.stringify([current.appearance, current.overlay_title]);
-    markDraft();
-    const dirtyBefore = JSON.stringify([updated.appearance, updated.overlay_title]) !== saved;
+    const wasDirty = original !== JSON.stringify([values,title.value]);
+    const changed = JSON.stringify([updated.appearance,updated.overlay_title])
+      !== JSON.stringify([current.appearance,current.overlay_title]);
     current = updated;
-    if (dirtyBefore && !wasDirty) resetValues();
+    if (changed && !wasDirty) resetValues();
     const busy = active.has(state.job.status);
-    save.disabled = busy;
-    build.disabled = busy || (scope.value === "selected"
-      ? !state.job.clips.some(c => c.selected && c.restyle_ready) : !current.selected || !current.restyle_ready);
-    build.title = build.disabled ? "Для пересборки нужны готовые дорожки выбранного клипа" : "";
     restore.disabled = busy || !current.previous_style;
     inherit.disabled = busy;
     personal.disabled = busy;
+    markDraft();
   }
 
   function updateGallery() {
@@ -719,6 +778,7 @@ function studioEditor(clip, presets) {
     if (!presets[name]) return;
     if (presets[name].video.fit === "camera" && !config?.cameras.length)
       status.textContent = "Область вебки не сохранена. Будет показано только исходное видео.";
+    remember();
     values = structuredClone(presets[name]);
     preset.value = name;
     updateGallery();
@@ -727,8 +787,15 @@ function studioEditor(clip, presets) {
   }
 
   preset.addEventListener("change", () => selectPreset(preset.value));
+  title.addEventListener("beforeinput", () => remember("title.text"));
   title.addEventListener("input", () => schedule());
-  scope.addEventListener("change", () => refresh(current));
+  $("workspace-style").addEventListener("keydown", historyKey);
+  function historyKey(event) {
+    if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "z") return;
+    event.preventDefault();
+    if (event.shiftKey) stepHistory(future,past);
+    else stepHistory(past,future);
+  }
   seek.addEventListener("input", () => seekTo(Number(seek.value)));
   video.addEventListener("loadedmetadata", () => { if (playingDraft) seekTo(point,false); });
   video.addEventListener("loadeddata", () => { paint(); paintGallery(); });
@@ -778,12 +845,12 @@ function studioEditor(clip, presets) {
   const galleryPanel = element("details",{className:"studio-property-group studio-gallery",open:Boolean(draft?.gallery)},[
     element("summary",{textContent:"Макеты"}),gallery,field("Пресет оформления",preset)]);
   $("workspace-style").append(element("h2",{textContent:"Оформление"}), galleryPanel, field("Текст заголовка",title),
-    mainFields, field("Применить к",scope), element("div", {className:"workspace-save"}, [save,build,cancel]), settings,
+    mainFields, savedState, element("div",{className:"workspace-save"},[save,applySelected,build]),
+    element("div",{className:"workspace-save studio-history-controls"},[undo,redo,cancel]),settings,
     element("details", {className:"workspace-more"}, [element("summary", {textContent:"Сброс и свои пресеты"}),
       restore, inherit, field("Свой пресет",custom), personal]));
   resetValues();
   if (draft) {
-    scope.value = draft.scope;
     if (draft.original === original && draft.values) {
       values = draft.values;
       title.value = draft.title;
@@ -799,7 +866,8 @@ function studioEditor(clip, presets) {
   return {clipId:clip.id, refresh, dispose() {
     const dirty = original !== JSON.stringify([values, title.value]);
     workspace.drafts.set(draftKey, {original, values:dirty ? values : null, title:title.value,
-      preset:preset.value, advanced:settings.open, scope:scope.value, point, groups:[...propertyGroups], gallery:galleryPanel.open});
+      preset:preset.value, advanced:settings.open, point, past, future, groups:[...propertyGroups], gallery:galleryPanel.open});
+    $("workspace-style").removeEventListener("keydown",historyKey);
     lifetime.abort();
     sampleRequest?.abort();
     video.pause();

@@ -314,6 +314,8 @@ async function perform(operation) {
   } finally {
     buttons.forEach((btn) => { btn.disabled = false; });
     state.busy = false;
+    const current = state.job?.clips?.find(c => c.id === workspace.editor?.clipId);
+    if (current) workspace.editor.refresh(current);
   }
 }
 

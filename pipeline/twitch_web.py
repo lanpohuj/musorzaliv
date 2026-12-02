@@ -38,7 +38,7 @@ from .story_analysis import MAX_STORY_SECONDS, library_from_trace
 from . import twitch_editor as editor
 from . import twitch_media as media
 from .twitch_workflow import BUSY, CLIP_ID, Jobs, ROOT
-from .studio_appearance import Appearance, FONT_FILES, FONT_ROOT, PRESETS, SAFE_AREAS, effective
+from .studio_appearance import Appearance, FONT_FILES, FONT_ROOT, PRESETS, SAFE_AREAS, effective, render_mode
 
 STATIC = ROOT / "web_twitch"
 FILENAME = {
@@ -143,6 +143,7 @@ class AppearanceEdit(BaseModel):
     title: str | None = Field(None, max_length=90)
     all_clips: bool = False
     scope: Literal["selected"] | None = None
+    clip_ids: list[str] | None = Field(None, max_length=512)
     overwrite: bool = False
     restore: bool = False
     preset: str | None = Field(None, max_length=70)
@@ -563,8 +564,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             settled = set()
             for clip in state["clips"]:
                 clip["restyle_ready"] = bool(job.prepared_media(state, clip)) and not clip.get("dub_gaps")
-                clip["preview_current"] = bool(clip.get("preview_key") and
-                    clip["preview_key"] == job.preview_identity(state, clip))
+                identity = job.preview_identity(state, clip)
+                clip["preview_current"] = clip.get("preview_key") == identity
+                clip["appearance_current"] = current.get(clip["id"]) == identity
                 if (clip["preview_current"] and clip["restyle_ready"] and not clip.get("manual_error")
                         and current.get(clip["id"]) == clip["preview_key"]):
                     settled.add(clip["id"])
@@ -1233,6 +1235,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if options.scope == "selected":
                 if target is not None or not selection or values is None:
                     raise media.EditError("Сначала выберите клипы и стиль.")
+                if options.clip_ids is not None and set(options.clip_ids) != {c["id"] for c in selection}:
+                    raise HTTPException(409, "Подборка изменилась. Обновите проект и повторите применение стиля.")
                 if not options.overwrite and any(c.get("appearance") and c["appearance"] != values for c in selection):
                     raise media.EditError("Подтвердите замену индивидуального оформления выбранных клипов.")
             # Certify old prepared media before changing the legacy title identity.
@@ -1295,7 +1299,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             raise HTTPException(404)
         if not state.get("source_info") or not state.get("source") or not job.source.is_file():
             raise media.EditError("Исходное видео недоступно.")
-        mode = state.get("overlay_mode", "subtitles_only")
+        mode = render_mode(state, clip, appearance)
         captions, title_enabled = layers(mode)
         ready = job.prepared_media(state, clip)
         prepared, voice = ready if ready and not clip.get("dub_gaps") else ({}, None)
@@ -1324,8 +1328,10 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         camera = [[lo / media.FPS, hi / media.FPS, box] for lo, hi, box in media.camera_layout(clip, total) if box]
         return dict(size=[source.width, source.height], cameras=camera, safe_areas=SAFE_AREAS,
                     duration=duration, ad_at=clip.get("ad_at") if config["ad"] else None,
-                    voice=bool(voice), overlay_mode=state.get("overlay_mode", "subtitles_only"),
-                    captions=config["timed_words"], cues=config["cues"],
+                    voice=bool(voice), overlay_mode=render_mode(state, clip),
+                    project_overlay_mode=state.get("overlay_mode", "subtitles_only"),
+                    captions=job.prepared_caption_words(clip, prepared) if prepared else [],
+                    cues=prepared.get("cues", []),
                     lead=(clip.get("visual_lead_frames", 0) / media.FPS
                           if clip.get("visual_lead_start") == clip["start"] else 0))
 
@@ -1339,7 +1345,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             at = min(media.frames(duration) - 1, media.frames(duration * options.position / 100))
             key = repr((job_id, clip, config["appearance"], config["title"], config["preserve_frame"],
                         source_stat.st_mtime_ns, source_stat.st_size, prepared.get("key"),
-                        state.get("overlay_mode"), (ad_stat.st_mtime_ns, ad_stat.st_size) if ad_stat else None, at))
+                        config["timed_words"], config["cues"], (ad_stat.st_mtime_ns, ad_stat.st_size) if ad_stat else None, at))
             return args, at, sha256(key.encode()).digest()
 
         def make_frame():

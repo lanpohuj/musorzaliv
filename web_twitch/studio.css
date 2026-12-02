@@ -272,3 +272,6 @@ body:has(#workspace:not([hidden])) main { padding-top:16px; }
 .studio-layout-tile canvas { width:min(100%,47px); height:auto; aspect-ratio:9/16; border-radius:4px; background:#090a0e; }
 .studio-layout-tile:hover, .studio-layout-tile[aria-pressed="true"] { border-color:var(--purple); background:#292139; }
 .studio-layout-tile:disabled { cursor:not-allowed; }
+.studio-save-state { color:var(--muted); font-size:.8rem; line-height:1.4; margin:12px 0 7px; }
+.studio-history-controls { margin-top:6px; }
+.workspace-save .button { min-height:32px; font-size:.76rem; }

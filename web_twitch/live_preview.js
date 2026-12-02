@@ -58,7 +58,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   const source = [0, 0, media.videoWidth, media.videoHeight];
   const video = values.video;
   const style = values.title;
-  const mode = config?.overlay_mode || "subtitles_and_title";
+  const mode = values.overlay_mode || config?.project_overlay_mode || config?.overlay_mode || "subtitles_and_title";
   const preserving = video.fit === "preserve" || (mode === "title_only" && !["camera","cover"].includes(video.fit));
   const safe = config?.safe_areas[video.safe_area] || [48,1010,200,1510];
   const width = Math.min(safe[1]-safe[0], style.width);

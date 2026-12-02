@@ -262,7 +262,11 @@ class StudioAppearanceTests(unittest.TestCase):
                 job.update(clips=selection)
                 payload = {"scope":"selected", "appearance":preset, "preset":"TikTok Yellow Bold"}
                 self.assertEqual(api.put(base, headers=headers, json=payload).status_code, 400)
-                shared = api.put(base, headers=headers, json={**payload, "overwrite":True})
+                stale = api.put(base, headers=headers, json={**payload, "overwrite":True, "clip_ids":[clip["id"]]})
+                self.assertEqual(stale.status_code, 409)
+                self.assertEqual(job.read()["clips"][0]["appearance"], clip_style)
+                shared = api.put(base, headers=headers,
+                                 json={**payload, "overwrite":True, "clip_ids":[clip["id"], unprepared["id"]]})
                 self.assertEqual(shared.status_code, 200)
                 self.assertEqual(shared.json()["clips"][0]["overlay_title"]["text"], "НЕУДАЧНАЯ ПРАВКА")
                 self.assertEqual(shared.json()["clips"][1]["overlay_title"]["text"], "СЮЖЕТ")

@@ -6,6 +6,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
+from .overlay import OverlayMode
+
 Font = Literal["Dela Gothic One", "Montserrat ExtraBold", "Obelix Pro", "DejaVu Sans", "Arial", "Helvetica"]
 Color = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
 
@@ -60,6 +62,7 @@ class Captions(TextStyle):
 
 
 class Appearance(BaseModel):
+    overlay_mode: OverlayMode | None = None
     video: Video = Field(default_factory=Video)
     title: Title = Field(default_factory=Title)
     captions: Captions = Field(default_factory=Captions)
@@ -131,6 +134,11 @@ def title_lines(text, style):
 
 def effective(data, clip):
     return clip.get("appearance") or data.get("appearance")
+
+
+def render_mode(data, clip, appearance=None):
+    appearance = (effective(data, clip) if appearance is None else appearance) or {}
+    return appearance.get("overlay_mode") or data.get("overlay_mode", "subtitles_only")
 
 
 def ass_color(rgb):

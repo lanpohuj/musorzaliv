@@ -28,7 +28,7 @@ from .speech_integrity import attach_source_spans, source_hash, tokens, transcri
 from . import asr_review, dub_timing, translation_coverage as coverage
 from . import twitch_editor as editor
 from . import twitch_media as media
-from .studio_appearance import GROUPED_NUMBER, effective
+from .studio_appearance import GROUPED_NUMBER, effective, render_mode
 
 ROOT = Path(__file__).resolve().parents[1]
 JOB_ROOT = ROOT / "temp" / "twitch"
@@ -1462,8 +1462,6 @@ class Job:
         focus = data.get("preview_focus")
         selected = [clip for clip in clips if (clip["id"] == focus if focus else clip["selected"])]
         source_language = "en" if (data.get("vod") or "live_origin" in data) else None
-        mode = data.get("overlay_mode", "subtitles_only")
-        captions_enabled, title_enabled = layers(mode)
         dubbing = data.get("dubbing", True)
         used_titles = {other["overlay_title"]["text"].casefold() for other in clips
                        if focus and other["id"] != focus and other.get("preview_key") and other.get("overlay_title")}
@@ -1486,6 +1484,8 @@ class Job:
 
         def render_one(clip):
             nonlocal model, fish, repair_trace
+            mode = render_mode(data, clip)
+            captions_enabled, title_enabled = layers(mode)
             self._ad(data, clip)
             if dubbing and clip.get("translation_status") == coverage.NEEDS_REVIEW:
                 raise coverage.ReviewRequired(f"«{clip['title']}»: подтвердите полный перевод и времена перед дубляжом.")
@@ -1797,9 +1797,10 @@ class Job:
     @classmethod
     def preview_identity(cls, data, clip, *, version=media.LAYOUT_VERSION):
         params = cls.media_parameters(data, clip)
+        mode = render_mode(data, clip) if version >= 7 else params[5]
         key = [editor.EDITOR_VERSION, editor.DUB_VERSION, version, media.LOCAL_CAPTION_FONT.is_file(),
                *params[:6], data.get("title_settings"),
-               clip.get("overlay_title") if layers(params[5])[1] else None, *params[6:]]
+               clip.get("overlay_title") if layers(mode)[1] else None, *params[6:]]
         if version >= 6:
             key.append(effective(data, clip))
             if effective(data, clip) and GROUPED_NUMBER.search((clip.get("overlay_title") or {}).get("text", "")):
@@ -1859,7 +1860,7 @@ class Job:
         if not cached:
             return False
         prepared, voice = cached
-        mode = data.get("overlay_mode", "subtitles_only")
+        mode = render_mode(data, clip)
         captions, show_title = layers(mode)
         title = (clip.get("overlay_title") or {}).get("text", "") if show_title else ""
         appearance = effective(data, clip)
@@ -1874,11 +1875,13 @@ class Job:
         ad, info = self._ad(data, clip)
         timed = self.prepared_caption_words(clip, prepared) if captions else []
         duration = media.render(self.source, clip, data["source_info"]["audio"], work, target,
-                                voice=voice, cues=prepared["cues"], ad=ad, ad_info=info, preview=True,
+                                voice=voice, cues=prepared["cues"] if captions else [], ad=ad, ad_info=info, preview=True,
                                 title=title, title_settings=data.get("title_settings"),
                                 preserve_frame=mode == "title_only", dialogue=prepared.get("dialogue"),
                                 **self.appearance_args(data, clip, timed))
-        prepared.update(key=key, duration=duration, title=title, timed_words=timed,
+        if timed:
+            prepared["timed_words"] = timed
+        prepared.update(key=key, duration=duration, title=title, overlay_mode=mode,
                         preview_measurements=media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else [])
         editor.write_json(work / "prepared.json", prepared)
         clip.update(preview_key=key, rendered_duration=duration)
@@ -1977,7 +1980,7 @@ class Job:
                                                 source_start=clip["start"], source_end=clip["end"],
                                                 duration=prepared["duration"], title=clip.get("overlay_title"),
                                                 appearance=effective(data, clip),
-                                                overlay_mode=data.get("overlay_mode"), dubbing=data.get("dubbing"),
+                                                overlay_mode=prepared.get("overlay_mode"), dubbing=data.get("dubbing"),
                                                 sync_report=Path(filename).with_suffix(".sync.json").name)
             manifest["clips"] = dict(sorted(manifest["clips"].items(), key=lambda item: positions.get(item[0], len(positions)+1)))
             editor.write_json(self.output / "manifest.json", manifest)
@@ -2043,13 +2046,14 @@ class Job:
                                     for key in ("source_sha256", "voice_sha256", "dialogue", "timeline"))):
                         audio_copy = old_mp4
             overlay_qa = {} if focus is not None else None
+            captions, _ = layers(prepared.get("overlay_mode") or render_mode(data, clip))
             media.render(self.source, clip, data["source_info"]["audio"], work, target,
-                         voice=voice, cues=prepared["cues"], ad=ad, ad_info=ad_info,
+                         voice=voice, cues=prepared["cues"] if captions else [], ad=ad, ad_info=ad_info,
                          title=prepared.get("title", ""), title_settings=data.get("title_settings"),
                          preserve_frame=prepared.get("overlay_mode") == "title_only", dialogue=prepared.get("dialogue"),
                          **({"overlay_qa": overlay_qa} if overlay_qa is not None else {}),
                          **({"audio_copy": audio_copy} if audio_copy is not None else {}),
-                         **self.appearance_args(data, clip, prepared.get("timed_words", [])))
+                         **self.appearance_args(data, clip, prepared.get("timed_words", []) if captions else []))
             measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []
             visual_qa = media.verify_visual_export(target, prepared["duration"]) if focus is not None else None
             if visual_qa is not None and clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
