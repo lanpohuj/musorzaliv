@@ -135,6 +135,11 @@ def same_unsubtitled_speech(expected, actual):
         text = re.sub(r"\bкомандарау\b", "команда рау", text)
         text = re.sub(r"\b(?:бак|баг) ми(?= будет напоминать\b)", "бак ми", text)
         text = re.sub(r"\bстои(?= у бронированных\b)", "стой", text)
+        text = re.sub(r"(?<=к )ясмане\b", "ясмани", text)
+        text = re.sub(r"(?<=тропик )хейс(?= смоук\b)", "хейз", text)
+        text = re.sub(r"(?<=с авариями )также\b", "так же", text)
+        text = re.sub(r"\b(?:хит[- ]энд[- ]ран|hit *(?:&|and) *run)[» ]+(?:ви[- ]си|виси|visi|vc)\b",
+                      "хитэндранвиси", text)
         # Whisper split Yasmani before "даже подскажет" in an otherwise matching take.
         text = re.sub(r"\bясма не(?= даже подскажет\b)", "ясмани", text)
         text = re.sub(r"^и так(?=\s+это\b|,\s+когда\b)", "итак", text)

@@ -579,6 +579,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 identity = job.preview_identity(state, clip)
                 clip["preview_current"] = clip.get("preview_key") == identity
                 clip["appearance_current"] = current.get(clip["id"]) == identity
+                clip["audio_ready"] = clip["restyle_ready"]
+                clip["video_ready"] = clip["preview_current"]
+                clip["export_ready"] = clip["appearance_current"]
                 if (clip["preview_current"] and clip["restyle_ready"] and not clip.get("manual_error")
                         and current.get(clip["id"]) == clip["preview_key"]):
                     settled.add(clip["id"])
@@ -1097,7 +1100,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     cap = min(cap, state["budget_usd"])
                 return manager.start(job, action, river_confirmation=options.river_confirmation,
                                      changes=dict(prepare_focus_ids=ids, prepare_budget_limit=cap,
-                                                  prepare_defer_export=options.defer_export,
+                                                  prepare_defer_export=options.defer_export, studio_finalize=False,
+                                                  repair_delivery=False, reuse_translations_only=False,
                                                   voices=(state.get("voices") or manager.reusable_voices(state))
                                                   if state.get("dubbing") else state.get("voices"),
                                                   auto_stage="script", auto_retry_clip=ids[0] if options.retry_failed else None,

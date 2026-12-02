@@ -82,17 +82,6 @@ function studioAssemble(ids) {
   return studioRefresh(() => studioAction("assemble",{prepare_clip_ids:ids}));
 }
 
-function studioPrepare(ids, retryFailed = false) {
-  const pending = state.job.river_uncertain;
-  if (pending) {
-    confirmAnalysis("Подтвердить повтор запроса", () => studioRefresh(() =>
-      studioAction("prepare", {prepare_clip_ids: ids, retry_failed:retryFailed, defer_export:true, river_confirmation: pending.token})),
-      "Предыдущий запрос мог быть оплачен. Подтвердите повтор только этого запроса.");
-    return;
-  }
-  return studioRefresh(() => studioAction("prepare", {prepare_clip_ids:ids,retry_failed:retryFailed,defer_export:true}));
-}
-
 function studioDiagnostics() {
   const dialog = $("studio-diagnostics");
   if (!dialog.open) dialog.showModal();
@@ -102,12 +91,13 @@ $("open-diagnostics").addEventListener("click",studioDiagnostics);
 
 function studioTechnical(clip) {
   if (!clip) return "Не подготовлен";
-  if (studioExport(clip)) return clip.appearance_current ? "Готов" : "Есть сохранённый MP4";
-  if (clip.restyle_ready) return "Можно собрать";
+  if (clip.appearance_current) return "Готов";
+  if (active.has(state.job.status) && state.job.prepare_focus_ids?.includes(clip.id)) return "В работе";
+  if (studioExport(clip)) return "Есть сохранённый MP4";
+  if (clip.audio_ready ?? clip.restyle_ready) return "Звук готов";
   if (clip.dub_gaps?.length) return "Озвучка требует исправления";
-  if (active.has(state.job.status) && state.job.prepare_focus_ids?.includes(clip.id)) return "Подготовка";
   if (clip.manual_error || state.job.auto_issues?.some(row => row.id === clip.id))
-    return "Есть замечания к обработке";
+    return state.job.studio_finalized ? "Нужно повторить исправление" : "Нужна подготовка звука";
   return "Не подготовлен";
 }
 
@@ -135,8 +125,8 @@ function studioCard(item, busy) {
       : story?.category === "recommended" ? "Выбран · рекомендация AI" : "Выбран")
       : story?.decision === "rejected" ? "Отклонён вами" : "Не выбран";
   const controls = element("div", {className:"workspace-card-actions"}, [choose, edit]);
-  if (problem && !ready && clip?.selected && clip.can_prepare) {
-    const retry = button("Повторить подготовку", () => studioPrepare([clip.id], true));
+  if (problem && !ready && clip?.selected && state.job.studio_finalized) {
+    const retry = button("Повторить исправление", () => studioAssemble([clip.id]));
     retry.disabled = busy;
     controls.append(retry);
   }
@@ -199,7 +189,8 @@ function renderWorkspace(job) {
   const items = studioItems(job);
   const busy = active.has(job.status);
   const selected = job.clips.filter(c => c.selected);
-  const ready = selected.filter(c => studioExport(c));
+  const ready = selected.filter(c => c.appearance_current);
+  const saved = selected.filter(c => studioExport(c));
   const pending = selected.filter(c => c.can_prepare);
   const availableToRender = selected.filter(c => c.restyle_ready && !c.appearance_current);
   const attention = selected.filter(c => !studioExport(c) && !c.can_prepare && !c.restyle_ready);
@@ -250,9 +241,12 @@ function renderWorkspace(job) {
       element("summary",{textContent:"Выбор"}),element("div",{},[all,clear])]);
     $("workspace-batch").replaceChildren(...actions,batchTools);
     const note = $("workspace-pending");
-    note.textContent = [pending.length ? "Можно подготовить: "+pending.length : "",
-      attention.length ? "Требуют исправления: "+attention.length : "",
-      availableToRender.length ? "Можно собрать: "+availableToRender.length : ""].filter(Boolean).join(" · ");
+    const failures = selected.filter(c => !c.appearance_current && issues.has(c.id));
+    note.textContent = [saved.length>ready.length ? "Прежние версии: "+(saved.length-ready.length) : "",
+      job.studio_finalized && failures.length ? "Требуют внимания: "+failures.length : "",
+      !job.studio_finalized && pending.length ? "Ожидают подготовки: "+pending.length : "",
+      !job.studio_finalized && attention.length ? "Требуют исправления: "+attention.length : "",
+      availableToRender.length ? "Звук готов: "+availableToRender.length : ""].filter(Boolean).join(" · ");
     note.hidden = !note.textContent;
   }
   renderStudioNav();
@@ -376,6 +370,8 @@ function studioEditor(clip, presets) {
   settings.addEventListener("toggle", () => { openAdvanced = settings.open; });
   const save = button("Сохранить оформление", () => commit(false), "primary");
   const build = button("Пересобрать клип", () => studioRefresh(() => studioAction("rebuild",{restyle_clip:clip.id})));
+  const buildBatch = button("Подготовить и собрать", () =>
+    studioAssemble(state.job.clips.filter(c => c.selected).map(c => c.id)),"primary");
   const applySelected = button("Применить к выбранным", () => commit(true));
   const undo = button("Отменить правку", () => stepHistory(past,future));
   const redo = button("Повторить правку", () => stepHistory(future,past));
@@ -549,7 +545,11 @@ function studioEditor(clip, presets) {
     const item = $("workspace-clip-nav").querySelector('[data-editor-clip="'+clip.id+'"]');
     item?.classList.toggle("has-draft",dirty);
     const busy = active.has(state.job.status);
-    const selected = state.job.clips.filter(c => c.selected).length;
+    const picked = state.job.clips.filter(c => c.selected);
+    const selected = picked.length;
+    buildBatch.textContent = "Подготовить и собрать " + selected + " клипов";
+    buildBatch.hidden = !selected || !picked.every(c => c.appearance) || picked.every(c => c.appearance_current);
+    buildBatch.disabled = busy || dirty;
     applySelected.textContent = "Применить ко всем выбранным" + (selected ? " · " + selected : "");
     save.disabled = busy || !dirty;
     applySelected.disabled = busy || !selected;
@@ -735,6 +735,7 @@ function studioEditor(clip, presets) {
           syncControl(group,key);
           preset.value = "";
           updateTiming();
+          updateLayoutControls();
           schedule();
         });
         const displayed = {"title.end":"Длительность титра / конец показа",
@@ -763,6 +764,7 @@ function studioEditor(clip, presets) {
     mode.addEventListener("change",() => {
       remember();
       values.overlay_mode = mode.value || null;
+      updateLayoutControls();
       preset.value = "";
       schedule(0);
     });
@@ -794,6 +796,25 @@ function studioEditor(clip, presets) {
     moreFields.replaceChildren(...advanced);
     settings.open = openAdvanced;
     updateTiming();
+    updateLayoutControls();
+  }
+
+  function updateLayoutControls() {
+    const fit = values.video.fit;
+    const mode = values.overlay_mode || config?.project_overlay_mode || state.job.overlay_mode;
+    const solid = fit === "clean" || fit === "preserve";
+    const preserve = solid || (mode === "title_only" && !["cover","camera"].includes(fit));
+    for (const name of ["video.zoom","video.zoom.slider"]) {
+      const input = controls.get(name);
+      input.min = fit === "cover" ? 1 : .5;
+      input.max = preserve ? 1 : 1.8;
+      input.title = preserve ? "До полной ширины, чтобы сохранить края кадра" : "";
+    }
+    for (const name of ["video.blur","video.background"]) for (const suffix of ["",".slider"]) {
+      const input = controls.get(name+suffix);
+      input.disabled = solid || fit === "cover";
+      input.title = input.disabled ? "У этого макета фон фиксирован" : "";
+    }
   }
 
   function updateTiming() {
@@ -939,6 +960,7 @@ function studioEditor(clip, presets) {
   json(route("/appearance/" + clip.id + "/draft"), {signal:lifetime.signal}).then(data => {
     if (lifetime.signal.aborted) return;
     config = data;
+    updateLayoutControls();
     if (playingDraft) showSource();
     positionControl();
     markDraft();
@@ -950,10 +972,10 @@ function studioEditor(clip, presets) {
   const galleryPanel = element("details",{className:"studio-property-group studio-gallery",open:draft?.gallery ?? true},[
     element("summary",{textContent:"Макеты"}),gallery,field("Пресет оформления",preset)]);
   $("workspace-style").append(element("h2",{textContent:"Оформление"}), galleryPanel, field("Текст заголовка",title),
-    mainFields, captionNote, savedState, element("div",{className:"workspace-save"},[save,applySelected,build]),
+    mainFields, captionNote, savedState, element("div",{className:"workspace-save"},[save,applySelected,buildBatch]),
     element("div",{className:"workspace-save studio-history-controls"},[undo,redo,cancel]),settings,
     element("details", {className:"workspace-more"}, [element("summary", {textContent:"Сброс и свои пресеты"}),
-      restore, inherit, field("Свой пресет",custom), personal]));
+      restore, inherit, build, field("Свой пресет",custom), personal]));
   resetValues();
   if (draft) {
     if (draft.original === original && draft.values) {

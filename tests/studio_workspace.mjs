@@ -133,6 +133,8 @@ try {
 
   await field.fill("Новая локальная версия");
   await check("/appearance","PUT",() => button("Сохранить оформление").click());
+  if (!await button("Пересобрать клип").isVisible())
+    await page.getByText("Сброс и свои пресеты",{exact:true}).click();
   await button("Пересобрать клип").waitFor();
   await check("/action","POST",() => button("Пересобрать клип").click());
   const deadline = Date.now() + 180000;
@@ -179,21 +181,21 @@ try {
   await page.locator("#workspace-clips").waitFor();
   if (process.env.STUDIO_TEST_PREPARATION === "1") {
     const pending = page.locator(".workspace-card").filter(
-      {has:page.getByRole("button",{name:"Повторить подготовку",exact:true})}).first();
-    const response = await check("/action","POST",() => pending.getByRole("button",{name:"Повторить подготовку",exact:true}).click());
+      {has:page.getByRole("button",{name:"Повторить исправление",exact:true})}).first();
+    const response = await check("/action","POST",() => pending.getByRole("button",{name:"Повторить исправление",exact:true}).click());
     const result = await response.json();
     assert.equal(result.status,"automating");
     assert.equal(result.prepare_focus_ids.length,1);
-    assert.equal(result.auto_retry_clip,result.prepare_focus_ids[0]);
+    assert.equal(result.operation,"assemble");
     assert(!result.prepare_focus_ids.includes(clip.id));
     const preparationDeadline = Date.now()+20000;
     while ((await state()).status === "automating" && Date.now() < preparationDeadline)
       await new Promise(resolve => setTimeout(resolve,300));
-    const prepareBatch = page.getByRole("button",{name:/^Подготовить [0-9]/});
+    const prepareBatch = page.getByRole("button",{name:/^Подготовить и собрать [0-9]/});
     const batch = await check("/action","POST",() => prepareBatch.click());
     const batchState = await batch.json();
     assert(batchState.prepare_focus_ids.length > 1);
-    assert(!batchState.prepare_focus_ids.includes(clip.id));
+    assert(batchState.prepare_focus_ids.includes(clip.id));
     assert.equal(batchState.auto_retry_clip,null);
   }
   assert.deepEqual(errors,[]);

@@ -1781,7 +1781,10 @@ class Job:
 
         try:
             for n, clip in enumerate(selected, 1):
-                self.progress(f"Дубляж и предпросмотр · клип {n} из {len(selected)}", n - 1, len(selected))
+                if data.get("studio_finalize") and data.get("prepare_progress"):
+                    self.progress("Подготавливаю звук и кадр", *data["prepare_progress"])
+                else:
+                    self.progress(f"Дубляж и предпросмотр · клип {n} из {len(selected)}", n - 1, len(selected))
                 try:
                     render_one(clip)
                 except RiverAnalysisStop:
@@ -2136,6 +2139,8 @@ class Job:
                          **({"overlay_qa": overlay_qa} if overlay_qa is not None else {}),
                          **({"audio_copy": audio_copy} if audio_copy is not None else {}),
                          **self.appearance_args(data, clip, prepared.get("timed_words", []) if captions else []))
+            if data.get("studio_finalize"):
+                self.progress("Проверяю видео и звук", n - 1, len(clips))
             measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []
             visual_qa = media.verify_visual_export(target, prepared["duration"]) if focus is not None else None
             if visual_qa is not None and clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
@@ -2162,7 +2167,8 @@ class Job:
 
         failures = []
         for n, clip in enumerate(clips, 1):
-            self.progress(f"Экспорт 1080×1920 · {n} из {len(clips)}", n - 1, len(clips))
+            message = "Собираю MP4" if data.get("studio_finalize") else f"Экспорт 1080×1920 · {n} из {len(clips)}"
+            self.progress(message, n - 1, len(clips))
             if incremental:
                 previous = manifest["clips"].get(clip["id"])
                 filename = previous["file"] if previous else f"{positions[clip['id']]:02d}-{clip['id'][:8]}.mp4"

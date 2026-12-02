@@ -87,16 +87,19 @@ def preview_selected(worker):
 
     state = worker.read()
     blocked = None
-    for clip in state["clips"]:
-        if state.get("prepare_focus_ids") is not None and clip["id"] not in state["prepare_focus_ids"]:
-            continue
-        if state.get("auto_retry_clip") and clip["id"] != state["auto_retry_clip"]:
-            continue
-        if not clip["selected"] or state.get("dubbing") and not clip.get("scripted"):
-            continue
-        if worker.exportable_preview(state, clip) and not (state.get("studio_finalize") and clip.get("dub_gaps")):
-            continue
-        worker.update(preview_focus=clip["id"])
+    pending = [
+        clip for clip in state["clips"]
+        if (state.get("prepare_focus_ids") is None or clip["id"] in state["prepare_focus_ids"])
+        and (not state.get("auto_retry_clip") or clip["id"] == state["auto_retry_clip"])
+        and clip["selected"] and (not state.get("dubbing") or clip.get("scripted"))
+        and (not worker.exportable_preview(state, clip)
+             or state.get("studio_finalize") and clip.get("dub_gaps"))
+    ]
+    for index, clip in enumerate(pending):
+        changes = {"preview_focus":clip["id"]}
+        if state.get("studio_finalize"):
+            changes["prepare_progress"] = [index,len(pending)]
+        worker.update(**changes)
         try:
             worker.preview()
         except ProviderBalanceExhausted as error:
@@ -250,7 +253,7 @@ def run(job):
         job.update(status="review" if issues else "done", auto_stage="finished", export_focus_ids=None, auto_retry_clip=None,
                    auto_issues=issues, files=files, error=notice, progress=None, prepare_focus_ids=None,
                    **({"studio_finalize":False, "repair_delivery":False, "reuse_translations_only":False,
-                       "studio_finalized":True} if state.get("studio_finalize") else {}))
+                       "studio_finalized":True, "prepare_progress":None} if state.get("studio_finalize") else {}))
     except BudgetExceeded as error:
         job.update(status="paused", error=str(error), progress=None)
     finally:

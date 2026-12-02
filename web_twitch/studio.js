@@ -201,8 +201,9 @@ function apply(job, keepDraft = false, fromPoll = false) {
   $("progress").hidden = !progress;
   if (progress) {
     const counts = progress.total ? " · " + progress.done + "/" + progress.total : "";
-    $("progress-text").textContent = job.automatic_mode
-      ? (automaticLabel || progress.message) + counts
+    const batchPosition = progress.total ? " · " + Math.min(progress.done+1,progress.total) + " из " + progress.total : "";
+    $("progress-text").textContent = job.operation === "assemble" ? progress.message + batchPosition
+      : job.automatic_mode ? (automaticLabel || progress.message) + counts
       : progress.message + counts + analysisProgress(progress);
     const bar = $("progress").querySelector("progress");
     bar.max = Math.max(1, progress.total);
