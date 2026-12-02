@@ -426,6 +426,30 @@ def _ass_escape(text: str) -> str:
     return text.replace("\\", "＼").replace("{", "｛").replace("}", "｝").replace("\n", r"\N")
 
 
+def caption_groups(words, limit, split):
+    groups = []
+    for word in words:
+        if (not groups or len(groups[-1]) == limit or word["start"] - groups[-1][-1]["end"] > .5
+                or split is not None and groups[-1][0]["start"] < split <= word["start"]):
+            groups.append([])
+        groups[-1].append(word)
+    return groups
+
+
+def caption_layout(tokens, style, safe):
+    left, right, top, bottom = safe
+    width = right - left
+    size, rows = title_lines(" ".join(tokens), {**style, "width":width, "uppercase":True,
+                                              "rows":style.get("lines", 2)})
+    font = measuring_font(style["font"], size)
+    outline = style["border"]
+    span = min(width, max(font.getlength(row) for row in rows) + 2*outline + 12)
+    x = round(max(left+span/2, min(right-span/2, style.get("x", 490))))
+    step = size * 1.16
+    y = max(top, min(bottom-round(len(rows)*step), style["y"]-round(len(rows)*step/2)))
+    return size, rows, x, y, step
+
+
 def write_ass(path: Path, cues: list[dict], split: float | None = None, ad_length: float = 0, *,
               positions: list[tuple[float, float, int]] | None = None, title="", title_settings=None,
               duration=float("inf"), appearance=None, title_positions=(), timed_words=()) -> None:
@@ -434,6 +458,7 @@ def write_ass(path: Path, cues: list[dict], split: float | None = None, ad_lengt
     else:
         font, size, scale_x, scale_y, angle, outline = "Dela Gothic One", 79, 88, 100, 1.5, 7
     captions = appearance["captions"] if appearance else None
+    styled_captions = bool(captions and captions.get("enabled"))
     safe = safe_area(appearance) if appearance else None
     if captions:
         font, size, scale_x, scale_y, angle, outline = captions["font"], captions["size"], 100, 100, 0, captions["border"]
@@ -464,21 +489,38 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             lines.append(event)
     if captions and timed_words:
         cues = []
-        groups = []
-        for word in timed_words:
-            if (not groups or len(groups[-1]) == captions["words"]
-                    or word["start"] - groups[-1][-1]["end"] > .5
-                    or split is not None and groups[-1][0]["start"] < split <= word["start"]):
-                groups.append([])
-            groups[-1].append(word)
-        for group in groups:
+        for group in caption_groups(timed_words, captions["words"], split):
             for i, word in enumerate(group):
+                tokens = [re.sub(r"\s+", "\u00a0", w["text"].strip().upper()) for w in group]
+                end = group[i+1]["start"] if i+1 < len(group) else word["end"]
+                if styled_captions:
+                    cues.append(dict(start=word["start"], end=min(end,word["end"]), tokens=tokens, active=i))
+                    continue
                 rendered = [_ass_escape(w["text"].upper()) for w in group]
                 rendered[i] = rf"{{\c{ass_color(captions['active'])}&}}" + rendered[i] + rf"{{\c{primary}&}}"
-                end = group[i+1]["start"] if i+1 < len(group) else word["end"]
                 cues.append(dict(start=word["start"], end=end, formatted=" ".join(rendered)))
+    layouts = {}
     for cue in cues:
-        text = cue["formatted"] if "formatted" in cue else _ass_escape(cue["text"].upper())
+        if styled_captions:
+            tokens = tuple(cue.get("tokens") or cue["text"].upper().split())
+            if not tokens:
+                continue
+            if tokens not in layouts:
+                layouts[tokens] = caption_layout(tokens,captions,safe)
+            size, rows, x, y, step = layouts[tokens]
+            formatted = []
+            index = 0
+            for row in rows:
+                rendered = []
+                for word in row.split(" "):
+                    escaped = _ass_escape(word)
+                    if cue.get("active") == index:
+                        escaped = rf"{{\c{ass_color(captions['active'])}&}}{escaped}{{\c{primary}&}}"
+                    rendered.append(escaped)
+                    index += 1
+                formatted.append(" ".join(rendered))
+        else:
+            text = cue["formatted"] if "formatted" in cue else _ass_escape(cue["text"].upper())
         for begin, finish, y in positions or [(0, float("inf"), 1490)]:
             start, end = max(begin, cue["start"]), min(finish, cue["end"])
             chunks = [(start, end)]
@@ -486,6 +528,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 chunks = [(start, min(end, split)), (max(start, split) + ad_length, end + ad_length)]
             for lo, hi in chunks:
                 if hi > lo and hi - lo >= 0.009:
+                    if styled_captions:
+                        fade = r"\fad(45,45)" if captions["animated"] else ""
+                        for n, row in enumerate(formatted):
+                            tags = rf"{{\an8\q2\pos({x},{round(y+n*step)})\fs{size}\shad0{fade}}}"
+                            lines.append(f"Dialogue: 0,{format_ass_time(lo)},{format_ass_time(hi)},Subtitle,,0,0,0,,{tags}{row}")
+                        continue
                     y_out = max(safe[2], min(safe[3], captions["y"])) if captions else y
                     fade = r"{\fad(45,45)}" if captions and captions["animated"] and "formatted" not in cue else ""
                     if captions and captions["animated"] and "formatted" in cue:
@@ -778,7 +826,7 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         clip = {**clip, "camera_mode": "off"}
     if fit in {"classic", "clean", "cover"} or video.get("framing", "layout") != "layout":
         clip = {**clip, "camera_mode": "off"}
-    if fit == "preserve":
+    if fit == "preserve" and not (appearance or {}).get("captions", {}).get("enabled"):
         cues, timed_words = (), ()
     styling = appearance["title"] if appearance else None
     seam_height = CAPTION_BAND

@@ -89,12 +89,15 @@ class Title(TextStyle):
 
 
 class Captions(TextStyle):
+    enabled: bool = False
     size: int = Field(64, ge=24, le=110)
     color: Color = "#FFFFFF"
     active: Color = "#FFD400"
     border: int = Field(5, ge=0, le=14)
     y: int = Field(1420, ge=260, le=1520)
+    x: int = Field(490, ge=48, le=1010)
     words: int = Field(5, ge=1, le=10)
+    lines: int = Field(2, ge=1, le=3)
 
 
 class Appearance(BaseModel):
@@ -113,6 +116,9 @@ def appearance_data(appearance: Appearance) -> dict:
                          "background_offset_y": 0}.items():
         if video[key] == default:
             del video[key]
+    for key, default in {"enabled": False, "x": 490, "lines": 2}.items():
+        if data["captions"][key] == default:
+            del data["captions"][key]
     return data
 
 

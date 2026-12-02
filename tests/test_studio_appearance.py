@@ -8,6 +8,25 @@ from pipeline import twitch_media as media
 
 
 class StudioAppearanceTests(unittest.TestCase):
+    def test_preserve_layout_renders_explicit_captions_at_timed_words(self):
+        from pipeline.studio_appearance import Appearance, Captions, Video, appearance_data
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=blue:size=320x180:rate=30:duration=2", str(source))
+            words = [dict(text="ЗАБИРАЙ",start=.20,end=.55), dict(text="МАШИНУ",start=.8,end=1.1)]
+            for enabled in (False, True):
+                appearance = appearance_data(Appearance(overlay_mode="subtitles_only", video=Video(fit="preserve"),
+                    captions=Captions(enabled=enabled, x=600, lines=2, color="#FFFF00", active="#FFFF00")))
+                for at, expected in ((.33, enabled),(.65,False),(.9,enabled),(1.3,False)):
+                    target = root/"frame.png"
+                    media.render(source, dict(start=0,end=2), False, root, target, appearance=appearance,
+                                 timed_words=words, frame_at=at, preview=True)
+                    with Image.open(target) as frame:
+                        red,green,_ = frame.convert("RGB").split()
+                        self.assertEqual(red.getextrema()[1] > 190 and green.getextrema()[1] > 190, expected)
+
     def test_gameplay_geometry_matches_shared_browser_cases(self):
         from pipeline.studio_appearance import Video, gameplay_geometry
 

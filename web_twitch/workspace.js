@@ -493,7 +493,8 @@ function studioEditor(clip, presets) {
 
   function controlValue(group,key) {
     const fallback = {position_x:540,position_y:values.video.center_y,center_x:540,background_offset_x:0,background_offset_y:0};
-    return values[group][key] ?? (group === "video" ? fallback[key] : "");
+    const captionDefaults = {x:490,lines:2};
+    return values[group][key] ?? (group === "video" ? fallback[key] : group === "captions" ? captionDefaults[key] : "");
   }
 
   function freeVideo() {
@@ -885,14 +886,41 @@ function studioEditor(clip, presets) {
     const mode = element("select",{},[new Option("Как в проекте",""),new Option("Только заголовок","title_only"),
       new Option("Только субтитры","subtitles_only"),new Option("Заголовок + субтитры","subtitles_and_title")]);
     mode.value = values.overlay_mode || "";
-    mode.addEventListener("change",() => {
+    const showCaptions = element("input",{type:"checkbox"});
+    function setMode(next) {
       remember();
-      values.overlay_mode = mode.value || null;
+      values.overlay_mode = next || null;
+      values.captions.enabled = ["subtitles_only","subtitles_and_title"].includes(next);
+      updateLayoutControls();
+      preset.value = "";
+      schedule(0);
+    }
+    mode.addEventListener("change",() => setMode(mode.value));
+    showCaptions.addEventListener("change",() => setMode(showCaptions.checked ? "subtitles_and_title" : "title_only"));
+    controls.set("captionMode",mode);
+    controls.set("showCaptions",showCaptions);
+    const captionPresets = {
+      "TikTok Bold": {font:"Dela Gothic One",size:78,color:"#FFFFFF",active:"#FFD400",border:7,animated:false},
+      "Gaming Yellow": {font:"Obelix Pro",size:74,color:"#FFD400",active:"#FFFFFF",border:7,animated:false},
+      "Clean White": {font:"Montserrat ExtraBold",size:65,color:"#FFFFFF",active:"#FFEAA3",border:4,animated:false},
+      "Minimal": {font:"Montserrat ExtraBold",size:48,color:"#FFFFFF",active:"#FFFFFF",border:2,animated:false},
+    };
+    const captionPreset = element("select",{},[new Option("Выбрать стиль",""),
+      ...Object.keys(captionPresets).map(name => new Option(name,name))]);
+    captionPreset.addEventListener("change",() => {
+      const style = captionPresets[captionPreset.value];
+      if (!style) return;
+      remember();
+      Object.assign(values.captions,style,{enabled:true,border_color:"#000000"});
+      if (mode.value !== "subtitles_only") values.overlay_mode = "subtitles_and_title";
+      for (const key of [...Object.keys(style),"border_color"]) syncControl("captions",key);
+      controls.get("captions.animated").checked = values.captions.animated;
       updateLayoutControls();
       preset.value = "";
       schedule(0);
     });
-    buckets["Субтитры"].unshift(field("Слои на видео",mode));
+    buckets["Субтитры"].unshift(field("Показывать субтитры",showCaptions),field("Слои на видео",mode),
+      field("Стиль субтитров",captionPreset),captionNote);
     buckets["Заголовок"].push(button("Выровнять по центру", () => {
       remember();
       values.title.x = 520;
@@ -928,6 +956,8 @@ function studioEditor(clip, presets) {
   function updateLayoutControls() {
     const {fit,framing = "layout",crop_target} = values.video;
     const mode = values.overlay_mode || config?.project_overlay_mode || state.job.overlay_mode;
+    controls.get("captionMode").value = values.overlay_mode || "";
+    controls.get("showCaptions").checked = mode !== "title_only" && (fit !== "preserve" || Boolean(values.captions.enabled));
     const solid = fit === "clean" || fit === "preserve";
     const preserve = framing === "contain" || framing === "layout" &&
       (solid || (mode === "title_only" && !["cover","camera"].includes(fit)));
@@ -1161,7 +1191,7 @@ function studioEditor(clip, presets) {
   const galleryPanel = element("details",{className:"studio-property-group studio-gallery",open:draft?.gallery ?? true},[
     element("summary",{textContent:"Макеты"}),gallery,field("Пресет оформления",preset)]);
   $("workspace-style").append(element("h2",{textContent:"Оформление"}), galleryPanel,
-    mainFields, captionNote, savedState, element("div",{className:"workspace-save"},[save,applySelected,buildBatch]),
+    mainFields, savedState, element("div",{className:"workspace-save"},[save,applySelected,buildBatch]),
     element("div",{className:"workspace-save studio-history-controls"},[undo,redo,cancel]),settings,
     element("details", {className:"workspace-more"}, [element("summary", {textContent:"Сброс и свои пресеты"}),
       restore, inherit, build, field("Свой пресет",custom), personal]));
