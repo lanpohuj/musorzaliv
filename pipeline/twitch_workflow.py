@@ -1973,7 +1973,7 @@ class Job:
                 version = int(re.search(r"-v(\d+)\.mp4$", filename)[1])
             manifest["clips"][clip["id"]] = dict(file=filename, event_id=clip.get("annotation_event_id"),
                                                 clip_id=clip["id"], source_id=prepared["source_sha256"],
-                                                version=version, render_identity=prepared["key"],
+                                                version=version, created_at=time(), render_identity=prepared["key"],
                                                 voice_identity=prepared.get("voice_sha256"),
                                                 appearance_preset=clip.get("appearance_preset") or data.get("appearance_preset"),
                                                 qa_status="passed",

@@ -129,6 +129,8 @@ async function openJob(id) {
     errorMessage("Предыдущий запрос ещё выполняется.");
     return;
   }
+  disposeStudioEditor();
+  for (const id of ["studio-compare","studio-diagnostics"]) if ($(id).open) $(id).close();
   const generation = ++state.generation;
   state.id = id;
   state.job = null;
@@ -136,7 +138,6 @@ async function openJob(id) {
   localStorage.setItem("twitch-job", id || "");
   errorMessage();
   if (!id) {
-    disposeStudioEditor();
     $("start").hidden = false;
     $("project").hidden = true;
     renderJobs();
@@ -250,34 +251,97 @@ function apply(job, keepDraft = false, fromPoll = false) {
 }
 
 function renderExports(job) {
-  const rows = (job.exports || (job.files || []).map(file => ({file, title: file})))
-    .slice().sort((a,b) => Number(Boolean(b.current)) - Number(Boolean(a.current)) || (b.version || 1) - (a.version || 1));
+  const rows = (job.exports || (job.files || []).map(file => ({file,title:file})))
+    .slice().sort((a,b) => Number(Boolean(b.current))-Number(Boolean(a.current)) || (b.version || 1)-(a.version || 1));
   $("exports").hidden = !rows.length;
-  const signature = JSON.stringify([job.id, rows]);
+  const signature = JSON.stringify([job.id,rows,active.has(job.status),
+    job.clips.map(c => [c.id,c.selected,c.restyle_ready,c.appearance_current])]);
   if (state.exportsSignature === signature) return;
   state.exportsSignature = signature;
-  $("files").replaceChildren(...rows.map(row => {
-    const file = encodeURIComponent(row.file);
-    const preview = element("details", {}, [element("summary", {textContent: "Предпросмотр"})]);
-    preview.addEventListener("toggle", () => {
-      if (!preview.open) preview.querySelector("video")?.pause();
-      else if (!preview.querySelector("video"))
-        preview.append(element("video", {controls: true, preload: "metadata", playsInline: true,
-          className: "portrait", src: "/api" + route("/exports/" + file)
-            + (row.key ? "?v=" + encodeURIComponent(row.key) : "")}));
+  const grouped = new Map();
+  for (const row of rows) {
+    const key = row.clip_id || row.file;
+    if (!grouped.has(key)) grouped.set(key,[]);
+    grouped.get(key).push(row);
+  }
+  const versionText = row => "Версия " + (row.version || 1);
+  const uri = row => "/api" + route("/exports/" + encodeURIComponent(row.file));
+  const movie = row => element("video",{controls:true,preload:"metadata",playsInline:true,
+    className:"portrait",src:uri(row),"ariaLabel":versionText(row)});
+  const open = row => button("Открыть файл",() =>
+    perform(() => json(route("/open?file="+encodeURIComponent(row.file)),{method:"POST"})));
+  function metadata(row) {
+    const date = row.created_at ? new Date(row.created_at*1000).toLocaleDateString("ru-RU") : "";
+    return [versionText(row),date,Number.isFinite(row.duration) ? formatTime(row.duration) : "",
+      row.appearance_preset || (row.appearance ? "Свой стиль" : ""),
+      row.qa_status === "passed" ? "Проверен" : "Сохранённый экспорт"].filter(Boolean).join(" · ");
+  }
+  function preview(row) {
+    const details = element("details",{},[element("summary",{textContent:"Предпросмотр"})]);
+    details.addEventListener("toggle",() => {
+      const video = details.querySelector("video");
+      if (!details.open) video?.pause();
+      else if (!video) details.append(movie(row));
     });
-    return element("li", {}, [
-      element("strong", {textContent: row.title}),
-      element("small", {textContent: [Number.isFinite(row.duration) ? formatTime(row.duration) : "", "Версия " + (row.version || 1),
-        row.appearance_preset || (row.appearance ? "Свой стиль" : ""),
-        row.qa_status === "passed" ? "Проверен" : "Сохранённый экспорт"]
-        .filter(Boolean).join(" · ")}),
-      preview,
-      button("Открыть файл", () => perform(() => json(route("/open?file=" + file), {method: "POST"}))),
-      ...(row.current && row.clip_id && !active.has(job.status)
-        && job.clips.some(clip => clip.id === row.clip_id && clip.selected && clip.restyle_ready
-          && (clip.manual_error || job.restyle_issues?.[row.clip_id]))
-        ? [button("Повторить сборку", () => studioRefresh(() => studioAction("rebuild", {restyle_clip:row.clip_id})))] : []),
+    return details;
+  }
+  function actions(row, archived) {
+    const controls = element("div",{className:"studio-version-actions"},[open(row)]);
+    if (archived && row.clip_id && row.appearance && job.clips.some(c => c.id === row.clip_id)) {
+      const restore = button("Использовать этот стиль",() => {
+        if (!window.confirm("Использовать оформление и заголовок этой версии в редакторе?")) return;
+        return perform(async () => {
+          await json(route("/appearance"),{method:"PUT",json:{clip_id:row.clip_id,restore_version:row.version}});
+          apply(await json(route()));
+          workspace.drafts.delete(job.id+":"+row.clip_id);
+          if (workspace.editor?.clipId === row.clip_id) workspace.editor.reset();
+          studioOpenClip(row.clip_id);
+        });
+      });
+      restore.disabled = active.has(job.status);
+      controls.append(restore);
+    }
+    if (!archived && row.clip_id && !active.has(job.status)
+        && job.clips.some(c => c.id===row.clip_id && c.selected && c.restyle_ready && !c.appearance_current)) {
+      controls.append(button("Пересобрать клип",() =>
+        studioRefresh(() => studioAction("rebuild",{restyle_clip:row.clip_id}))));
+    }
+    return controls;
+  }
+  function compare(versions) {
+    const dialog = $("studio-compare");
+    const content = $("studio-compare-players");
+    const options = index => versions.map((row,i) =>
+      new Option(versionText(row)+" · "+(row.appearance_preset || "Свой стиль"),String(i),false,index===i));
+    const create = index => {
+      const selector = element("select",{},options(index));
+      selector.setAttribute("aria-label",index ? "Вторая версия" : "Первая версия");
+      const view = element("div",{},[selector,movie(versions[index])]);
+      selector.addEventListener("change",() => {
+        view.querySelector("video").pause();
+        view.lastChild.replaceWith(movie(versions[Number(selector.value)]));
+      });
+      return view;
+    };
+    content.replaceChildren(create(0),create(1));
+    dialog.showModal();
+  }
+  $("files").replaceChildren(...[...grouped.values()].map(versions => {
+    const [latest,...older] = versions;
+    const commands = actions(latest,false);
+    if (older.length) commands.append(button("Сравнить версии",() => compare(versions)));
+    const history = element("details",{className:"studio-version-history"},[
+      element("summary",{textContent:"История версий · "+older.length})]);
+    for (const row of older) history.append(element("article",{className:"studio-version-row"},[
+      element("strong",{textContent:row.title}),element("small",{textContent:metadata(row)}),preview(row),actions(row,true),
+    ]));
+    return element("li",{className:"studio-export-group"},[
+      element("div",{className:"studio-export-cover"},[...(latest.clip_id ? [
+        element("img",{src:studioThumb(latest.clip_id),alt:"",loading:"lazy"})] : [])]),
+      element("div",{className:"studio-export-info"},[
+        element("h3",{textContent:latest.title}),element("small",{textContent:metadata(latest)}),
+        preview(latest),commands,...(older.length ? [history] : []),
+      ]),
     ]);
   }));
 }
@@ -487,12 +551,13 @@ function renderActions() {
   const job = state.job;
   const primary = $("actions");
   const advanced = $("advanced-actions");
-  let panel = primary;
+  const hasClips = Boolean(job.clips?.length || job.story_map?.parts?.length || job.exports?.length);
+  let panel = hasClips ? advanced : primary;
   state.actionSignature = actionSignature();
   primary.replaceChildren();
   advanced.replaceChildren();
   const add = (label, name, style) => panel.append(button(label, () => action(name), style));
-  if (job.automatic_mode && job.auto_stage !== "finished" && job.source_info && ["review", "source_ready", "failed", "paused"].includes(job.status)) {
+  if (job.automatic_mode && !["review","finished"].includes(job.auto_stage) && job.source_info && ["review", "source_ready", "failed", "paused"].includes(job.status)) {
     if (job.automatic_mode === "manual" && !job.clips?.length) {
       manualActions(panel);
       return;
@@ -512,13 +577,13 @@ function renderActions() {
     // Details and targeted retries belong to the clip workspace.
   } else if (!job.automatic_mode && job.source_info && ["source_ready", "review", "scripted", "preview", "done"].includes(job.status)) {
     if (job.manual_mode && job.clips.some(clip => clip.selected)) {
-      primary.append(button("Создать нарезки", () => perform(async () => {
+      panel.append(button("Создать нарезки", () => perform(async () => {
         apply(await json(route("/action"), {method:"POST", json:{
           action:"automatic", dubbing:job.dubbing !== false,
         }}));
       }), "primary"));
     } else if (!job.manual_mode) {
-      primary.append(button("Создать нарезки из этого видео", () => perform(async () => {
+      panel.append(button("Создать нарезки из этого видео", () => perform(async () => {
         apply(await json(route("/rescan?automatic=true"), {method:"POST"}));
       }), "primary"));
     }
@@ -1549,6 +1614,10 @@ async function loadCatalog(reset) {
 }
 
 $("new").addEventListener("click", () => openJob(null));
+$("studio-compare").addEventListener("close",() => {
+  $("studio-compare-players").querySelectorAll("video").forEach(video => video.pause());
+  $("studio-compare-players").replaceChildren();
+});
 $("open-exports").addEventListener("click", () => perform(() => json(route("/open"), {method: "POST"})));
 $("fish-credit").addEventListener("click", () => perform(async () => {
   $("fish-credit-result").textContent = "";

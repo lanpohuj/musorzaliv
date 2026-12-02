@@ -149,12 +149,17 @@ class AppearanceEdit(BaseModel):
     clip_ids: list[str] | None = Field(None, max_length=512)
     overwrite: bool = False
     restore: bool = False
+    restore_version: int | None = Field(None, ge=1)
     preset: str | None = Field(None, max_length=70)
 
 
 class SelectionEdit(BaseModel):
     clip_id: str = Field(pattern=r"^[a-f0-9]{20}$")
     selected: bool
+
+
+class SelectionBatch(BaseModel):
+    action: Literal["suitable", "clear"]
 
 
 class AppearanceFrame(BaseModel):
@@ -553,6 +558,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             sync = editor.read_json(job.output / Path(name).with_suffix(".sync.json")) or {}
             result.append(dict(row, file=name, title=display or clip.get("title") or Path(name).stem,
                                version=row.get("version", 1), duration=row.get("duration"),
+                               created_at=row.get("created_at") or (job.output / name).stat().st_mtime,
                                key=row.get("render_identity") or sync.get("key"),
                                qa_status=row.get("qa_status") or ("passed" if sync.get("mp4_sha256") else "legacy")))
         return result
@@ -1238,6 +1244,14 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 raise HTTPException(404)
             if options.title is not None and target is None:
                 raise media.EditError("Редактирование текста доступно для отдельного клипа.")
+            version = None
+            if options.restore_version is not None:
+                if target is None:
+                    raise media.EditError("Выберите клип для восстановления.")
+                version = next((row for row in export_rows(job, state) if row.get("clip_id") == target["id"]
+                                and row["version"] == options.restore_version and row.get("appearance")), None)
+                if version is None:
+                    raise media.EditError("Оформление этой версии недоступно.")
             if options.restore and (target is None or not target.get("previous_style")):
                 raise media.EditError("У этого клипа нет предыдущего стиля.")
             original = {**state, "clips": [dict(clip) for clip in clips]} if options.title is not None else None
@@ -1269,6 +1283,17 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 target["appearance_preset"] = options.preset
                 if options.restore:
                     target.update(target["previous_style"])
+                if version is not None:
+                    style = dict(version["appearance"])
+                    old_mode = version.get("overlay_mode")
+                    if old_mode:
+                        style["overlay_mode"] = old_mode
+                    target.update(appearance=style, appearance_preset=version.get("appearance_preset"))
+                    old_title = version.get("title")
+                    if isinstance(old_title, str) and old_title:
+                        target["overlay_title"] = {**(target.get("overlay_title") or {}),
+                                                   "text":old_title, "origin":"manual",
+                                                   "bounds":[target["start"],target["end"]]}
                 if options.title is not None:
                     previous = target.get("overlay_title") or {}
                     title = clean_title(options.title)
@@ -1301,6 +1326,32 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 raise media.EditError("Измените решение в сюжетной подборке.")
             clip["selected"] = options.selected
             return job.update(clips=state["clips"])
+
+    @app.post("/api/jobs/{job_id}/selection/batch", dependencies=write)
+    def set_batch_selection(job_id: str, options: SelectionBatch):
+        from .automation import story_clip
+        with manager.lock:
+            job = manager.get(job_id)
+            state = job.read()
+            if state["status"] not in {"review", "scripted", "preview", "done"} or job_id in manager.uploading:
+                raise media.EditError("Дождитесь завершения обработки.")
+            clips = state["clips"]
+            parts = {row["story_id"]: row for row in (state.get("story_map") or {}).get("parts", [])}
+
+            def suitable(row):
+                return row.get("decision") == "approved" or (row.get("decision") != "rejected"
+                    and row.get("category") == "recommended" and row.get("narrative", {}).get("status") == "VERIFIED")
+
+            if options.action == "clear":
+                for clip in clips:
+                    clip["selected"] = False
+            else:
+                for clip in clips:
+                    if not clip.get("story_id") or suitable(parts.get(clip["story_id"], {})):
+                        clip["selected"] = True
+                known = {clip.get("story_id") for clip in clips}
+                clips.extend(story_clip(state, row) for sid, row in parts.items() if sid not in known and suitable(row))
+            return job.update(clips=clips)
 
     def draft_inputs(job_id, clip_id, title, appearance):
         job = manager.get(job_id)

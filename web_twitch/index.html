@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>MUSORZALIV Studio</title>
-  <link rel="stylesheet" href="/ui/studio.css?v=workspace">
-  <script src="/ui/studio.js?v=workspace" defer></script>
+  <link rel="stylesheet" href="/ui/studio.css?v=editor-rebuild">
+  <script src="/ui/studio.js?v=editor-rebuild" defer></script>
   <script src="/ui/live_preview.js?v=1" defer></script>
   <script src="/ui/workspace.js?v=live-preview" defer></script>
 </head>
@@ -83,7 +83,7 @@
 
       <section id="project" hidden>
         <div class="project-head">
-          <div><div class="eyebrow" id="phase"></div><h1 id="title"></h1></div>
+          <div><div class="eyebrow" id="phase"></div><h1 id="title"></h1><p id="project-summary" hidden></p></div>
           <div class="project-actions" id="actions"></div>
         </div>
         <div class="notice" id="state-note" aria-live="polite" hidden></div>
@@ -99,7 +99,7 @@
           </nav>
           <section id="workspace-clips">
             <div class="workspace-bar">
-              <p id="workspace-counts" aria-live="polite"></p>
+              <div><p id="workspace-counts" aria-live="polite"></p><p id="workspace-pending" hidden></p></div>
               <div id="workspace-batch"></div>
             </div>
             <div id="workspace-grid"></div>
@@ -114,11 +114,17 @@
             <section id="exports" class="panel" hidden>
               <div class="controls-row"><h2>Готовые клипы</h2><button id="open-exports" type="button" class="button secondary">Открыть папку</button></div>
               <ul id="files"></ul>
+              <dialog id="studio-compare" aria-labelledby="studio-compare-heading">
+                <div class="studio-dialog-heading"><h2 id="studio-compare-heading">Сравнение версий</h2>
+                  <form method="dialog"><button class="button secondary">Закрыть</button></form></div>
+                <div id="studio-compare-players"></div>
+              </dialog>
             </section>
           </section>
         </section>
         <details id="advanced-editor"><summary>Дополнительно · исходник, разметка и диагностика</summary>
-        <p id="workspace-diagnostics" class="muted"></p>
+        <button id="open-diagnostics" type="button" class="button secondary">Диагностика</button>
+
         <div class="project-actions" id="advanced-actions"></div>
         <section class="setup-grid" id="setup" hidden>
           <div class="panel" id="source-card">
@@ -186,6 +192,11 @@
         </section>
         <section id="clips" class="clip-list" aria-label="Подобранные фрагменты" hidden></section>
         </details>
+        <dialog id="studio-diagnostics" aria-labelledby="studio-diagnostics-heading">
+          <div class="studio-dialog-heading"><h2 id="studio-diagnostics-heading">Диагностика клипов</h2>
+            <form method="dialog"><button class="button secondary">Закрыть</button></form></div>
+          <div id="workspace-diagnostics"></div>
+        </dialog>
       </section>
     </main>
   </div>

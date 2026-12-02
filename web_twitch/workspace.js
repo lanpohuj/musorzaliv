@@ -43,7 +43,7 @@ function studioTab(tab) {
     $("workspace-" + current).hidden = !visible;
     document.querySelector('[data-studio-tab="' + current + '"]').setAttribute("aria-pressed", String(visible));
   }
-  if (tab !== "editor") $("workspace-stage").querySelector("video")?.pause();
+  if (tab !== "editor") workspace.editor?.suspend();
   if (tab !== "ready") document.querySelectorAll("#files video").forEach(player => player.pause());
   if (tab === "editor") showStudioEditor();
   if (tab === "ready" && !state.busy) {
@@ -90,8 +90,21 @@ function studioPrepare(ids, retryFailed = false) {
 }
 
 function studioDiagnostics() {
-  $("advanced-editor").open = true;
-  $("advanced-editor").querySelector("summary").focus();
+  const dialog = $("studio-diagnostics");
+  if (!dialog.open) dialog.showModal();
+}
+
+$("open-diagnostics").addEventListener("click",studioDiagnostics);
+
+function studioTechnical(clip) {
+  if (!clip) return "Не подготовлен";
+  if (studioExport(clip)) return clip.appearance_current ? "Готов" : "Есть сохранённый MP4";
+  if (clip.restyle_ready) return "Можно собрать";
+  if (clip.dub_gaps?.length) return "Озвучка требует исправления";
+  if (active.has(state.job.status) && state.job.prepare_focus_ids?.includes(clip.id)) return "Подготовка";
+  if (clip.manual_error || state.job.auto_issues?.some(row => row.id === clip.id))
+    return "Есть замечания к обработке";
+  return "Не подготовлен";
 }
 
 function studioRanges(clip) {
@@ -104,8 +117,7 @@ function studioCard(item, busy) {
   const ready = studioExport(clip);
   const problem = clip?.manual_error || clip?.dub_gaps?.length
     || state.job.restyle_issues?.[clip?.id] || state.job.auto_issues?.find(r => r.id === clip?.id)?.reason;
-  const status = ready ? (clip?.restyle_ready && !clip.preview_current ? "Есть правки" : "Готов")
-    : problem ? "Нужна проверка" : clip?.selected ? "Ожидает сборки" : "Не выбран";
+  const status = studioTechnical(clip);
   const img = element("img", {src: studioThumb(item.key), loading: "lazy", alt: ""});
   img.addEventListener("error", () => img.remove(), {once:true});
   const choose = button(clip?.selected ? "Убрать из подборки" : "Выбрать", () => studioSelect(item),
@@ -115,12 +127,12 @@ function studioCard(item, busy) {
   const edit = button("Редактировать", () => studioOpenClip(clip.id));
   edit.disabled = !clip;
   edit.title = edit.disabled ? "Сначала добавьте историю в подборку" : "";
-  const review = story?.decision === "approved" ? "Одобрено вами"
-    : story?.decision === "rejected" ? "Отклонено вами"
-    : Number.isFinite(story?.score ?? clip?.score) ? "AI " + (story?.score ?? clip.score) + "/100" : "";
+  const review = clip?.selected ? (story?.decision === "approved" ? "Выбран вами"
+      : story?.category === "recommended" ? "Выбран · рекомендация AI" : "Выбран")
+      : story?.decision === "rejected" ? "Отклонён вами" : "Не выбран";
   const controls = element("div", {className:"workspace-card-actions"}, [choose, edit]);
-  if (problem && !ready && clip?.selected && !clip.restyle_ready && !clip.dub_gaps?.length) {
-    const retry = button("Повторить", () => studioPrepare([clip.id], true));
+  if (problem && !ready && clip?.selected && clip.can_prepare) {
+    const retry = button("Повторить подготовку", () => studioPrepare([clip.id], true));
     retry.disabled = busy;
     controls.append(retry);
   }
@@ -138,7 +150,7 @@ function studioCard(item, busy) {
 function renderStudioNav() {
   const clips = state.job.clips.slice().sort((a,b) => a.start-b.start);
   const signature = JSON.stringify([workspace.clipId, clips.map(c => [c.id,c.selected,c.title,c.overlay_title?.text,
-    c.restyle_ready,Boolean(studioExport(c)),Boolean(workspace.drafts.get(state.id+":"+c.id)?.values)])]);
+    studioTechnical(c),Boolean(workspace.drafts.get(state.id+":"+c.id)?.values)])]);
   if (workspace.nav === signature) return;
   workspace.nav = signature;
   const root = $("workspace-clip-nav");
@@ -157,7 +169,7 @@ function renderStudioNav() {
     item.setAttribute("aria-current", String(clip.id === workspace.clipId));
     const info = item.lastChild;
     info.firstChild.textContent = clip.overlay_title?.text || clip.title;
-    const technical = studioExport(clip) ? "Готов" : clip.restyle_ready ? "Можно собрать" : "Нужна подготовка";
+    const technical = studioTechnical(clip);
     info.lastChild.textContent = (clip.end-clip.start).toFixed(1)+" с · "+technical;
     item.classList.toggle("has-draft", Boolean(workspace.drafts.get(state.id+":"+clip.id)?.values));
     if (root.children[index] !== item) root.insertBefore(item, root.children[index] || null);
@@ -168,7 +180,7 @@ function renderStudioNav() {
 function renderWorkspace(job) {
   const available = Boolean(job.clips?.length || job.story_map?.parts?.length || job.exports?.length);
   $("workspace").hidden = !available;
-  if (!available) return;
+  if (!available) { $("project-summary").hidden = true; return; }
   const first = workspace.jobId !== job.id;
   if (first) {
     workspace.jobId = job.id;
@@ -186,33 +198,62 @@ function renderWorkspace(job) {
   const ready = selected.filter(c => studioExport(c));
   const pending = selected.filter(c => c.can_prepare);
   const availableToRender = selected.filter(c => c.restyle_ready && !c.appearance_current);
-  const counts = "Найдено: " + items.length + " · Выбрано: " + selected.length + " · Готово: " + ready.length
-    + " · Ожидают сборки: " + (selected.length-ready.length);
+  const attention = selected.filter(c => !studioExport(c) && !c.can_prepare && !c.restyle_ready);
+  const counts = "Найдено: " + items.length + " · Выбрано: " + selected.length + " · Готово: " + ready.length;
   if ($("workspace-counts").textContent !== counts) $("workspace-counts").textContent = counts;
+  $("project-summary").hidden = false;
+  $("project-summary").textContent = selected.length ? "Готово " + ready.length + " из " + selected.length : "Подборка пуста";
+  if (!busy && ["review","scripted","preview","done"].includes(job.status)) $("phase").textContent = "Подборка клипов";
   $("workspace-empty").hidden = Boolean(job.exports?.length);
-  const details = [job.error, ...(job.auto_issues || []).map(r => r.title + " · " + r.reason),
-    ...Object.values(job.restyle_issues || {})].filter(Boolean).join("\n");
-  $("workspace-diagnostics").textContent = details;
-  const signature = JSON.stringify([busy, items.map(i => [i.key, i.story?.decision, studioTitle(i), i.clip?.selected,
-    i.clip?.start, i.clip?.end, Boolean(i.clip?.restyle_ready), Boolean(i.clip?.preview_current), i.clip?.manual_error,
-    i.clip?.dub_gaps, studioExport(i.clip)?.file]), details, availableToRender.length, job.status]);
+  const issues = new Map();
+  for (const row of job.auto_issues || []) issues.set(row.id,[row.title,row.reason]);
+  for (const c of job.clips) {
+    const reason = c.manual_error || job.restyle_issues?.[c.id];
+    if (reason && !issues.has(c.id)) issues.set(c.id,[c.overlay_title?.text || c.title,reason]);
+  }
+  const signature = JSON.stringify([busy, items.map(i => [i.key,i.story?.decision,studioTitle(i),
+    i.clip?.selected,i.clip?.start,i.clip?.end,studioTechnical(i.clip),i.clip?.can_prepare,studioExport(i.clip)?.file]),
+    [...issues], availableToRender.map(c => c.id), job.status]);
   if (workspace.cards !== signature) {
     workspace.cards = signature;
     $("workspace-grid").replaceChildren(...items.map(item => studioCard(item,busy)));
+    const details = [...issues.values()].map(([title,reason]) => element("article", {className:"studio-diagnostic-item"},[
+      element("strong",{textContent:title}),element("p",{textContent:reason})]));
+    $("workspace-diagnostics").replaceChildren(...(details.length ? details
+      : [element("p",{className:"muted",textContent:"Нет замечаний к клипам."})]));
     const actions = [];
-    if (details) actions.push(button("Подробнее", studioDiagnostics));
+    const edit = button("Открыть выбранные в редакторе",() =>
+      studioOpenClip(selected.find(c => c.id === workspace.clipId)?.id || selected[0].id),"primary");
+    edit.disabled = !selected.length;
+    actions.push(edit);
     if (pending.length) {
-      const prepare = button("Подготовить клипы · " + pending.length, () => studioPrepare(pending.map(c => c.id)), "primary");
+      const prepare = button("Подготовить " + pending.length,() => studioPrepare(pending.map(c => c.id)));
       prepare.disabled = busy;
       actions.push(prepare);
     }
     if (availableToRender.length) {
-      const build = button("Собрать готовые клипы · " + availableToRender.length, () => studioRefresh(() =>
-        studioAction("rebuild",{restyle_clip_ids:availableToRender.map(c => c.id)})));
+      const build = button("Собрать готовые · " + availableToRender.length,() => studioRefresh(() =>
+        studioAction("rebuild",{restyle_clip_ids:availableToRender.map(c => c.id)})),pending.length ? "secondary" : "primary");
       build.disabled = busy;
       actions.push(build);
     }
-    $("workspace-batch").replaceChildren(...actions);
+    if (issues.size || attention.length) actions.push(button("Подробнее",studioDiagnostics));
+    const selection = action => studioRefresh(() => json(route("/selection/batch"),{method:"POST",json:{action}}));
+    const showSuitable = items.some(i => !i.clip?.selected && (i.story
+      ? i.story.decision === "approved" || i.story.decision !== "rejected" && i.story.category === "recommended"
+        && i.story.narrative?.status === "VERIFIED" : i.clip));
+    const all = button("Выбрать все пригодные",() => selection("suitable"));
+    const clear = button("Снять выделение",() => selection("clear"));
+    all.disabled = busy || !showSuitable || !editPhases.has(job.status);
+    clear.disabled = busy || !selected.length || !editPhases.has(job.status);
+    const batchTools = element("details",{className:"studio-batch-menu"},[
+      element("summary",{textContent:"Выбор"}),element("div",{},[all,clear])]);
+    $("workspace-batch").replaceChildren(...actions,batchTools);
+    const note = $("workspace-pending");
+    note.textContent = [pending.length ? "Можно подготовить: "+pending.length : "",
+      attention.length ? "Требуют исправления: "+attention.length : "",
+      availableToRender.length ? "Можно собрать: "+availableToRender.length : ""].filter(Boolean).join(" · ");
+    note.hidden = !note.textContent;
   }
   renderStudioNav();
   if (first) studioTab(workspace.tab);
@@ -823,7 +864,7 @@ function studioEditor(clip, presets) {
   video.addEventListener("pause", () => {
     cancelAnimationFrame(drawing);
     play.textContent = "Воспроизвести";
-    if (playingDraft) schedule();
+    if (playingDraft && workspace.tab === "editor") schedule();
   });
   const stage = $("workspace-stage");
   stage.append(toolBar,player,
@@ -843,7 +884,7 @@ function studioEditor(clip, presets) {
     paintGallery();
   }).catch(error => { if (!lifetime.signal.aborted) status.textContent = error.message; });
   document.fonts?.ready.then(() => { if (!lifetime.signal.aborted) { paint(); paintGallery(); } });
-  const galleryPanel = element("details",{className:"studio-property-group studio-gallery",open:Boolean(draft?.gallery)},[
+  const galleryPanel = element("details",{className:"studio-property-group studio-gallery",open:draft?.gallery ?? true},[
     element("summary",{textContent:"Макеты"}),gallery,field("Пресет оформления",preset)]);
   $("workspace-style").append(element("h2",{textContent:"Оформление"}), galleryPanel, field("Текст заголовка",title),
     mainFields, savedState, element("div",{className:"workspace-save"},[save,applySelected,build]),
@@ -864,7 +905,17 @@ function studioEditor(clip, presets) {
   positionControl();
   markDraft();
   refresh(clip);
-  return {clipId:clip.id, refresh, dispose() {
+  function suspend() {
+    video.pause();
+    clearTimeout(timer);
+    generation++;
+    queued = false;
+    sampleRequest?.abort();
+    sampleRequest = null;
+    sample.disabled = full.disabled = false;
+  }
+
+  return {clipId:clip.id,refresh,suspend,reset() { resetValues(); past=[]; future=[]; schedule(0); },dispose() {
     const dirty = original !== JSON.stringify([values, title.value]);
     workspace.drafts.set(draftKey, {original, values:dirty ? values : null, title:title.value,
       preset:preset.value, advanced:settings.open, point, past, future, groups:[...propertyGroups], gallery:galleryPanel.open});
