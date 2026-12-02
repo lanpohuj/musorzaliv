@@ -131,6 +131,68 @@ function studioWriteText(ctx, text, style, x, y, size, width) {
   ctx.fillText(text, x, y, width);
 }
 
+const studioCaptionCache = new WeakMap();
+
+function studioTimedCaption(words, limit, split, position, exactEnds) {
+  if (!words.length) return null;
+  let byStyle = studioCaptionCache.get(words);
+  if (!byStyle) {
+    byStyle = new Map();
+    studioCaptionCache.set(words,byStyle);
+  }
+  const key = limit + "/" + split + "/" + exactEnds;
+  if (!byStyle.has(key)) {
+    const groups = [];
+    for (const word of words) {
+      const last = groups.at(-1);
+      if (!last || last.length === limit || word.start-last.at(-1).end > .5 ||
+          split != null && last[0].start < split && split <= word.start) groups.push([]);
+      groups.at(-1).push(word);
+    }
+    const events = groups.flatMap(group => group.map((word,index) => {
+      const next = group[index+1]?.start ?? word.end;
+      return {start:word.start,end:exactEnds ? Math.min(next,word.end) : next,group,index};
+    }));
+    byStyle.set(key,events);
+  }
+  const events = byStyle.get(key);
+  let lo = 0, hi = events.length;
+  while (lo < hi) {
+    const mid = (lo+hi) >>> 1;
+    if (events[mid].start <= position) lo = mid+1;
+    else hi = mid;
+  }
+  const event = events[lo-1];
+  return event && position < event.end ? event : null;
+}
+
+function studioStyledCaption(ctx, style, tokens, active, safe, opacity) {
+  const [left,right,top,bottom] = safe;
+  const width = right-left;
+  const layout = studioWrapTitle(ctx,tokens.join(" "),{...style,uppercase:true,rows:style.lines ?? 2},width);
+  const {size,rows} = layout;
+  ctx.font = size + 'px "' + style.font + '"';
+  const measure = text => ctx.measureText(text).width;
+  const span = Math.min(width,Math.max(...rows.map(measure))+2*style.border+12);
+  const x = Math.round(studioClamp(style.x ?? 490,left+span/2,right-span/2));
+  const step = size*1.16;
+  const y = studioClamp(style.y-Math.round(rows.length*step/2),top,bottom-Math.round(rows.length*step));
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  let index = 0;
+  rows.forEach((row,n) => {
+    let cursor = x-measure(row)/2;
+    for (const text of row.split(" ")) {
+      const measured = measure(text);
+      studioWriteText(ctx,text,{...style,color:index++ === active ? style.active : style.color},
+        cursor+measured/2,Math.round(y+n*step),size,width);
+      cursor += measured+measure(" ");
+    }
+  });
+  ctx.restore();
+  return {x,y,width:span,height:rows.length*step};
+}
+
 function studioLiveCanvas(canvas, media, config, values, title, position) {
   if (media.readyState < 2 || !media.videoWidth) return;
   const ctx = canvas.getContext("2d");
@@ -210,18 +272,28 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   const x = studioClamp(style.x,safe[0]+alignWidth/2,safe[1]-alignWidth/2);
   const rawY = style.placement === "seam" && seam !== null ? seam - layout.rows.length * step / 2 : style.y;
   const y = studioClamp(rawY, safe[2], safe[3] - layout.rows.length*step);
+  const titleTime = config?.outputTime ?? position;
   const visible = text && style.timing !== "hidden" && (style.timing === "full"
-    || (position < style.end && (style.timing !== "range" || position >= style.start)));
-  if (visible) layout.rows.forEach((row,index) => studioWriteText(ctx, row, style, x, y+index*step, layout.size, width));
-  if (mode !== "title_only" && video.fit !== "preserve") {
+    || (titleTime < style.end && (style.timing !== "range" || titleTime >= style.start)));
+  let captionBounds = null;
+  if (mode !== "title_only" && (video.fit !== "preserve" || values.captions.enabled)) {
     const words = config?.captions || [];
-    const active = words.findIndex(word => position >= word.start && position < word.end);
     const captions = values.captions;
-    const cue = config?.cues?.find(row => position >= row.start && position < row.end);
-    const start = Math.floor(active / captions.words) * captions.words;
-    const line = active >= 0 ? words.slice(start, start + captions.words) : [];
+    const inAd = Boolean(config?.showingAd);
+    const event = inAd ? null : studioTimedCaption(words,captions.words,config?.ad_at,position,captions.enabled);
+    const cue = inAd || words.length ? null : config?.cues?.find(row => position >= row.start && position < row.end);
+    const line = event?.group || [];
     const captionY = studioClamp(captions.y, safe[2], safe[3]);
-    if (line.length) {
+    if (captions.enabled) {
+      const example = config && !words.length && !config.cues?.length && !inAd;
+      const tokens = event ? line.map(row => row.text.trim().replace(/\s+/g,"\u00a0"))
+        : cue ? cue.text.trim().split(/\s+/) : example ? ["ПРИМЕР","СТИЛЯ"] : [];
+      const active = event?.index ?? (example ? 0 : -1);
+      const interval = event || cue;
+      const opacity = captions.animated && interval ? studioClamp(Math.min(position-interval.start,interval.end-position)/.045,0,1) : 1;
+      captionBounds = tokens.length ? studioStyledCaption(ctx,captions,tokens,active,safe,opacity)
+        : {x:studioClamp(captions.x ?? 490,safe[0]+90,safe[1]-90),y:captionY-32,width:180,height:64};
+    } else if (line.length) {
       ctx.font = captions.size + 'px "' + captions.font + '"';
       const widths = line.map(row => ctx.measureText(row.text.toUpperCase()+" ").width);
       const maxWidth = safe[1]-safe[0];
@@ -229,7 +301,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
       let x = 490 - widths.reduce((sum,n) => sum+n,0)*scale/2;
       line.forEach((row,index) => {
         const width = widths[index]*scale;
-        const color = start+index === active ? captions.active : captions.color;
+        const color = index === event.index ? captions.active : captions.color;
         studioWriteText(ctx,row.text.toUpperCase(),{...captions,color},x+width/2,captionY,captions.size*scale,width);
         x += width;
       });
@@ -237,7 +309,8 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
       studioWriteText(ctx, cue.text.toUpperCase(), captions, 490, captionY, captions.size, safe[1]-safe[0]);
     }
   }
+  if (visible) layout.rows.forEach((row,index) => studioWriteText(ctx, row, style, x, y+index*step, layout.size, width));
   canvas.dataset.drawn = "true";
   return {title:visible ? {x,y,width:measured,height:layout.rows.length*step} : null,
-    game:gameBounds, background:backgroundBounds, webcam:webcamBounds, safe};
+    game:gameBounds, background:backgroundBounds, webcam:webcamBounds, captions:captionBounds, safe};
 }

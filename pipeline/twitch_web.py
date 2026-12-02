@@ -1440,14 +1440,29 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         total = media.frames(clip["end"] - clip["start"])
         source = media.probe(job.source)
         camera = [[lo / media.FPS, hi / media.FPS, box] for lo, hi, box in media.camera_layout(clip, total) if box]
+        words = job.prepared_caption_words(clip, prepared) if prepared else []
+        cues = prepared.get("cues", [])
+        source_preview = False
+        transcript = clip.get("transcript_file")
+        if not words and not cues and transcript and Path(transcript).name == transcript:
+            cached = editor.read_json(job.folder / clip_id / transcript) or []
+            words = [word for word in job.caption_words([], cached)
+                     if 0 <= word["start"] < word["end"] <= clip["end"]-clip["start"]]
+            source_preview = bool(words)
         return dict(size=[source.width, source.height], cameras=camera, safe_areas=SAFE_AREAS,
                     duration=duration, ad_at=clip.get("ad_at") if config["ad"] else None,
                     voice=bool(voice), overlay_mode=render_mode(state, clip),
                     project_overlay_mode=state.get("overlay_mode", "subtitles_only"),
-                    captions=job.prepared_caption_words(clip, prepared) if prepared else [],
-                    cues=prepared.get("cues", []),
+                    captions=words, cues=cues, caption_source_preview=source_preview,
                     lead=(clip.get("visual_lead_frames", 0) / media.FPS
                           if clip.get("visual_lead_start") == clip["start"] else 0))
+
+    @app.get("/api/jobs/{job_id}/appearance/{clip_id}/voice")
+    def appearance_voice(job_id: str, clip_id: str):
+        *_, voice = draft_inputs(job_id, clip_id, None, None)
+        if not voice:
+            raise HTTPException(404)
+        return FileResponse(voice, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
     @app.post("/api/jobs/{job_id}/appearance/{clip_id}/frame", dependencies=write)
     async def appearance_frame(job_id: str, clip_id: str, options: AppearanceFrame, request: Request):

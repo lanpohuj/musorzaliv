@@ -297,17 +297,17 @@ function studioEditor(clip, presets) {
   const duration = () => config?.duration || current.end-current.start;
   let openAdvanced = Boolean(draft?.advanced);
   const video = element("video", {preload:"auto", playsInline:true, poster:studioThumb(clip.id)});
+  const voiceAudio = element("audio",{preload:"auto",hidden:true});
   video.setAttribute("aria-label", "Вертикальный предпросмотр");
   const image = element("img", {className:"studio-exact-frame", hidden:true, alt:"Кадр оформления FFmpeg"});
   const canvas = element("canvas", {width:540,height:960,className:"studio-live-canvas",ariaHidden:"true"});
   const draftBuffer = element("canvas",{width:canvas.width,height:canvas.height});
   const safeGuide = element("div", {className:"studio-safe-guide", hidden:true});
   const handle = element("div", {className:"studio-drag-handle", hidden:true});
-  const player = element("div", {className:"workspace-player"}, [video,canvas,image,safeGuide,handle]);
+  const player = element("div", {className:"workspace-player"}, [video,voiceAudio,canvas,image,safeGuide,handle]);
   const toolBar = element("div", {className:"studio-tools"});
   const guideButton = button("Безопасная зона", () => {
-    guideButton.setAttribute("aria-pressed", String(safeGuide.hidden));
-    safeGuide.hidden = !safeGuide.hidden;
+    guideButton.setAttribute("aria-pressed", String(guideButton.getAttribute("aria-pressed") !== "true"));
     paint();
   });
   guideButton.setAttribute("aria-pressed", "false");
@@ -321,10 +321,17 @@ function studioEditor(clip, presets) {
   const panTool = button("Сдвинуть внутри кадра", () => selectTool("pan"));
   const backgroundTool = button("Фон", () => selectTool("background"));
   const webcamTool = button("Вебка", () => selectTool("webcam"));
+  const captionTool = button("Субтитры", () => selectTool("captions"));
+  const adTool = button("Реклама", () => {
+    if (!config?.ad_at && config?.ad_at !== 0) return;
+    seekTo(100*(config.ad_at+.1)/duration());
+    status.textContent = "Рекламная вставка · точный предпросмотр";
+  });
+  adTool.hidden = true;
   const zoom = element("select", {}, [new Option("100%", "1"), new Option("85%", ".85"), new Option("70%", ".7")]);
   zoom.setAttribute("aria-label","Масштаб предпросмотра");
   zoom.addEventListener("change", () => player.style.setProperty("--view-zoom",zoom.value));
-  toolBar.append(titleTool,gameTool,panTool,backgroundTool,webcamTool,guideButton,element("label",{className:"studio-view-zoom"},[
+  toolBar.append(titleTool,gameTool,panTool,backgroundTool,webcamTool,captionTool,adTool,guideButton,element("label",{className:"studio-view-zoom"},[
     element("span",{textContent:"Масштаб предпросмотра"}),zoom
   ]));
   const audioNote = element("small", {className:"muted", textContent:"Исходный звук"});
@@ -337,7 +344,7 @@ function studioEditor(clip, presets) {
   const play = button("Воспроизвести", () => video.paused ? video.play().catch(() => {}) : video.pause());
   const volume = element("input", {type:"range", min:0, max:100, value:100});
   volume.setAttribute("aria-label","Громкость");
-  volume.addEventListener("input", () => { video.volume = Number(volume.value)/100; });
+  volume.addEventListener("input", () => { video.volume = voiceAudio.volume = Number(volume.value)/100; });
   const status = element("p",{className:"muted",role:"status"});
   const lastFrame = button("Последний точный кадр",() => { image.hidden = !image.hidden; });
   lastFrame.hidden = true;
@@ -424,21 +431,24 @@ function studioEditor(clip, presets) {
     return outputTime < ad ? outputTime : Math.max(ad-1/30,outputTime-inserted);
   }
 
-  function previewClock() {
-    const offset = playingDraft ? video.currentTime-rangeStart : video.currentTime+sampleStart;
+  function previewClock(mediaTime = video.currentTime) {
+    const offset = playingDraft ? mediaTime-rangeStart : mediaTime+sampleStart;
     if (!playingDraft || config?.ad_at == null || offset < config.ad_at) return offset;
     return offset+duration()-(rangeEnd-rangeStart);
   }
 
   function paint() {
     if (!playingDraft || !values) return;
-    const seconds = Math.max(0, sourceTime(duration() * point / 100));
+    const outputTime = duration() * point / 100;
+    const seconds = studioClamp(sourceTime(outputTime),0,Math.max(0,rangeEnd-rangeStart-1/30));
+    const inserted = duration() - (rangeEnd-rangeStart);
+    const showingAd = config?.ad_at != null && outputTime >= config.ad_at && outputTime < config.ad_at+inserted;
     // A video frame can become temporarily unavailable between readyState
     // and drawImage (notably while WebKit seeks). Commit only complete draws.
     const ctx = draftBuffer.getContext("2d");
     ctx.save();
     try {
-      const next = studioLiveCanvas(draftBuffer, video, config, values, title.value, seconds);
+      const next = studioLiveCanvas(draftBuffer, video, config && {...config,showingAd,outputTime}, values, title.value, seconds);
       if (!next) return false;
       canvas.getContext("2d").drawImage(draftBuffer,0,0);
       canvas.dataset.drawn = "true";
@@ -458,6 +468,7 @@ function studioEditor(clip, presets) {
     Object.assign(safeGuide.style, {left:left/10.8+"%", top:top/19.2+"%",
       width:(right-left)/10.8+"%", height:(bottom-top)/19.2+"%"});
     const box = tool && boxes[tool === "pan" ? "game" : tool];
+    safeGuide.hidden = tool !== "captions" && guideButton.getAttribute("aria-pressed") !== "true";
     handle.hidden = !box;
     if (!box) return;
     const visibleWidth = Math.min(studioCanvasWidth,box.width);
@@ -474,7 +485,8 @@ function studioEditor(clip, presets) {
     panTool.setAttribute("aria-pressed",String(tool === "pan"));
     backgroundTool.setAttribute("aria-pressed",String(tool === "background"));
     webcamTool.setAttribute("aria-pressed",String(tool === "webcam"));
-    const panel = {title:"Заголовок",game:"Видео",pan:"Видео",background:"Фон",webcam:"Вебка"}[tool];
+    captionTool.setAttribute("aria-pressed",String(tool === "captions"));
+    const panel = {title:"Заголовок",game:"Видео",pan:"Видео",background:"Фон",webcam:"Вебка",captions:"Субтитры"}[tool];
     if (panel && controls.has(panel)) controls.get(panel).open = true;
     paint();
     if (tool && !boxes?.[tool === "pan" ? "game" : tool])
@@ -511,7 +523,7 @@ function studioEditor(clip, presets) {
       const rect = player.getBoundingClientRect();
       const x = (event.clientX-rect.left)*1080/rect.width;
       const y = (event.clientY-rect.top)*1920/rect.height;
-      const hit = ["title","webcam","game","background"].find(layer => {
+      const hit = ["title","captions","webcam","game","background"].find(layer => {
         const area = boxes[layer];
         return area && Math.abs(x-area.x) < area.width/2 && y >= area.y && y <= area.y+area.height;
       });
@@ -560,6 +572,13 @@ function studioEditor(clip, presets) {
         values.video[key] = Math.round(studioClamp(offset+delta,-limit,limit));
         syncControl("video",key);
       }
+    } else if (drag.tool === "captions") {
+      const [left,right,top,bottom] = boxes.safe;
+      values.captions.x = Math.round(studioClamp(drag.x+dx,left+drag.width/2,right-drag.width/2));
+      values.captions.y = Math.round(studioClamp(drag.y+drag.height/2+dy,
+        Math.max(260,top+drag.height/2),Math.min(1520,bottom-drag.height/2)));
+      syncControl("captions","x");
+      syncControl("captions","y");
     } else if (drag.tool === "webcam") {
       values.video.webcam_position = drag.y+drag.height/2+dy < 960 ? "top" : "bottom";
       syncControl("video","webcam_position");
@@ -625,9 +644,14 @@ function studioEditor(clip, presets) {
     undo.disabled = !past.length;
     redo.disabled = !future.length;
     const mode = values.overlay_mode || config?.project_overlay_mode;
-    const lacksCaptions = config && !config.captions.length && !config.cues.length;
-    captionNote.hidden = !lacksCaptions || mode === "title_only" || values.video.fit === "preserve";
-    captionNote.textContent = "Речевые субтитры появятся после подготовки.";
+    const enabled = mode !== "title_only" && (values.video.fit !== "preserve" || values.captions.enabled);
+    captionNote.hidden = !config || !enabled;
+    captionNote.textContent = !config ? "" : config.caption_source_preview
+      ? "Черновик из сохранённых меток исходной речи. Русский дубляж и экспортные субтитры пока недоступны."
+      : config.captions.length
+      ? "Подписи используют сохранённые метки речи. Проверьте, что они не перекрывают встроенный текст и игровой интерфейс."
+      : config.cues.length ? "Сохранены времена реплик. Подсветка отдельных слов недоступна."
+      : "Пример стиля на холсте. Подготовленных меток речи пока нет.";
     savedState.textContent = state.job.status === "rebuilding" ? "Сборка видео…"
       : dirty ? "Есть несохранённые изменения."
       : current.appearance_current ? "Текущая версия готова."
@@ -664,7 +688,10 @@ function studioEditor(clip, presets) {
     image.hidden = true;
     const url = "/api" + route("/source") + "#t=" + rangeStart + "," + rangeEnd;
     if (video.getAttribute("src") !== url) video.src = url;
-    audioNote.textContent = config?.voice ? "Исходный звук · русский дубляж в видеопредпросмотре"
+    video.muted = Boolean(config?.voice);
+    if (config?.voice && !voiceAudio.getAttribute("src"))
+      voiceAudio.src = "/api" + route("/appearance/"+clip.id+"/voice");
+    audioNote.textContent = config?.voice ? "Сохранённый русский дубляж · полный микс в видеопредпросмотре"
       : "Исходный звук · русский дубляж ещё не подготовлен";
     if (sampleUrl) URL.revokeObjectURL(sampleUrl);
     sampleUrl = null;
@@ -677,7 +704,12 @@ function studioEditor(clip, presets) {
       sampleRequest = null;
       sample.disabled = full.disabled = false;
     }
-    if (!playingDraft) { showSource(); seekTo(point,false); }
+    if (!playingDraft) {
+      const resume = !video.paused;
+      showSource();
+      seekTo(point,false);
+      if (resume) video.play().catch(() => {});
+    }
     lastFrame.hidden = true;
     generation++;
     markDraft();
@@ -717,7 +749,9 @@ function studioEditor(clip, presets) {
       frameUrl = url;
       image.src = frameUrl;
       if (previous) URL.revokeObjectURL(previous);
-      image.hidden = !video.paused || !playingDraft || workspace.tab !== "editor";
+      const sampleCaption = values.captions.enabled && config &&
+        (config.caption_source_preview || !config.captions.length && !config.cues.length);
+      image.hidden = sampleCaption || !video.paused || !playingDraft || workspace.tab !== "editor";
       status.textContent = "Контрольный кадр · " + Math.round(capturedPoint) + "%";
     } catch (error) {
       if (wanted === generation && !lifetime.signal.aborted) {
@@ -756,6 +790,8 @@ function studioEditor(clip, presets) {
       loop.setAttribute("aria-pressed","false");
       lastFrame.hidden = true;
       canvas.hidden = image.hidden = handle.hidden = true;
+      voiceAudio.pause();
+      video.muted = false;
       video.src = sampleUrl;
       if (whole) video.addEventListener("loadedmetadata", () => seekTo(requestedPoint,false), {once:true});
       audioNote.textContent = {dub:"Проверенный русский дубляж",source:"Исходный звук · русский дубляж ещё не подготовлен",
@@ -821,7 +857,7 @@ function studioEditor(clip, presets) {
             input.dispatchEvent(new Event("input"));
           });
           buckets[bucket].push(field(sliderNames[name],slider));
-          advanced.push(field(displayed,input));
+          (name === "video.position_y" ? buckets[bucket] : advanced).push(field(displayed,input));
         } else {
           (bucket ? buckets[bucket] : advanced).push(field(displayed,input));
         }
@@ -921,6 +957,13 @@ function studioEditor(clip, presets) {
     });
     buckets["Субтитры"].unshift(field("Показывать субтитры",showCaptions),field("Слои на видео",mode),
       field("Стиль субтитров",captionPreset),captionNote);
+    buckets["Субтитры"].push(button("Субтитры по центру",() => {
+      remember();
+      values.captions.x = 540;
+      syncControl("captions","x");
+      preset.value = "";
+      schedule();
+    }));
     buckets["Заголовок"].push(button("Выровнять по центру", () => {
       remember();
       values.title.x = 520;
@@ -958,6 +1001,7 @@ function studioEditor(clip, presets) {
     const mode = values.overlay_mode || config?.project_overlay_mode || state.job.overlay_mode;
     controls.get("captionMode").value = values.overlay_mode || "";
     controls.get("showCaptions").checked = mode !== "title_only" && (fit !== "preserve" || Boolean(values.captions.enabled));
+    captionTool.disabled = !controls.get("showCaptions").checked;
     const solid = fit === "clean" || fit === "preserve";
     const preserve = framing === "contain" || framing === "layout" &&
       (solid || (mode === "title_only" && !["cover","camera"].includes(fit)));
@@ -1143,28 +1187,48 @@ function studioEditor(clip, presets) {
   });
   video.addEventListener("loadedmetadata", () => { if (playingDraft) seekTo(point,false); });
   video.addEventListener("loadeddata", () => { paint(); paintGallery(); });
-  video.addEventListener("seeked", () => { paint(); paintGallery(); });
+  function syncVoice(mediaTime = video.currentTime, force = false) {
+    if (!playingDraft || !config?.voice || voiceAudio.readyState < 1) return;
+    const expected = studioClamp(mediaTime-rangeStart,0,voiceAudio.duration);
+    if (force || Math.abs(voiceAudio.currentTime-expected) > .14) voiceAudio.currentTime = expected;
+    if (!video.paused && voiceAudio.paused) voiceAudio.play().catch(() => {
+      audioNote.textContent = "Дубляж доступен в коротком видеопредпросмотре.";
+    });
+  }
+  voiceAudio.addEventListener("loadedmetadata",() => syncVoice(video.currentTime,true));
+  voiceAudio.addEventListener("error",() => {
+    if (playingDraft) audioNote.textContent = "Дубляж недоступен в черновике. Откройте видеопредпросмотр.";
+  });
+  video.addEventListener("seeked", () => { syncVoice(video.currentTime,true); paint(); paintGallery(); });
+  video.addEventListener("seeking", () => voiceAudio.pause());
+  video.addEventListener("waiting", () => voiceAudio.pause());
+  video.addEventListener("playing", () => syncVoice(video.currentTime,true));
   video.addEventListener("play", () => {
     clearTimeout(timer);
     queued = false;
     generation++;
     image.hidden = true;
     play.textContent = "Пауза";
-    function animate() {
+    const scheduleDraw = callback => video.requestVideoFrameCallback
+      ? video.requestVideoFrameCallback(callback) : requestAnimationFrame(callback);
+    function animate(_, metadata) {
       if (video.paused) return;
       if (playingDraft && video.currentTime >= rangeEnd-1/30) {
         video.pause();
         return;
       }
-      point = studioClamp(100*previewClock()/duration(),0,100);
+      point = studioClamp(100*previewClock(metadata?.mediaTime)/duration(),0,100);
+      syncVoice(metadata?.mediaTime);
       positionControl();
       paint();
-      drawing = requestAnimationFrame(animate);
+      drawing = scheduleDraw(animate);
     }
-    drawing = requestAnimationFrame(animate);
+    drawing = scheduleDraw(animate);
   });
   video.addEventListener("pause", () => {
-    cancelAnimationFrame(drawing);
+    voiceAudio.pause();
+    if (video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(drawing);
+    else cancelAnimationFrame(drawing);
     play.textContent = "Воспроизвести";
     if (playingDraft && workspace.tab === "editor") schedule();
   });
@@ -1179,6 +1243,7 @@ function studioEditor(clip, presets) {
   json(route("/appearance/" + clip.id + "/draft"), {signal:lifetime.signal}).then(data => {
     if (lifetime.signal.aborted) return;
     config = data;
+    adTool.hidden = data.ad_at == null;
     updateLayoutControls();
     if (playingDraft) showSource();
     positionControl();
@@ -1211,6 +1276,7 @@ function studioEditor(clip, presets) {
   refresh(clip);
   function suspend() {
     video.pause();
+    voiceAudio.pause();
     clearTimeout(timer);
     generation++;
     queued = false;
@@ -1226,6 +1292,8 @@ function studioEditor(clip, presets) {
     $("workspace-style").removeEventListener("keydown",historyKey);
     lifetime.abort();
     sampleRequest?.abort();
+    voiceAudio.pause();
+    voiceAudio.removeAttribute("src");
     video.pause();
     clearTimeout(timer);
     cancelAnimationFrame(drawing);
