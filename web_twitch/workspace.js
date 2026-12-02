@@ -244,17 +244,30 @@ function studioEditor(clip, presets) {
   let current = clip;
   const draftKey = state.id + ":" + clip.id;
   const draft = workspace.drafts.get(draftKey);
-  let values, original, timer, request, frameUrl, sampleUrl, point = 0;
-  let rangeStart = null, rangeEnd = null;
+  let values, original, timer, frameUrl, sampleUrl, point = draft?.point || 0;
+  let config, generation = 0, queued = false, frameBusy = false, drawing = 0;
+  let playingDraft = true, sampleStart = 0;
+  const lifetime = new AbortController();
+  let sampleRequest;
+  let rangeStart = current.start, rangeEnd = current.end;
+  const duration = () => config?.duration || current.end-current.start;
   let openAdvanced = Boolean(draft?.advanced);
-  const video = element("video", {controls:true, preload:"metadata", playsInline:true, poster:studioThumb(clip.id)});
+  const video = element("video", {preload:"auto", playsInline:true, poster:studioThumb(clip.id)});
   video.setAttribute("aria-label", "Вертикальный предпросмотр");
-  const image = element("img", {hidden:true, alt:"Кадр оформления FFmpeg"});
+  const image = element("img", {className:"studio-exact-frame", hidden:true, alt:"Кадр оформления FFmpeg"});
+  const canvas = element("canvas", {width:540,height:960,className:"studio-live-canvas",ariaHidden:"true"});
+  const audioNote = element("small", {className:"muted", textContent:"Исходный звук"});
+  const clock = element("output", {className:"workspace-meta"});
+  const play = button("Воспроизвести", () => video.paused ? video.play().catch(() => {}) : video.pause());
+  const volume = element("input", {type:"range", min:0, max:100, value:100});
+  volume.setAttribute("aria-label","Громкость");
+  volume.addEventListener("input", () => { video.volume = Number(volume.value)/100; });
   const status = element("p", {className:"muted", role:"status"});
   const title = element("input", {type:"text", maxLength:90});
   const mainFields = element("div", {className:"workspace-fields"});
   const moreFields = element("div", {className:"workspace-fields"});
-  const sample = button("6 с со звуком", () => requestSample());
+  const sample = button("Посмотреть 10 секунд", () => requestSample(false));
+  const full = button("Просмотреть весь клип", () => requestSample(true));
   const seek = element("input", {type:"range", min:0, max:100, value:0});
   seek.setAttribute("aria-label", "Перемотка");
   const scope = element("select", {}, [new Option("Текущему клипу","clip"), new Option("Всем выбранным клипам","selected")]);
@@ -292,66 +305,147 @@ function studioEditor(clip, presets) {
     styleFields();
   }
 
-  function setVideo(url, from = null, until = null) {
-    if (video.getAttribute("src") === url) return;
-    rangeStart = from;
-    rangeEnd = until;
-    if (from === null) video.removeAttribute("poster");
-    else video.poster = studioThumb(clip.id);
-    video.src = url;
+  function sourceTime(outputTime) {
+    const ad = config?.ad_at;
+    const inserted = duration() - (rangeEnd-rangeStart);
+    if (ad == null) return outputTime;
+    return outputTime < ad ? outputTime : Math.max(ad-1/30,outputTime-inserted);
   }
 
-  function savedVideo() {
-    const latest = studioExport(current);
-    if (current.preview_current && current.preview_key && !active.has(state.job.status)) {
-      setVideo("/api" + route("/media/" + current.id + "/preview?v=" + current.preview_key));
-    } else if (latest) {
-      setVideo("/api" + route("/exports/" + encodeURIComponent(latest.file)));
-    } else {
-      setVideo("/api" + route("/source") + "#t=" + current.start + "," + current.end, current.start, current.end);
+  function previewClock() {
+    const offset = playingDraft ? video.currentTime-rangeStart : video.currentTime+sampleStart;
+    if (!playingDraft || config?.ad_at == null || offset < config.ad_at) return offset;
+    return offset+duration()-(rangeEnd-rangeStart);
+  }
+
+  function paint() {
+    if (!playingDraft || !values) return;
+    const seconds = Math.max(0, sourceTime(duration() * point / 100));
+    studioLiveCanvas(canvas, video, config, values, title.value, seconds);
+  }
+
+  function positionControl() {
+    seek.value = point;
+    clock.textContent = formatTime(duration()*point/100) + " / " + formatTime(duration());
+  }
+
+  function seekTo(next, confirmFrame = true) {
+    point = studioClamp(next,0,100);
+    positionControl();
+    const offset = duration()*point/100;
+    if (!playingDraft && (offset < sampleStart || offset > sampleStart+video.duration)) showSource();
+    if (video.readyState >= 1) {
+      video.currentTime = playingDraft
+        ? Math.min(rangeEnd-1/30,rangeStart+sourceTime(offset))
+        : Math.min(video.duration,offset-sampleStart);
     }
+    if (confirmFrame && video.paused && playingDraft) schedule();
+  }
+
+  function showSource() {
+    playingDraft = true;
+    canvas.hidden = false;
     image.hidden = true;
+    const url = "/api" + route("/source") + "#t=" + rangeStart + "," + rangeEnd;
+    if (video.getAttribute("src") !== url) video.src = url;
+    audioNote.textContent = config?.voice ? "Исходный звук · русский дубляж в видеопредпросмотре"
+      : "Исходный звук · русский дубляж ещё не подготовлен";
+    if (sampleUrl) URL.revokeObjectURL(sampleUrl);
+    sampleUrl = null;
   }
 
-  function schedule(delay = 320) {
+  function schedule(delay = 260) {
     clearTimeout(timer);
-    request?.abort();
-    timer = setTimeout(() => renderDraft(false), delay);
+    if (sampleRequest) {
+      sampleRequest.abort();
+      sampleRequest = null;
+      sample.disabled = full.disabled = false;
+    }
+    if (!playingDraft) { showSource(); seekTo(point,false); }
+    image.hidden = true;
+    generation++;
+    paint();
+    if (!video.paused) return;
+    status.textContent = "Обновляю контрольный кадр…";
+    queued = false;
+    timer = setTimeout(() => { queued = true; renderFrame(); }, delay);
   }
 
-  async function renderDraft(withSound) {
-    if (!video.isConnected || workspace.tab !== "editor") return;
-    request?.abort();
-    request = new AbortController();
-    const signal = request.signal;
-    status.textContent = withSound ? "Готовлю фрагмент со звуком…" : "Обновляю кадр…";
+  async function renderFrame() {
+    if (frameBusy || !queued || !video.isConnected || workspace.tab !== "editor") return;
+    queued = false;
+    frameBusy = true;
+    const wanted = generation;
+    const capturedPoint = point;
     try {
-      const response = await api(route("/appearance/" + clip.id + (withSound ? "/sample" : "/frame")), {
-        method:"POST", signal, json:{appearance:values, title:title.value, position:point}});
+      const response = await api(route("/appearance/" + clip.id + "/frame"), {
+        method:"POST", signal:lifetime.signal, json:{appearance:values, title:title.value, position:capturedPoint}});
+      const blob = await response.blob();
+      if (wanted !== generation || lifetime.signal.aborted) return;
+      const url = URL.createObjectURL(blob);
+      const decoded = new Image();
+      decoded.src = url;
+      try {
+        await decoded.decode();
+      } catch (error) {
+        URL.revokeObjectURL(url);
+        throw error;
+      }
+      if (wanted !== generation || lifetime.signal.aborted) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      if (frameUrl) URL.revokeObjectURL(frameUrl);
+      frameUrl = url;
+      image.src = frameUrl;
+      image.hidden = !video.paused || !playingDraft || workspace.tab !== "editor";
+      status.textContent = "Контрольный кадр · " + Math.round(capturedPoint) + "%";
+    } catch (error) {
+      if (wanted === generation && !lifetime.signal.aborted) {
+        image.hidden = true;
+        status.textContent = "Точный кадр недоступен. Черновик остаётся видимым.";
+      }
+    } finally {
+      frameBusy = false;
+      if (queued) renderFrame();
+    }
+  }
+
+  async function requestSample(whole) {
+    clearTimeout(timer);
+    generation++;
+    queued = false;
+    sampleRequest?.abort();
+    sampleRequest = new AbortController();
+    const signal = sampleRequest.signal;
+    sample.disabled = full.disabled = true;
+    status.textContent = whole ? "Готовлю видеопредпросмотр…" : "Готовлю 10 секунд вокруг указателя…";
+    const requestedPoint = point;
+    try {
+      const response = await api(route("/appearance/" + clip.id + "/sample"), {
+        method:"POST", signal, json:{appearance:values, title:title.value, position:point, sample_length:10,full:whole}});
       const blob = await response.blob();
       if (signal.aborted || !video.isConnected) return;
-      if (withSound) {
-        if (sampleUrl) URL.revokeObjectURL(sampleUrl);
-        sampleUrl = URL.createObjectURL(blob);
-        setVideo(sampleUrl);
-        image.hidden = true;
-        video.play().catch(() => {});
-      } else {
-        if (frameUrl) URL.revokeObjectURL(frameUrl);
-        frameUrl = URL.createObjectURL(blob);
-        image.src = frameUrl;
-        video.pause();
-        image.hidden = false;
-      }
-      status.textContent = withSound ? "Черновой фрагмент со звуком" : "Контрольный кадр · " + point + "%";
+      sampleStart = Number(response.headers.get("X-Studio-Start")) || 0;
+      const audio = response.headers.get("X-Studio-Audio");
+      if (sampleUrl) URL.revokeObjectURL(sampleUrl);
+      sampleUrl = URL.createObjectURL(blob);
+      playingDraft = false;
+      canvas.hidden = image.hidden = true;
+      video.src = sampleUrl;
+      if (whole) video.addEventListener("loadedmetadata", () => seekTo(requestedPoint,false), {once:true});
+      audioNote.textContent = {dub:"Проверенный русский дубляж",source:"Исходный звук · русский дубляж ещё не подготовлен",
+        silent:"В исходнике нет звука"}[audio] || "Звук предпросмотра";
+      status.textContent = whole ? "Видеопредпросмотр" : "Черновой фрагмент со звуком";
+      video.play().catch(() => {});
     } catch (error) {
       if (!signal.aborted) status.textContent = error.message;
+    } finally {
+      if (!signal.aborted) {
+        sampleRequest = null;
+        sample.disabled = full.disabled = false;
+      }
     }
-  }
-
-  function requestSample() {
-    clearTimeout(timer);
-    return renderDraft(true);
   }
 
   function styleFields() {
@@ -391,7 +485,8 @@ function studioEditor(clip, presets) {
   async function updateStyle(payload, rebuild = false) {
     return perform(async () => {
       clearTimeout(timer);
-      request?.abort();
+      generation++;
+      queued = false;
       await json(route("/appearance"), {method:"PUT", json:payload});
       if (rebuild) {
         await studioAction("rebuild", {restyle_clip:payload.scope === "selected" ? null : clip.id});
@@ -422,8 +517,6 @@ function studioEditor(clip, presets) {
     current = updated;
     if (dirtyBefore && !wasDirty) resetValues();
     const busy = active.has(state.job.status);
-    sample.disabled = !current.restyle_ready || busy;
-    sample.title = sample.disabled ? "Нужны подготовленные дорожки" : "";
     save.disabled = busy;
     build.disabled = busy || (scope.value === "selected"
       ? !state.job.clips.some(c => c.selected && c.restyle_ready) : !current.selected || !current.restyle_ready);
@@ -431,7 +524,6 @@ function studioEditor(clip, presets) {
     restore.disabled = busy || !current.previous_style;
     inherit.disabled = busy;
     personal.disabled = busy;
-    if (!busy && !wasDirty && !sampleUrl && image.hidden) savedVideo();
   }
 
   preset.addEventListener("change", () => {
@@ -442,29 +534,50 @@ function studioEditor(clip, presets) {
   });
   title.addEventListener("input", () => schedule());
   scope.addEventListener("change", () => refresh(current));
-  seek.addEventListener("input", () => {
-    if (!Number.isFinite(video.duration)) return;
-    if (rangeStart != null) video.currentTime = rangeStart + (rangeEnd-rangeStart)*seek.value/100;
-    else video.currentTime = video.duration*seek.value/100;
+  seek.addEventListener("input", () => seekTo(Number(seek.value)));
+  video.addEventListener("loadedmetadata", () => { if (playingDraft) seekTo(point,false); });
+  video.addEventListener("loadeddata", paint);
+  video.addEventListener("seeked", paint);
+  video.addEventListener("play", () => {
+    clearTimeout(timer);
+    queued = false;
+    generation++;
     image.hidden = true;
+    play.textContent = "Пауза";
+    function animate() {
+      if (video.paused) return;
+      if (playingDraft && video.currentTime >= rangeEnd-1/30) {
+        video.pause();
+        return;
+      }
+      point = studioClamp(100*previewClock()/duration(),0,100);
+      positionControl();
+      paint();
+      drawing = requestAnimationFrame(animate);
+    }
+    drawing = requestAnimationFrame(animate);
   });
-  video.addEventListener("timeupdate", () => {
-    if (rangeEnd != null && video.currentTime >= rangeEnd) video.pause();
-    const start = rangeStart ?? 0;
-    const span = (rangeEnd ?? video.duration)-start;
-    if (span > 0) seek.value = Math.max(0, Math.min(100, (video.currentTime-start)/span*100));
+  video.addEventListener("pause", () => {
+    cancelAnimationFrame(drawing);
+    play.textContent = "Воспроизвести";
+    if (playingDraft) schedule();
   });
-  $("workspace-stage").append(element("div", {className:"workspace-player"}, [video,image]),
-    seek, element("div", {className:"workspace-frame-actions"}, [
-      ...[0,25,50,75,100].map(value => button(value+"%", () => { point=value; schedule(0); })),
-      button("Видео", () => {
-        clearTimeout(timer);
-        request?.abort();
-        savedVideo();
-        if (sampleUrl) URL.revokeObjectURL(sampleUrl);
-        sampleUrl = null;
-      }), sample,
-    ]), status);
+  const stage = $("workspace-stage");
+  stage.append(element("div", {className:"workspace-player"}, [video,canvas,image]),
+    seek, element("div",{className:"workspace-transport"},[play,clock,volume]),
+    element("div", {className:"workspace-frame-actions"}, [
+      ...[0,25,50,75,100].map(value => button(value+"%", () => { seekTo(value,false); schedule(0); })),
+      button("Исходное видео", () => { showSource(); seekTo(point,false); status.textContent = "Визуальный черновик"; }),
+      sample, full,
+    ]), audioNote, status);
+  json(route("/appearance/" + clip.id + "/draft"), {signal:lifetime.signal}).then(data => {
+    if (lifetime.signal.aborted) return;
+    config = data;
+    if (playingDraft) showSource();
+    positionControl();
+    paint();
+  }).catch(error => { if (!lifetime.signal.aborted) status.textContent = error.message; });
+  document.fonts?.ready.then(() => { if (!lifetime.signal.aborted) paint(); });
   $("workspace-style").append(field("Пресет оформления",preset), field("Текст заголовка",title),
     mainFields, field("Применить к",scope), element("div", {className:"workspace-save"}, [save,build,cancel]), settings,
     element("details", {className:"workspace-more"}, [element("summary", {textContent:"Сброс и свои пресеты"}),
@@ -480,15 +593,18 @@ function studioEditor(clip, presets) {
       schedule();
     }
   }
-  savedVideo();
+  showSource();
+  positionControl();
   refresh(clip);
   return {clipId:clip.id, refresh, dispose() {
     const dirty = original !== JSON.stringify([values, title.value]);
     workspace.drafts.set(draftKey, {original, values:dirty ? values : null, title:title.value,
-      preset:preset.value, advanced:settings.open, scope:scope.value});
-    clearTimeout(timer);
-    request?.abort();
+      preset:preset.value, advanced:settings.open, scope:scope.value, point});
+    lifetime.abort();
+    sampleRequest?.abort();
     video.pause();
+    clearTimeout(timer);
+    cancelAnimationFrame(drawing);
     if (frameUrl) URL.revokeObjectURL(frameUrl);
     if (sampleUrl) URL.revokeObjectURL(sampleUrl);
   }};

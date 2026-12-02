@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from hashlib import sha256
@@ -36,7 +38,7 @@ from .story_analysis import MAX_STORY_SECONDS, library_from_trace
 from . import twitch_editor as editor
 from . import twitch_media as media
 from .twitch_workflow import BUSY, CLIP_ID, Jobs, ROOT
-from .studio_appearance import Appearance, PRESETS, effective
+from .studio_appearance import Appearance, FONT_FILES, FONT_ROOT, PRESETS, SAFE_AREAS, effective
 
 STATIC = ROOT / "web_twitch"
 FILENAME = {
@@ -154,7 +156,9 @@ class SelectionEdit(BaseModel):
 class AppearanceFrame(BaseModel):
     appearance: Appearance
     title: str | None = Field(None, max_length=90)
-    position: Literal[0, 25, 50, 75, 100] = 0
+    position: FiniteFloat = Field(0, ge=0, le=100)
+    sample_length: FiniteFloat = Field(6, ge=1, le=10)
+    full: bool = False
 
 
 class SavedAppearance(BaseModel):
@@ -333,7 +337,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     profile = pref.Preferences(pref.profile_path(manager.root))
     live = LiveSessions(manager)
     token = secrets.token_urlsafe(24)
-    frame_slots = BoundedSemaphore(2)
+    frame_slots = asyncio.Semaphore(1)
+    sample_slots = asyncio.Semaphore(1)
+    frame_cache = OrderedDict()
     thumbnail_slots = BoundedSemaphore(2)
     preset_file = manager.root / "appearance-presets.json"
 
@@ -1281,71 +1287,110 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             clip["selected"] = options.selected
             return job.update(clips=state["clips"])
 
-    @app.post("/api/jobs/{job_id}/appearance/{clip_id}/frame", dependencies=write)
-    def appearance_frame(job_id: str, clip_id: str, options: AppearanceFrame):
-        job = manager.get(job_id)
-        state = job.read()
-        clip = next((c for c in state["clips"] if c["id"] == clip_id), None)
-        if clip is None or not CLIP_ID.fullmatch(clip_id):
-            raise HTTPException(404)
-        if not state.get("source_info") or not state.get("source") or not job.source.is_file():
-            raise media.EditError("Исходное видео недоступно.")
-        captions, title_enabled = layers(state.get("overlay_mode", "subtitles_only"))
-        cached = job.prepared_media(state, clip) if state.get("source") else None
-        prepared = cached[0] if cached else {}
-        timed = job.prepared_caption_words(clip, prepared) if captions and prepared else []
-        draft_title = options.title if options.title is not None else (clip.get("overlay_title") or {}).get("text", "")
-        ad, info = job._ad(state, clip)
-        duration = (media.frames(clip["end"]-clip["start"]) + (media.frames(info.duration) if info else 0))/media.FPS
-        if not frame_slots.acquire(blocking=False):
-            raise HTTPException(429, "Кадр уже обновляется. Повторите через секунду.")
-        try:
-            with TemporaryDirectory(dir=job.folder, prefix="appearance-") as directory:
-                work = Path(directory)
-                frame = work/"frame.png"
-                media.render(job.source, clip, state["source_info"]["audio"], work, frame, preview=True,
-                             ad=ad, ad_info=info, cues=prepared.get("cues", []) if captions else [],
-                             title=clean_title(draft_title) if title_enabled else "",
-                             preserve_frame=state.get("overlay_mode") == "title_only",
-                             appearance=options.appearance.model_dump(), timed_words=timed,
-                             frame_at=duration*options.position/100)
-                return Response(frame.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
-        finally:
-            frame_slots.release()
-
-    @app.post("/api/jobs/{job_id}/appearance/{clip_id}/sample", dependencies=write)
-    def appearance_sample(job_id: str, clip_id: str, options: AppearanceFrame):
+    def draft_inputs(job_id, clip_id, title, appearance):
         job = manager.get(job_id)
         state = job.read()
         clip = next((c for c in state["clips"] if c["id"] == clip_id and CLIP_ID.fullmatch(clip_id)), None)
-        if clip is None or not state.get("source") or not job.source.is_file():
+        if clip is None:
             raise HTTPException(404)
+        if not state.get("source_info") or not state.get("source") or not job.source.is_file():
+            raise media.EditError("Исходное видео недоступно.")
+        mode = state.get("overlay_mode", "subtitles_only")
+        captions, title_enabled = layers(mode)
         ready = job.prepared_media(state, clip)
-        if not ready:
-            raise media.EditError("Сначала подготовьте звук для этого клипа.")
-        if not frame_slots.acquire(blocking=False):
-            raise HTTPException(429, "Предпросмотр уже обновляется.")
-        folder = TemporaryDirectory(dir=job.folder, prefix="style-sample-")
-        try:
-            work = Path(folder.name)
-            prepared, voice = ready
-            target = work / "sample.mp4"
-            captions, title_enabled = layers(state.get("overlay_mode", "subtitles_only"))
-            title = options.title if options.title is not None else (clip.get("overlay_title") or {}).get("text", "")
-            ad, info = job._ad(state, clip)
-            media.render(job.source, clip, state["source_info"]["audio"], work, target, preview=True,
-                         ad=ad, ad_info=info, voice=voice, dialogue=prepared.get("dialogue"),
-                         cues=prepared.get("cues", []) if captions else [], title=clean_title(title) if title_enabled else "",
-                         preserve_frame=state.get("overlay_mode") == "title_only",
-                         appearance=options.appearance.model_dump(), timed_words=job.prepared_caption_words(clip, prepared)
-                         if captions else [], sample_seconds=6)
-            return FileResponse(target, media_type="video/mp4", background=BackgroundTask(folder.cleanup),
-                                headers={"Cache-Control": "no-store"})
-        except BaseException:
-            folder.cleanup()
-            raise
-        finally:
-            frame_slots.release()
+        prepared, voice = ready if ready and not clip.get("dub_gaps") else ({}, None)
+        ad, info = job._ad(state, clip)
+        total = media.frames(clip["end"] - clip["start"])
+        duration = (total + (media.frames(info.duration) if info else 0)) / media.FPS
+        text = title if title is not None else (clip.get("overlay_title") or {}).get("text", "")
+        config = dict(ad=ad, ad_info=info, cues=prepared.get("cues", []) if captions else [],
+                      title=clean_title(text) if title_enabled else "", preserve_frame=mode == "title_only",
+                      appearance=appearance, timed_words=job.prepared_caption_words(clip, prepared)
+                      if captions and prepared else [])
+        return job, state, clip, config, duration, prepared, voice
+
+    @app.get("/api/appearance/fonts/{family}")
+    def appearance_font(family: str):
+        name = FONT_FILES.get(family)
+        if not name or not (FONT_ROOT / name).is_file():
+            raise HTTPException(404)
+        return FileResponse(FONT_ROOT / name, media_type="font/ttf", headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.get("/api/jobs/{job_id}/appearance/{clip_id}/draft")
+    def appearance_draft(job_id: str, clip_id: str):
+        job, state, clip, config, duration, prepared, voice = draft_inputs(job_id, clip_id, None, None)
+        total = media.frames(clip["end"] - clip["start"])
+        source = media.probe(job.source)
+        camera = [[lo / media.FPS, hi / media.FPS, box] for lo, hi, box in media.camera_layout(clip, total) if box]
+        return dict(size=[source.width, source.height], cameras=camera, safe_areas=SAFE_AREAS,
+                    duration=duration, ad_at=clip.get("ad_at") if config["ad"] else None,
+                    voice=bool(voice), overlay_mode=state.get("overlay_mode", "subtitles_only"),
+                    captions=config["timed_words"], cues=config["cues"],
+                    lead=(clip.get("visual_lead_frames", 0) / media.FPS
+                          if clip.get("visual_lead_start") == clip["start"] else 0))
+
+    @app.post("/api/jobs/{job_id}/appearance/{clip_id}/frame", dependencies=write)
+    async def appearance_frame(job_id: str, clip_id: str, options: AppearanceFrame, request: Request):
+        def frame_input():
+            args = draft_inputs(job_id, clip_id, options.title, options.appearance.model_dump())
+            job, state, clip, config, duration, prepared, _ = args
+            source_stat = job.source.stat()
+            ad_stat = config["ad"].stat() if config["ad"] else None
+            at = min(media.frames(duration) - 1, media.frames(duration * options.position / 100))
+            key = repr((job_id, clip, config["appearance"], config["title"], config["preserve_frame"],
+                        source_stat.st_mtime_ns, source_stat.st_size, prepared.get("key"),
+                        state.get("overlay_mode"), (ad_stat.st_mtime_ns, ad_stat.st_size) if ad_stat else None, at))
+            return args, at, sha256(key.encode()).digest()
+
+        def make_frame():
+            job, state, clip, config, *_ = args
+            with TemporaryDirectory(dir=job.folder, prefix="appearance-") as directory:
+                work = Path(directory)
+                frame = work / "frame.png"
+                media.render(job.source, clip, state["source_info"]["audio"], work, frame,
+                             preview=True, frame_at=at / media.FPS, **config)
+                return frame.read_bytes()
+
+        args, at, key = await run_in_threadpool(frame_input)
+        async with frame_slots:
+            if await request.is_disconnected():
+                return Response(status_code=204)
+            if key not in frame_cache:
+                image = await run_in_threadpool(make_frame)
+                frame_cache[key] = image
+                if len(frame_cache) > 16:
+                    frame_cache.popitem(last=False)
+            image = frame_cache[key]
+            frame_cache.move_to_end(key)
+        return Response(image, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/jobs/{job_id}/appearance/{clip_id}/sample", dependencies=write)
+    async def appearance_sample(job_id: str, clip_id: str, options: AppearanceFrame, request: Request):
+        def make_sample():
+            job, state, clip, config, duration, prepared, voice = draft_inputs(
+                job_id, clip_id, options.title, options.appearance.model_dump())
+            start = 0 if options.full else max(0, min(duration - options.sample_length,
+                                                      duration * options.position / 100 - options.sample_length / 2))
+            start = media.frames(start) / media.FPS
+            folder = TemporaryDirectory(dir=job.folder, prefix="style-sample-")
+            try:
+                work = Path(folder.name)
+                target = work / "sample.mp4"
+                media.render(job.source, clip, state["source_info"]["audio"], work, target, preview=True,
+                             voice=voice, dialogue=prepared.get("dialogue"),
+                             sample_seconds=None if options.full else options.sample_length, sample_start=start, **config)
+                audio = "dub" if voice else "source" if state["source_info"]["audio"] else "silent"
+                return FileResponse(target, media_type="video/mp4", background=BackgroundTask(folder.cleanup),
+                                    headers={"Cache-Control": "no-store", "X-Studio-Audio": audio,
+                                             "X-Studio-Start": str(start)})
+            except BaseException:
+                folder.cleanup()
+                raise
+
+        async with sample_slots:
+            if await request.is_disconnected():
+                return Response(status_code=204)
+            return await run_in_threadpool(make_sample)
 
     @app.get("/api/jobs/{job_id}/source.jpg")
     def source_image(job_id: str):

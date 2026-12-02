@@ -708,7 +708,7 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
            *, voice: Path | None = None, cues: list[dict] | None = None, ad: Path | None = None,
            ad_info: Media | None = None, preview: bool = False, title="", title_settings=None, preserve_frame=False,
            appearance=None, timed_words=(), frame_at=None, dialogue=None, overlay_qa=None, sample_seconds=None,
-           audio_copy: Path | None = None) -> float:
+           audio_copy: Path | None = None, sample_start: float = 0) -> float:
     work.mkdir(parents=True, exist_ok=True)
     size = (540, 960) if preview else (1080, 1920)
     width, height = size
@@ -840,11 +840,24 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         return duration
     tmp = target.with_name(target.stem + ".partial.mp4")
     target.parent.mkdir(parents=True, exist_ok=True)
-    limit = [] if sample_seconds is None else ["-t", str(min(duration, sample_seconds))]
-    if limit:
-        duration = min(duration, sample_seconds)
+    limit = []
+    if sample_seconds is not None:
+        # Trim after composition, overlays and audio mix so the sample uses
+        # the exact output clock, including any inserted advertising.
+        begin = min(total+ad_frames-1, max(0, frames(sample_start)))
+        count = min(total+ad_frames-begin, max(1, frames(sample_seconds)))
+        graph.extend([
+            f"[{v}]trim=start_frame={begin}:end_frame={begin+count},setpts=PTS-STARTPTS[samplevideo]",
+            f"[outaudio]atrim=start_sample={begin*SAMPLES_PER_FRAME}:"
+            f"end_sample={(begin+count)*SAMPLES_PER_FRAME},asetpts=PTS-STARTPTS[sampleaudio]",
+        ])
+        v, a = "samplevideo", "sampleaudio"
+        duration = count / FPS
+        limit = ["-t", str(duration)]
+    else:
+        a = "outaudio"
     audio_options = (["-map", "1:a:0", "-c:a", "copy"] if audio_copy else
-                    ["-map", "[outaudio]", "-c:a", "aac", "-b:a", "160k", "-ar", str(RATE), "-ac", "2"])
+                    ["-map", f"[{a}]", "-c:a", "aac", "-b:a", "160k", "-ar", str(RATE), "-ac", "2"])
     try:
         # The graph already limits both streams. An output frame quota can end
         # encoding while the audio encoder still has speech to consume.

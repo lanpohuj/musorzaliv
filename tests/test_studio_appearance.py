@@ -103,6 +103,45 @@ class StudioAppearanceTests(unittest.TestCase):
             media.write_ass(path, [], title="СКРЫТО", duration=5, appearance=style)
             self.assertNotIn("Dialogue:", path.read_text())
 
+    def test_visual_draft_works_before_audio_preparation(self):
+        from pipeline.studio_appearance import PRESETS
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from pipeline import twitch_editor as editor
+        from pipeline.twitch_web import create_app
+        from pipeline.twitch_workflow import Jobs
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            jobs = Jobs(root/"jobs", root/"exports")
+            job = jobs.create("", "Visual draft", overlay_mode="title_only", dubbing=True)
+            source = job.folder/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=4",
+                         "-f", "lavfi", "-i", "sine=frequency=620:duration=4", "-c:v", "libx264", str(source))
+            clip = dict(id="c"*20, start=1, end=4, selected=True, camera_mode="off", turns=[], title="Сюжет")
+            job.update(status="review", source=source.name, source_info={"audio":True,"duration":4}, clips=[clip])
+            with (patch.object(editor, "create_editor", side_effect=AssertionError("River called")),
+                  patch.object(editor, "FishVoices", side_effect=AssertionError("Fish called")),
+                  patch.object(editor, "LocalSpeech", side_effect=AssertionError("Whisper called"))):
+                api = TestClient(create_app(jobs), base_url="http://localhost")
+                headers = {"x-twitch-token":api.get("/api/status").json()["token"]}
+                base = f"/api/jobs/{job.id}/appearance/{clip['id']}"
+                payload = dict(appearance=PRESETS["Clean White"], title="Мой титр", position=68.3)
+                for _ in range(2):
+                    frame = api.post(base+"/frame", headers=headers, json=payload)
+                    self.assertEqual(frame.status_code, 200, frame.text[:300] if frame.status_code != 200 else "")
+                    self.assertEqual(frame.headers["content-type"], "image/png")
+                sample = api.post(base+"/sample", headers=headers,
+                                  json={**payload, "sample_length":1, "position":70})
+                self.assertEqual(sample.status_code, 200, sample.text[:300] if sample.status_code != 200 else "")
+                self.assertEqual(sample.headers["x-studio-audio"], "source")
+                self.assertAlmostEqual(float(sample.headers["x-studio-start"]), 1.6, places=2)
+                path = root/"sample.mp4"
+                path.write_bytes(sample.content)
+                info = media.probe(path)
+                self.assertEqual((info.width, info.height, info.audio_codec), (540, 960, "aac"))
+                self.assertAlmostEqual(info.duration, 1, places=1)
+                self.assertFalse(job.read()["clips"][0].get("preview_key"))
+
     def test_prepared_metadata_migrates_and_http_changes_render_without_providers(self):
         from unittest.mock import patch
         from fastapi.testclient import TestClient
