@@ -17,20 +17,22 @@ from pipeline.speech_integrity import source_hash
 from pipeline.twitch_workflow import CLIP_ID, JOB_ID, Jobs
 
 
-def replace_pcm(original, take, target, begin, end):
+def replace_pcm(original, take, target, begin, end, *, lead_seconds=0):
     with wave.open(str(original), "rb") as old, wave.open(str(take), "rb") as new:
         if (old.getframerate(),old.getnchannels(),old.getsampwidth()) != (media.RATE,1,2) or (
                 new.getframerate(),new.getnchannels(),new.getsampwidth()) != (media.RATE,1,2):
             raise media.EditError("Ожидается моно PCM 48 кГц, 16 бит.")
         start = round(begin * media.RATE)
         length = round(end * media.RATE)-start
-        if not 0 <= start < start+length <= old.getnframes() or not 0 < new.getnframes() <= length:
+        lead = round(lead_seconds*media.RATE)
+        if not 0 <= start < start+length <= old.getnframes() or not 0 <= lead <= length-new.getnframes() or not new.getnframes():
             raise media.EditError("Новая реплика не помещается в предыдущий звуковой интервал.")
         with wave.open(str(target), "wb") as result:
             result.setparams(old.getparams())
             result.writeframes(old.readframes(start))
+            result.writeframes(bytes(2*lead))
             result.writeframes(new.readframes(new.getnframes()))
-            result.writeframes(bytes(2*(length-new.getnframes())))
+            result.writeframes(bytes(2*(length-lead-new.getnframes())))
             old.setpos(start+length)
             result.writeframes(old.readframes(old.getnframes()-start-length))
 
@@ -70,29 +72,41 @@ def candidate(job, clip_id, turn_id, wav, russian, voice_id):
                                     "english","emotion","source_span") if key in old}
     line.update(russian=russian,full_russian_translation=old.get("full_russian_translation",old["russian"]))
     caption_enabled = layers(prepared["overlay_mode"])[0]
-    # Verify exact word boundaries even if the project opted out of display captions.
-    take, updated, cues = editor.dub_turn(line,voice_id,take_work,AuditionTake(),None,job.local_speech)
+    # Match the normal verification policy for the saved overlay mode. Both
+    # paths retain the recognized word anchors for later visual editing.
+    take, updated, cues = editor.dub_turn(line,voice_id,take_work,AuditionTake(),None,job.local_speech,
+                                         build_captions=caption_enabled)
     shift = old["output_slot_start"]-old["start"]
     first,last = updated["heard_words"][0],updated["heard_words"][-1]
-    updated.update(output_slot_start=old["output_slot_start"],output_audio_end=updated["end"]+shift,
+    after = [*before[:i],updated,*before[i+1:]]
+    dialogue = dict(prepared["dialogue"])
+    previous_gaps = dub_timing.uncovered_speech(dialogue["source_speech"],before)
+    gaps = dub_timing.uncovered_speech(dialogue["source_speech"],after)
+    lead = 0.
+    if any(gap not in previous_gaps for gap in gaps):
+        old_tail = old["start"]+old["heard_words"][-1]["end"]
+        new_tail = updated["start"]+last["end"]
+        available = max(0., old["end"]-updated["end"]-1/media.RATE)
+        lead = min(available,max(0.,old_tail-new_tail))
+        updated.update(start=updated["start"]+lead,end=updated["end"]+lead)
+        cues = [dict(cue,start=cue["start"]+lead,end=cue["end"]+lead) for cue in cues]
+        gaps = dub_timing.uncovered_speech(dialogue["source_speech"],after)
+    if any(gap not in previous_gaps for gap in gaps):
+        raise media.EditError("После замены появился разрыв в дубляже.")
+    dialogue["audition_gaps"] = gaps
+    updated.update(output_slot_start=updated["start"]+shift,output_audio_end=updated["end"]+shift,
                    output_speech_start=updated["start"]+shift+first["start"],
                    output_speech_end=updated["start"]+shift+last["end"],
                    output_captions=[dict(cue,start=cue["start"]+shift,end=cue["end"]+shift)
                                     for cue in cues] if caption_enabled else [],
                    coverage_status="human_verified",timing_status="ready")
-    after = [*before[:i],updated,*before[i+1:]]
     audio = work / f"voice-{revision}.wav"
     temporary = audio.with_suffix(".partial.wav")
     try:
-        replace_pcm(voice,take,temporary,old["start"],old["end"])
+        replace_pcm(voice,take,temporary,old["start"],old["end"],lead_seconds=lead)
         temporary.replace(audio)
     finally:
         temporary.unlink(missing_ok=True)
-    dialogue = dict(prepared["dialogue"])
-    previous_gaps = dub_timing.uncovered_speech(dialogue["source_speech"],before)
-    dialogue["audition_gaps"] = dub_timing.uncovered_speech(dialogue["source_speech"],after)
-    if any(gap not in previous_gaps for gap in dialogue["audition_gaps"]):
-        raise media.EditError("После замены появился разрыв в дубляже.")
     all_cues = [cue for cue in prepared["cues"] if
                 cue["end"] <= old["start"] or old["end"] <= cue["start"]]
     if caption_enabled:

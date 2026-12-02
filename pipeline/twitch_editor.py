@@ -1352,7 +1352,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     from . import narration
     from .speech_integrity import FISH_GLOSSARY_VERSION, russian_fish_text
     original = turn["russian"]
-    text = russian_fish_text(original) if russian_pronunciation or narration_style else original
+    text = (russian_fish_text(original,contextual=bool(narration_style))
+            if russian_pronunciation or narration_style else original)
     tone = narration.delivery(turn,narration_style,fish.model,nearby=nearby) if narration_style else turn["emotion"]
     # An identical request can still take the original raw cache path.
     legacy_text = russian_fish_text(original) if russian_pronunciation else original

@@ -68,7 +68,7 @@ FISH_GLOSSARY_VERSION = "ru-gaming-v2"
 FISH_CONTEXTUAL_PRONUNCIATIONS = {
     "Fister Growler": {
         "spoken": "Фистер Граулер", "language": "ru", "context": "vehicle name in BWUjs-FxGIU",
-        "evidence": "source audio and existing Fish/Whisper comparison; listening pending",
+        "evidence": "BWUjs-FxGIU Fish A/B approved by the listener",
     },
 }
 FISH_TERM = re.compile(r"\b(?:" + "|".join(map(re.escape, FISH_PRONUNCIATIONS)) + r")\b", re.I)

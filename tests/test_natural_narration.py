@@ -59,6 +59,10 @@ class NaturalNarrationTests(unittest.TestCase):
             with wave.open(str(result),"rb") as audio:
                 self.assertEqual(audio.readframes(480),b"\x01\x00"*96+b"\x02\x00"*95+
                                  bytes(2*97)+b"\x01\x00"*192)
+            replace_pcm(old,new,result,.002,.006,lead_seconds=.001)
+            with wave.open(str(result),"rb") as audio:
+                self.assertEqual(audio.readframes(480),b"\x01\x00"*96+bytes(2*48)+b"\x02\x00"*95+
+                                 bytes(2*49)+b"\x01\x00"*192)
 
     def test_changed_direction_misses_raw_cache_and_unchanged_requests_reuse_it(self):
         with TemporaryDirectory() as directory:
