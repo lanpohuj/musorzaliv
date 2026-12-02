@@ -20,6 +20,19 @@ try {
   const field = page.getByRole("textbox",{name:"Текст заголовка"});
   const pixels = () => canvas.evaluate(c => c.toDataURL());
   const before = await pixels();
+  // Reproduce a transient WebKit canvas draw error after the renderer clears its surface.
+  await page.evaluate(() => {
+    const draw = CanvasRenderingContext2D.prototype.drawImage;
+    CanvasRenderingContext2D.prototype.drawImage = function(source, ...args) {
+      if (source instanceof HTMLVideoElement) throw new DOMException("Frame temporarily unavailable","InvalidStateError");
+      return draw.call(this,source,...args);
+    };
+    window.restoreDraw = () => { CanvasRenderingContext2D.prototype.drawImage = draw; };
+  });
+  await field.fill("ПРОВЕРКА СОХРАНЁННОГО КАДРА");
+  assert.ok((await pixels()) === before,"A failed video draw must leave the previously composed pixels intact");
+  await page.evaluate(() => window.restoreDraw());
+
   let releaseFrame;
   const hold = new Promise(resolve => { releaseFrame = resolve; });
   const startFrame = page.waitForRequest(r => r.url().endsWith("/frame"));

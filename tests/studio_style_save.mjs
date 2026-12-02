@@ -48,7 +48,7 @@ try {
     await page.getByText("Макеты",{exact:true}).click();
   await button("Чистый заголовок").click();
   const bulk = changed("/appearance");
-  await button("Применить к выбранным").click();
+  await page.getByRole("button",{name:/^Применить ко всем выбранным/}).click();
   await button("Подтвердить").click();
   const bulkResponse = await bulk;
   assert.equal(bulkResponse.status(),200);

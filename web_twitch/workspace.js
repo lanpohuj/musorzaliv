@@ -309,6 +309,7 @@ function studioEditor(clip, presets) {
   video.setAttribute("aria-label", "Вертикальный предпросмотр");
   const image = element("img", {className:"studio-exact-frame", hidden:true, alt:"Кадр оформления FFmpeg"});
   const canvas = element("canvas", {width:540,height:960,className:"studio-live-canvas",ariaHidden:"true"});
+  const draftBuffer = element("canvas",{width:canvas.width,height:canvas.height});
   const safeGuide = element("div", {className:"studio-safe-guide", hidden:true});
   const handle = element("div", {className:"studio-drag-handle", hidden:true});
   const player = element("div", {className:"workspace-player"}, [video,canvas,image,safeGuide,handle]);
@@ -434,8 +435,23 @@ function studioEditor(clip, presets) {
   function paint() {
     if (!playingDraft || !values) return;
     const seconds = Math.max(0, sourceTime(duration() * point / 100));
-    boxes = studioLiveCanvas(canvas, video, config, values, title.value, seconds) || boxes;
-    placeGuides();
+    // A video frame can become temporarily unavailable between readyState
+    // and drawImage (notably while WebKit seeks). Commit only complete draws.
+    const ctx = draftBuffer.getContext("2d");
+    ctx.save();
+    try {
+      const next = studioLiveCanvas(draftBuffer, video, config, values, title.value, seconds);
+      if (!next) return false;
+      canvas.getContext("2d").drawImage(draftBuffer,0,0);
+      canvas.dataset.drawn = "true";
+      boxes = next;
+      placeGuides();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      ctx.restore();
+    }
   }
 
   function placeGuides() {
@@ -536,7 +552,8 @@ function studioEditor(clip, presets) {
     const item = $("workspace-clip-nav").querySelector('[data-editor-clip="'+clip.id+'"]');
     item?.classList.toggle("has-draft",dirty);
     const busy = active.has(state.job.status);
-    const selected = state.job.clips.some(c => c.selected);
+    const selected = state.job.clips.filter(c => c.selected).length;
+    applySelected.textContent = "Применить ко всем выбранным" + (selected ? " · " + selected : "");
     save.disabled = busy || !dirty;
     applySelected.disabled = busy || !selected;
     build.disabled = busy || dirty || current.appearance_current || !current.selected || !current.restyle_ready;
@@ -599,12 +616,11 @@ function studioEditor(clip, presets) {
       sample.disabled = full.disabled = false;
     }
     if (!playingDraft) { showSource(); seekTo(point,false); }
-    image.hidden = true;
     lastFrame.hidden = true;
     generation++;
     markDraft();
     updateGallery();
-    paint();
+    if (paint()) image.hidden = true;
     if (!video.paused) return;
     status.textContent = "Обновляю контрольный кадр…";
     queued = false;
@@ -635,14 +651,15 @@ function studioEditor(clip, presets) {
         URL.revokeObjectURL(url);
         return;
       }
-      if (frameUrl) URL.revokeObjectURL(frameUrl);
+      const previous = frameUrl;
       frameUrl = url;
       image.src = frameUrl;
+      if (previous) URL.revokeObjectURL(previous);
       image.hidden = !video.paused || !playingDraft || workspace.tab !== "editor";
       status.textContent = "Контрольный кадр · " + Math.round(capturedPoint) + "%";
     } catch (error) {
       if (wanted === generation && !lifetime.signal.aborted) {
-        image.hidden = true;
+        if (canvas.dataset.drawn !== "true" && frameUrl) image.hidden = false;
         lastFrame.hidden = !frameUrl;
         status.textContent = "Точный кадр недоступен. Черновик остаётся видимым.";
       }
@@ -807,6 +824,8 @@ function studioEditor(clip, presets) {
       if (pendingTitle !== null) title.value = pendingTitle;
       apply(result);
       markDraft();
+      if (payload.scope === "selected")
+        status.textContent = "Оформление сохранено для " + payload.clip_ids.length + " клипов.";
     });
   }
 
@@ -851,7 +870,10 @@ function studioEditor(clip, presets) {
   function paintGallery() {
     if (!playingDraft) return;
     const seconds = Math.max(0,sourceTime(duration()*point/100));
-    for (const {style,thumb} of layouts) studioLiveCanvas(thumb,video,config,style,title.value,seconds);
+    for (const {style,thumb} of layouts) {
+      try { studioLiveCanvas(thumb,video,config,style,title.value,seconds); }
+      catch { /* The next decoded source frame will populate the gallery. */ }
+    }
   }
 
   function selectPreset(name) {

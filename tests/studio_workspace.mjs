@@ -110,10 +110,10 @@ try {
 
   const titles = Object.fromEntries(data.clips.map(c => [c.id,c.overlay_title?.text]));
   await style.getByLabel("Пресет оформления",{exact:true}).selectOption("Clean White");
-  await button("Применить к выбранным").click();
+  await page.getByRole("button",{name:/^Применить ко всем выбранным/}).click();
   await button("Отмена").click();
   assert.equal((await state()).clips.find(c => c.id === clip.id).appearance.title.size,73);
-  await button("Применить к выбранным").click();
+  await page.getByRole("button",{name:/^Применить ко всем выбранным/}).click();
   await check("/appearance","PUT",() => button("Подтвердить").click());
   await page.getByText("Дизайн сохранён. Видео можно собрать.",{exact:true}).waitFor();
   data = await state();

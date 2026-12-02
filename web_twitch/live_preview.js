@@ -11,11 +11,14 @@ function studioDrawVideo(ctx, source, crop, width, height, x, y, cover) {
   const scale = (cover ? Math.max : Math.min)(width / sw, height / sh);
   const w = sw * scale, h = sh * scale;
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(x, y, width, height);
-  ctx.clip();
-  ctx.drawImage(source, sx, sy, sw, sh, x + (width - w)/2, y + (height - h)/2, w, h);
-  ctx.restore();
+  try {
+    ctx.beginPath();
+    ctx.rect(x, y, width, height);
+    ctx.clip();
+    ctx.drawImage(source, sx, sy, sw, sh, x + (width - w)/2, y + (height - h)/2, w, h);
+  } finally {
+    ctx.restore();
+  }
 }
 
 function studioWrapTitle(ctx, text, style, width) {
