@@ -111,11 +111,15 @@ function studioTechnical(clip) {
   if (clip.asr_review?.intervals?.length && !clip.scripted) return "Нужно уточнить исходную речь";
   if (!clip.scripted && clip.translation_status && clip.dub_status !== "tts_review") return "Не готов перевод";
   if (clip.dub_status === "tts_review") return "Ошибка проверки русского голоса";
+  if (clip.dub_gaps?.length) return "Озвучка требует исправления";
+  if (clip.manual_error) {
+    if (/субтитр|события речи/i.test(clip.manual_error)) return "Субтитры требуют проверки";
+    if (/ffmpeg|mp4/i.test(clip.manual_error)) return "MP4 требует проверки";
+    return state.job.studio_finalized ? "Требуется исправление" : "Нужна подготовка звука";
+  }
   if (studioExport(clip)) return "Есть сохранённый MP4";
   if (clip.audio_ready ?? clip.restyle_ready) return "Звук готов";
-  if (clip.dub_gaps?.length) return "Озвучка требует исправления";
-  if (clip.manual_error || state.job.auto_issues?.some(row => row.id === clip.id))
-    return state.job.studio_finalized ? "Нужно повторить исправление" : "Нужна подготовка звука";
+  if (state.job.auto_issues?.some(row => row.id === clip.id)) return "Требуется исправление";
   return "Не подготовлен";
 }
 
@@ -235,12 +239,11 @@ function renderWorkspace(job) {
     $("workspace-diagnostics").replaceChildren(...(details.length ? details
       : [element("p",{className:"muted",textContent:"Нет замечаний к клипам."})]));
     const actions = [];
-    const hasEdited = selected.length && selected.every(c => c.appearance);
     const edit = button("Оформить " + selected.length + " клипов",() =>
-      studioOpenClip(selected.find(c => c.id === workspace.clipId)?.id || selected[0].id),hasEdited ? "secondary" : "primary");
+      studioOpenClip(selected.find(c => c.id === workspace.clipId)?.id || selected[0].id));
     edit.disabled = !selected.length;
     actions.push(edit);
-    if (hasEdited && selected.some(c => !c.appearance_current)) {
+    if (selected.some(c => !c.appearance_current)) {
       const label = job.studio_finalized && issues.size
         ? "Автоматически исправить и продолжить"
         : "Подготовить и собрать " + selected.length + " клипов";
