@@ -177,6 +177,12 @@ def spoken_numbers(source, russian):
     russian_words = tokens(russian)
     digits = {match["number"] for match in SOURCE_NUMBER.finditer(russian)}
     digits.update(russian_spoken_integers(russian_words))
+    scale_pattern = "|".join(RUSSIAN_SCALES)
+    for match in re.finditer(rf"(?<![\w.,])(?:(?:от|между)\s+(?P<lower>\d+)\s+(?:до|и)\s+)?"
+                             rf"(?P<upper>\d+)\s+(?P<scale>{scale_pattern})\b", russian.casefold()):
+        for value in (match["lower"], match["upper"]):
+            if value is not None:
+                digits.add(str(int(value) * RUSSIAN_SCALES[match["scale"]]))
     ordinal_suffixes = r"(?:ый|ой|ий|ая|яя|ое|ее|е|ую|юю|ые|ие|ого|его|ому|ему|ым|им|ом|ем|ых|их)"
     for match in SOURCE_NUMBER.finditer(source):
         number = match["number"]
@@ -250,17 +256,23 @@ def coverage(block, verdict):
 
 
 def timing(blocks, duration):
-    for block in blocks:
+    sequence = ordered(blocks)
+    for index, block in enumerate(sequence):
         start, end = block["start"], block["end"]
         source_start, source_end = block["source_start"], block["source_end"]
         bounded = all(math.isfinite(x) for x in (start, end, source_start, source_end))
-        if not bounded or not (0 <= start < end <= duration+.001 and end-start >= .17
+        previous = sequence[index-1] if index else None
+        joins_previous = (previous and block.get("speaker") and previous.get("speaker") == block["speaker"]
+                          and previous.get("emotion") == block.get("emotion")
+                          and 0 <= start-previous["end"] <= .45 and end-previous["start"] <= 12
+                          and tokens(block["source_text"]) in (["now"], ["so"], ["well"]))
+        if not bounded or not (0 <= start < end <= duration+.001 and end-start >= (.15 if joins_previous else .17)
                                and start <= source_end+.5 and end >= source_start-.5):
             block["timing_status"] = "misaligned"
         elif block.get("timing_status") not in {"tts_review", TIMING_REVIEW}:
             block["timing_status"] = "ready"
     active = []
-    for right in ordered(blocks):
+    for right in sequence:
         active = [left for left in active if left["end"] > right["start"]]
         if active:
             for block in (*active, right):
@@ -471,6 +483,10 @@ def process(blocks, previous, call, *, before="", after="", narration_style=None
             issue = surface_issue(block) if block["adapted_text"] else None
             if issue and (block["coverage_status"] != "human_verified" or issue["structural_kind"] == "english"):
                 block.update(issue)
+            elif not issue and block.get("structural_kind") == "number" and block["coverage_status"] == "suspected":
+                block.update(coverage_status=PENDING_REVIEW, reason="", grounded=False)
+                for key in ("structural_kind", "structural", "source_quote"):
+                    block.pop(key, None)
         else:
             block.update(translated_text="", adapted_text="", speaker=block["source_speaker"] or "unknown",
                          emotion="neutral", coverage_status="missing", timing_status="ready")

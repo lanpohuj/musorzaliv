@@ -1836,6 +1836,14 @@ setInterval(async () => {
 
 for (const id of ["overlay-mode", "dubbing"]) {
   $(id).addEventListener("change", () => {
+    if (id === "overlay-mode" && state.job) {
+      const jobId = state.job.id;
+      const mode = $(id).value;
+      studioRefresh(() => json(route("/overlay-mode/"+mode),{method:"PUT"})).finally(() => {
+        if (state.job?.id === jobId && $(id).value === mode) $(id).value = state.job.overlay_mode;
+      });
+      return;
+    }
     dirty();
     if (id === "dubbing") {
       if (!$("dubbing").checked) { $("audio").pause(); $("catalog").hidden = true; }

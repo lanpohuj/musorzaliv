@@ -1069,6 +1069,25 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 clips=state["clips"], auto_retry_clip=clip_id, prepare_focus_ids=None,
                 auto_stage="script" if state.get("dubbing") else "preview"))
 
+    def project_overlay(state, mode, clips):
+        for clip in clips:
+            style = dict(effective(state,clip) or appearance_data(Appearance()))
+            style["overlay_mode"] = mode
+            if mode != "title_only":
+                style["captions"] = {**style["captions"],"enabled":True}
+            clip["appearance"] = style
+        return dict(overlay_mode=mode,clips=state["clips"])
+
+    @app.put("/api/jobs/{job_id}/overlay-mode/{mode}", dependencies=write)
+    def save_project_overlay(job_id: str, mode: OverlayMode):
+        with manager.lock:
+            job = manager.get(job_id)
+            state = job.read()
+            if state["status"] in set(BUSY.values()) | {"watching"}:
+                raise media.EditError("Дождитесь завершения текущего этапа.")
+            job.update(**project_overlay(state, mode, [c for c in state["clips"] if c["selected"]]))
+            return job.read()
+
     @app.post("/api/jobs/{job_id}/action", dependencies=write)
     def act(job_id: str, options: Action):
         job = manager.get(job_id)
@@ -1096,21 +1115,13 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 cap = used + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD", .30)
                 if state.get("budget_usd") is not None:
                     cap = min(cap, state["budget_usd"])
-                layer_changes = {}
-                if options.overlay_mode is not None:
-                    for clip in clips:
-                        style = dict(effective(state,clip) or appearance_data(Appearance()))
-                        style["overlay_mode"] = options.overlay_mode
-                        if options.overlay_mode != "title_only" and style["video"].get("fit") == "preserve":
-                            style["captions"] = {**style["captions"],"enabled":True}
-                        clip["appearance"] = style
-                    layer_changes.update(overlay_mode=options.overlay_mode,clips=state["clips"])
+                layer_changes = project_overlay(state, options.overlay_mode, clips) if options.overlay_mode else {}
                 return manager.start(job, action, river_confirmation=options.river_confirmation, changes=dict(
                     prepare_focus_ids=[c["id"] for c in clips], prepare_budget_limit=cap, prepare_defer_export=False,
                     studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
                     batch_editorial_titles=True,
                     translation_focus=None, preview_focus=None,
-                    reuse_translations_only=all(c.get("translation_blocks") or c.get("scripted") for c in clips),
+                    reuse_translations_only=False,
                     voices=(state.get("voices") or manager.reusable_voices(state)) if state.get("dubbing") else state.get("voices"),
                     **layer_changes,
                 ))
@@ -1312,6 +1323,43 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             presets[name] = appearance_data(options.appearance)
             editor.write_json(preset_file, presets)
         return {**PRESETS, **presets}
+
+    @app.post("/api/jobs/{job_id}/public-title/{clip_id}", dependencies=write)
+    def public_title_variants(job_id: str, clip_id: str):
+        from .automation import Budget, active_budget
+        from .river_analysis_state import positive_env
+
+        job = manager.get(job_id)
+        with manager.lock:
+            state = job.read()
+            if state["status"] in set(BUSY.values()) | {"watching"}:
+                raise media.EditError("Дождитесь завершения текущего этапа.")
+            clip = next((row for row in state["clips"] if row["id"] == clip_id), None)
+            if clip is None:
+                raise HTTPException(404)
+            previous = (state.get("public_title_variants") or {}).get(clip_id)
+        if not editor.analysis_config()[2]:
+            raise media.EditError("Для вариантов заголовка настройте провайдера анализа.")
+        used = {(row.get("overlay_title") or {}).get("text","").casefold()
+                for row in state["clips"] if row["id"] != clip_id}
+        accrued = sum(row["usd"] for row in Budget(job.folder,None).entries().values())
+        cap = accrued + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD",.30)
+        model = editor.create_editor()
+        scope = active_budget.set(Budget(job.folder,min(cap,state["budget_usd"])
+                                         if state.get("budget_usd") is not None else cap))
+        try:
+            reply = job.prepare_public_title({**clip,"overlay_title":previous or clip.get("overlay_title")},
+                                             model,used,regenerate=True)
+        finally:
+            active_budget.reset(scope)
+            model.close()
+        with manager.lock:
+            data = job.read()
+            current = next((row for row in data["clips"] if row["id"] == clip_id),None)
+            if current is None or [current["start"],current["end"]] != reply["bounds"]:
+                raise media.EditError("Границы клипа изменились. Обновите варианты.")
+            job.update(public_title_variants={**(data.get("public_title_variants") or {}),clip_id:reply})
+        return reply
 
     @app.put("/api/jobs/{job_id}/appearance", dependencies=write)
     def save_appearance(job_id: str, options: AppearanceEdit):

@@ -93,7 +93,7 @@ def preview_selected(worker):
         and (not state.get("auto_retry_clip") or clip["id"] == state["auto_retry_clip"])
         and clip["selected"] and (not state.get("dubbing") or clip.get("scripted"))
         and (not worker.exportable_preview(state, clip)
-             or state.get("studio_finalize") and clip.get("dub_gaps"))
+             or state.get("studio_finalize") and (clip.get("dub_gaps") or clip.get("manual_error")))
     ]
     for index, clip in enumerate(pending):
         changes = {"preview_focus":clip["id"]}
@@ -139,8 +139,15 @@ def publish_ready(worker):
             raise
     state = worker.read()
     manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
-    exported = {c["id"]: manifest[c["id"]]["file"] for c in state["clips"]
-                if c["id"] in ready_ids and c["id"] in manifest and not c.get("manual_error")}
+    exported = {}
+    for clip_id in ready_ids:
+        clip = next(c for c in state["clips"] if c["id"] == clip_id)
+        entry = manifest.get(clip_id) or {}
+        filename = entry.get("file")
+        if (filename and entry.get("qa_status") == "passed" and not clip.get("manual_error")
+                and entry.get("render_identity") == worker.preview_identity(state, clip)
+                and (worker.output / filename).is_file()):
+            exported[clip_id] = filename
     return state, exported
 
 
@@ -180,8 +187,8 @@ def run(job):
                         clip["overlay_title"] = worker.prepare_public_title(clip,model,used)
                         used.add(clip["overlay_title"]["text"].casefold())
                         clip.pop("title_error",None)
-                    except RiverAnalysisStop:
-                        raise
+                    except RiverAnalysisStop as error:
+                        clip["title_error"] = f"Заголовок ещё не подготовлен. {error}"
                     except EditError as error:
                         clip["title_error"] = str(error)
                     worker.update(clips=state["clips"])
@@ -217,7 +224,7 @@ def run(job):
         if state.get("studio_finalize"):
             from . import translation_coverage as coverage
             for clip in state["clips"]:
-                if clip["id"] not in focus:
+                if focus is None or clip["id"] not in focus:
                     continue
                 blocks = clip.get("translation_blocks", [])
                 for block in blocks:
@@ -273,7 +280,9 @@ def run(job):
                                                   else "Клип не прошёл подготовку к экспорту.")
             status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
-        notice = f"Требуют внимания: {len(issues)}" if issues else None
+        notice = (f"Готово {len(exported)} из {len(focus)}. Требуют исправления: "
+                  f"{len(set(focus) - exported.keys())}" if focus is not None and issues else
+                  f"Требуют внимания: {len(issues)}" if issues else None)
         if not files and not issues:
             notice = "Не найдено эпизодов, прошедших редакционную проверку."
         job.update(status="review" if issues else "done", auto_stage="finished", export_focus_ids=None, auto_retry_clip=None,

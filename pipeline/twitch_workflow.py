@@ -1686,8 +1686,7 @@ class Job:
                         try:
                             path, spoken, captions = synthesize_turn(turn)
                         except editor.DubVerificationError as error:
-                            if (not data.get("studio_finalize") or not data.get("reuse_translations_only")
-                                    or error.timing_status == dub_timing.TIMING_REVIEW):
+                            if not data.get("studio_finalize") or error.timing_status == dub_timing.TIMING_REVIEW:
                                 raise
                             path, spoken, captions = synthesize_turn(turn, alternate_take=True)
                     except editor.DubVerificationError as error:
@@ -2019,6 +2018,7 @@ class Job:
         target = work / "preview.mp4"
         key = self.preview_identity(data, clip)
         if prepared["key"] == key and clip.get("preview_key") == key and target.is_file():
+            clip.pop("manual_error", None)
             return True
         ad, info = self._ad(data, clip)
         timed = self.prepared_caption_words(clip, prepared) if captions else []

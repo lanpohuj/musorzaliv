@@ -102,6 +102,10 @@ function studioTechnical(clip) {
   if (!clip) return "Не подготовлен";
   if (clip.appearance_current) return "Готов";
   if (active.has(state.job.status) && state.job.prepare_focus_ids?.includes(clip.id)) return "В работе";
+  if (clip.title_error) return "Не подготовлен заголовок";
+  if (clip.asr_review?.intervals?.length && !clip.scripted) return "Нужно уточнить исходную речь";
+  if (!clip.scripted && clip.translation_status && clip.dub_status !== "tts_review") return "Не готов перевод";
+  if (clip.dub_status === "tts_review") return "Ошибка проверки русского голоса";
   if (studioExport(clip)) return "Есть сохранённый MP4";
   if (clip.audio_ready ?? clip.restyle_ready) return "Звук готов";
   if (clip.dub_gaps?.length) return "Озвучка требует исправления";
@@ -232,7 +236,10 @@ function renderWorkspace(job) {
     edit.disabled = !selected.length;
     actions.push(edit);
     if (hasEdited && selected.some(c => !c.appearance_current)) {
-      const build = button("Подготовить и собрать " + selected.length + " клипов",() =>
+      const label = job.studio_finalized && issues.size
+        ? "Автоматически исправить и продолжить"
+        : "Подготовить и собрать " + selected.length + " клипов";
+      const build = button(label,() =>
         studioAssemble(selected.map(c => c.id)),"primary");
       build.disabled = busy;
       actions.push(build);
@@ -252,7 +259,8 @@ function renderWorkspace(job) {
     const note = $("workspace-pending");
     const failures = selected.filter(c => !c.appearance_current && issues.has(c.id));
     note.textContent = [saved.length>ready.length ? "Прежние версии: "+(saved.length-ready.length) : "",
-      job.studio_finalized && failures.length ? "Требуют внимания: "+failures.length : "",
+      job.studio_finalized && failures.length
+        ? "Готово "+ready.length+" из "+selected.length+" · Требуют исправления: "+failures.length : "",
       !job.studio_finalized && pending.length ? "Ожидают подготовки: "+pending.length : "",
       !job.studio_finalized && attention.length ? "Требуют исправления: "+attention.length : "",
       availableToRender.length ? "Звук готов: "+availableToRender.length : ""].filter(Boolean).join(" · ");
@@ -368,6 +376,31 @@ function studioEditor(clip, presets) {
   loop.setAttribute("aria-pressed","false");
   const captionNote = element("small",{className:"muted",hidden:true});
   const title = element("input", {type:"text", maxLength:90});
+  let requestedTitles = state.job.public_title_variants?.[clip.id];
+  const variants = element("select");
+  function updateTitleVariants() {
+    const suggestions = requestedTitles || current.overlay_title;
+    variants.replaceChildren(new Option("Выберите вариант",""),
+      ...(suggestions?.variants || []).map(text => new Option(text,text)));
+  }
+  variants.addEventListener("change", () => {
+    if (!variants.value) return;
+    remember("title.text");
+    title.value = variants.value;
+    schedule();
+  });
+  const otherTitles = button("Другие варианты",async () => {
+    otherTitles.disabled = true;
+    try {
+      requestedTitles = await json(route("/public-title/"+clip.id),{method:"POST"});
+      updateTitleVariants();
+      variants.focus();
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      otherTitles.disabled = false;
+    }
+  });
   const mainFields = element("div", {className:"workspace-fields"});
   const moreFields = element("div", {className:"workspace-fields"});
   const controls = new Map();
@@ -1092,7 +1125,8 @@ function studioEditor(clip, presets) {
       }
       schedule();
     }));
-    buckets["Заголовок"].unshift(field("Текст заголовка",title));
+    updateTitleVariants();
+    buckets["Заголовок"].unshift(field("Текст заголовка",title),field("Варианты заголовка",variants),otherTitles);
     mainFields.replaceChildren(...Object.entries(buckets).map(([name,fields]) => {
       const details = element("details",{className:"studio-property-group",open:propertyGroups.has(name)},[
         element("summary",{textContent:name}),element("div",{className:"workspace-fields"},fields)]);

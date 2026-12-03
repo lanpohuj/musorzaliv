@@ -606,8 +606,8 @@ def verify_caption_pixels(target, work):
         h,m,s = value.split(":")
         return int(h)*3600+int(m)*60+float(s)
     times = sorted({frame/FPS for _,start,end,style,_ in events if style == "Subtitle"
-                    for frame in [math.ceil(seconds(start)*FPS)]
-                    if frame/FPS < seconds(end)})
+                    for frame in [round((seconds(start)+seconds(end))*FPS/2)]
+                    if seconds(start) <= frame/FPS < seconds(end)})
     if not times:
         raise EditError("В ASS нет кадров с видимыми субтитрами.")
     results = []
