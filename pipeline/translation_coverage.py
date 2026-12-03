@@ -396,7 +396,8 @@ def delivery_repair_block(turn, blocks):
         return None
     by_id = {block["id"]: block for block in blocks}
     units = [by_id.get(id_) for id_ in ids]
-    if any(not unit or unit["coverage_status"] not in {"equivalent", "human_verified"} for unit in units):
+    if any(not unit or unit.get("manual_text")
+           or unit["coverage_status"] not in {"equivalent", "human_verified"} for unit in units):
         return None
     from .twitch_editor import stable_id
 
@@ -427,6 +428,8 @@ def pronunciation_candidates(block, call, recognized):
 
 def repair_dub_text(block, call, stage, context):
     """Use a candidate only when an independent audit confirms the full source meaning."""
+    if block.get("manual_text"):
+        return None
     full = block["adapted_text"] if block.get("coverage_status") == "human_verified" else block["translated_text"]
     row = dict(id=block["id"], source=block["source_text"], full=full, russian=block["adapted_text"])
     # Only the semantic audit needs the full Russian draft. A fresh paraphrase

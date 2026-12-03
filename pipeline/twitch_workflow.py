@@ -1714,7 +1714,7 @@ class Job:
                                 raise
                             path, spoken, captions = synthesize_turn(turn, alternate_take=True)
                     except editor.DubVerificationError as error:
-                        if repair_block is None or data.get("reuse_translations_only"):
+                        if repair_block is None or repair_block.get("manual_text") or data.get("reuse_translations_only"):
                             raise
                         compact = error.timing_status == dub_timing.TIMING_REVIEW
                         repair_flag = "compact_dub_repaired" if compact else "pronunciation_dub_repaired"

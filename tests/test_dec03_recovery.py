@@ -100,3 +100,14 @@ class BatchRecoveryTests(unittest.TestCase):
                                                "Он оставит подарок в Лаперле."))
         self.assertFalse(same_unsubtitled_speech("Он оставит подарок в Ла Перле.",
                                                 "Он не оставит подарок в Лаперле."))
+
+    def test_auto_dub_repair_keeps_verified_manual_translation(self):
+        from pipeline.translation_coverage import compact_dub, pronunciation_candidates
+
+        def no_provider(*args):
+            self.fail("Reviewed wording must not be replaced by a paid rephrase")
+
+        block = {"id":"A","source_text":"liveries","translated_text":"раскраски",
+                 "adapted_text":"раскраски","manual_text":True,"coverage_status":"human_verified"}
+        self.assertIsNone(compact_dub(block,no_provider,available_seconds=1))
+        self.assertEqual(list(pronunciation_candidates(block,no_provider,"библиотеки")),[])
