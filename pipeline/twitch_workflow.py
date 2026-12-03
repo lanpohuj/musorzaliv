@@ -20,7 +20,7 @@ from threading import Lock, RLock
 import traceback
 from uuid import uuid4
 
-from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, title_result
+from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, public_title, title_result
 from . import analysis_plan, full_story, story_analysis, editorial_preferences as pref, manual_annotations
 from .highlight_trace import SelectionTrace, remote_observer
 from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain
@@ -1465,6 +1465,48 @@ class Job:
             raise media.EditError("Не удалось получить новые варианты заголовка. Повторите попытку или измените его вручную.")
         return dict(answer, bounds=bounds)
 
+    def prepare_public_title(self, clip, model, used, *, regenerate=False):
+        bounds = [clip["start"],clip["end"]]
+        old = clip.get("overlay_title") or {}
+        if old.get("origin") == "manual" and not regenerate:
+            return old
+        if (not regenerate and old.get("bounds") == bounds and old.get("origin") == "ai"
+                and public_title(old.get("text")) and len(old.get("variants",[])) >= 3
+                and all(public_title(v) for v in old["variants"])):
+            return old
+        if model is None:
+            raise media.EditError("Заголовок ещё не подготовлен. Доступен ручной ввод.")
+        state = self.read()
+        part = next((row for row in (state.get("story_map") or {}).get("parts",[])
+                     if row["story_id"] == clip.get("story_id")),{})
+        rows = clip.get("translation_blocks") or []
+        if not rows:
+            name = (state.get("story_map") or {}).get("evidence_file")
+            evidence = editor.read_json(self.folder / Path(name).name) if name else {}
+            rows = [row for row in (evidence or {}).get("speech",[])
+                    if row["start"] < bounds[1] and row["end"] > bounds[0]]
+        context = dict(bounds=bounds, title=clip["title"], details=clip.get("evidence"),
+                       story={k:part.get(k) for k in ("title","narrative","payoff","recommendation_reason")},
+                       speech=[row.get("source_text") or row.get("text") for row in rows][:100])
+        generation = int(old.get("generation",0))+1 if regenerate else 0
+        exclude = set(used)
+        if regenerate:
+            exclude.update(text.casefold() for text in old.get("variants",[]))
+        prompt = TITLE_PROMPT + "\nДай три коротких заголовка по сохранённым данным. Не выдумывай кадры. " + json.dumps(
+            dict(context,exclude=sorted(exclude)),ensure_ascii=False)
+        def generate():
+            response, usage = model.query(prompt,editor.OverlayTitles)
+            result = title_result(response.model_dump(),"",used=exclude,editorial=True)
+            if result["origin"] != "ai":
+                raise media.EditError("Заголовок ещё не подготовлен. Модель не вернула три пригодных варианта.")
+            return response,usage
+        answer,_ = self._cloud_cache(["studio-public-title-v1",clip["id"],generation,context],
+                                     editor.OverlayTitles,generate)
+        result = title_result(answer.model_dump(),"",used=exclude,editorial=True)
+        if result["origin"] != "ai":
+            raise media.EditError("Заголовок ещё не подготовлен. Варианты повторяются в подборке.")
+        return dict(result,bounds=bounds,generation=generation)
+
     def preview(self) -> None:
         data = self.read()
         clips = data["clips"]
@@ -1495,6 +1537,8 @@ class Job:
             nonlocal model, fish, repair_trace
             mode = render_mode(data, clip)
             captions_enabled, title_enabled = layers(mode)
+            if title_enabled and data.get("batch_editorial_titles") and clip.get("title_error"):
+                raise media.EditError(clip["title_error"])
             self._ad(data, clip)
             if dubbing and clip.get("translation_status") == coverage.NEEDS_REVIEW:
                 raise coverage.ReviewRequired(f"«{clip['title']}»: подтвердите полный перевод и времена перед дубляжом.")
@@ -1531,7 +1575,8 @@ class Job:
                 previous_end = turn["end"]
             work = self.folder / clip["id"]
             work.mkdir(exist_ok=True)
-            if not original_manual and not data.get("reuse_translations_only") and mode != "title_only" and clip.get("camera_mode") == "auto":
+            if (not original_manual and not data.get("studio_finalize") and not data.get("reuse_translations_only")
+                    and mode != "title_only" and clip.get("camera_mode") == "auto"):
                 if model is None:
                     model = editor.create_editor()
                 self._review_camera(clip, model, work)
@@ -1580,6 +1625,8 @@ class Job:
             if needs_ad_check and not dubbing and split is not None and any(row["start"] < split < row["end"] for row in transcript):
                 raise media.EditError(f"Реклама в клипе «{clip['title']}» прерывает исходную реплику.")
             if title_enabled:
+                if data.get("batch_editorial_titles") and not clip.get("overlay_title",{}).get("text"):
+                    raise media.EditError(clip.get("title_error") or "Заголовок ещё не подготовлен.")
                 if trace and not original_manual and not clip.get("manual_content"):
                     self._manual_content(clip, speech, data["source_info"]["audio"], get_model, trace)
                 if not original_manual and not data.get("studio_finalize") and needs_title and model is None and editor.analysis_config()[2]:
@@ -1793,7 +1840,7 @@ class Job:
         try:
             for n, clip in enumerate(selected, 1):
                 if data.get("studio_finalize") and data.get("prepare_progress"):
-                    self.progress("Подготавливаю звук и кадр", *data["prepare_progress"])
+                    self.progress("Озвучка и субтитры · " + clip["title"], *data["prepare_progress"])
                 else:
                     self.progress(f"Дубляж и предпросмотр · клип {n} из {len(selected)}", n - 1, len(selected))
                 try:
@@ -1898,7 +1945,9 @@ class Job:
             prepared["media_key"] = key
             if migrate:
                 editor.write_json(file, prepared)
-        if prepared.get("media_key") != key:
+        alternatives = (self.media_identity(dict(data,overlay_mode=mode),clip)
+                        for mode in ("title_only","subtitles_only","subtitles_and_title"))
+        if prepared.get("media_key") != key and not (prepared.get("voice") and prepared.get("media_key") in alternatives):
             return None
         voice = self.prepared_voice(work, prepared) if prepared["voice"] else None
         if not self.valid_voice_evidence(data, clip, prepared, voice):
@@ -2150,13 +2199,22 @@ class Job:
                         audio_copy = old_mp4
             overlay_qa = {} if focus is not None else None
             captions, _ = layers(prepared.get("overlay_mode") or render_mode(data, clip))
+            timed_words = self.prepared_caption_words(clip, prepared) if captions else []
+            caption_cues = prepared["cues"] if captions else []
+            if data.get("batch_editorial_titles") and captions:
+                media.require_caption_data(caption_cues,timed_words,prepared["duration"],
+                                           speech=bool(voice or (prepared.get("dialogue") or {}).get("source_speech")))
             media.render(self.source, clip, data["source_info"]["audio"], work, target,
-                         voice=voice, cues=prepared["cues"] if captions else [], ad=ad, ad_info=ad_info,
+                         voice=voice, cues=caption_cues, ad=ad, ad_info=ad_info,
                          title=prepared.get("title", ""), title_settings=data.get("title_settings"),
                          preserve_frame=prepared.get("overlay_mode") == "title_only", dialogue=prepared.get("dialogue"),
                          **({"overlay_qa": overlay_qa} if overlay_qa is not None else {}),
                          **({"audio_copy": audio_copy} if audio_copy is not None else {}),
-                         **self.appearance_args(data, clip, self.prepared_caption_words(clip, prepared) if captions else []))
+                         **self.appearance_args(data, clip, timed_words))
+            if data.get("batch_editorial_titles") and captions and (timed_words or caption_cues):
+                if not overlay_qa or not overlay_qa.get("caption_events"):
+                    raise media.EditError("Режим субтитров выбран, а FFmpeg не получил события речи.")
+                overlay_qa["caption_pixels"] = media.verify_caption_pixels(target,work)
             if data.get("studio_finalize"):
                 self.progress("Проверяю видео и звук", n - 1, len(clips))
             measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []
@@ -2505,7 +2563,9 @@ class Jobs:
             new_state = job.update(**(changes or {}), status=BUSY[action], operation=action,
                                    previous=status if status != "failed" else state.get("previous"), error=None,
                                    source_error=None,
-                                   progress={"message": "Этап в очереди…", "done": 0, "total": 1})
+                                   progress={"message": f"Запускаем подготовку {len((changes or {}).get('prepare_focus_ids') or [])} клипов"
+                                             if action == "assemble" else "Этап в очереди…", "done": 0,
+                                             "total": len((changes or {}).get("prepare_focus_ids") or []) or 1})
             if action == "analyze" and self.analysis_worker is not None:
                 self.analysis_jobs[job.id] = job
                 self.analysis_worker.submit(self._supervise_analysis, job)

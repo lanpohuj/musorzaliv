@@ -1255,8 +1255,9 @@ def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, bu
     matches = same_spoken_tokens(tokens(turn["russian"]), tokens(recognized))
     if not matches and turn.get("synthesis_text") and len(tokens(turn["russian"])) == len(tokens(turn["synthesis_text"])):
         matches = same_spoken_tokens(tokens(turn["synthesis_text"]), tokens(recognized))
-    if not matches and not build:
-        matches = same_unsubtitled_speech(turn["russian"], recognized)
+    equivalent_reading = not matches and same_unsubtitled_speech(turn["russian"], recognized)
+    if equivalent_reading:
+        matches = True
     if not actual or not matches:
         raise DubVerificationError("Распознанная русская озвучка расходится с текстом. Проверьте реплику или повторите синтез.",
                                    recognized=recognized)
@@ -1267,6 +1268,13 @@ def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, bu
         last_start = word["start"]
     if not build:
         return []
+    if equivalent_reading:
+        # A numeral or proper name can have a different number of recognized
+        # tokens. Use only the observed word anchors, not interpolated times.
+        return [{"start":turn["start"]+group[0]["start"],
+                 "end":turn["start"]+min(group[-1]["end"],speech_length),
+                 "text":" ".join(w["word"].strip() for w in group)}
+                for i in range(0,len(actual),5) if (group := actual[i:i+5])]
     aligned = [w for w in actual for _ in tokens(w["word"])]
     cues = []
     cursor = 0

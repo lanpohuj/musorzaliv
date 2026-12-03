@@ -79,7 +79,16 @@ function studioSelect(item) {
 }
 
 function studioAssemble(ids) {
-  return studioRefresh(() => studioAction("assemble",{prepare_clip_ids:ids}));
+  const mode = $("overlay-mode").value;
+  return studioRefresh(async () => {
+    const request = {prepare_clip_ids:ids};
+    if (mode !== state.job.overlay_mode) request.overlay_mode = mode;
+    errorMessage();
+    $("progress-text").textContent = "Запускаем подготовку " + ids.length + " клипов";
+    $("progress").hidden = false;
+    $("progress").querySelector("progress").removeAttribute("value");
+    await studioAction("assemble",request);
+  });
 }
 
 function studioDiagnostics() {

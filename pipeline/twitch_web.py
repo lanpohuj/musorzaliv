@@ -1096,12 +1096,23 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 cap = used + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD", .30)
                 if state.get("budget_usd") is not None:
                     cap = min(cap, state["budget_usd"])
+                layer_changes = {}
+                if options.overlay_mode is not None:
+                    for clip in clips:
+                        style = dict(effective(state,clip) or appearance_data(Appearance()))
+                        style["overlay_mode"] = options.overlay_mode
+                        if options.overlay_mode != "title_only" and style["video"].get("fit") == "preserve":
+                            style["captions"] = {**style["captions"],"enabled":True}
+                        clip["appearance"] = style
+                    layer_changes.update(overlay_mode=options.overlay_mode,clips=state["clips"])
                 return manager.start(job, action, river_confirmation=options.river_confirmation, changes=dict(
                     prepare_focus_ids=[c["id"] for c in clips], prepare_budget_limit=cap, prepare_defer_export=False,
                     studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
+                    batch_editorial_titles=True,
                     translation_focus=None, preview_focus=None,
                     reuse_translations_only=all(c.get("translation_blocks") or c.get("scripted") for c in clips),
                     voices=(state.get("voices") or manager.reusable_voices(state)) if state.get("dubbing") else state.get("voices"),
+                    **layer_changes,
                 ))
             if action == "prepare":
                 from .automation import Budget

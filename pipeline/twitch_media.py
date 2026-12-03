@@ -586,6 +586,61 @@ def verify_overlay_script(path, expect_title, expect_captions):
     return dict(title_events=title_events, caption_events=caption_events)
 
 
+def require_caption_data(cues, words, duration, *, speech):
+    valid = any(row.get("text","").strip() and 0 <= row["start"] < row["end"] <= duration+.04
+                for row in (*cues,*words))
+    if speech and not valid:
+        raise EditError("Нет проверенных меток русских субтитров для клипа с речью.")
+
+
+def verify_caption_pixels(target, work):
+    """Read back the rendered text against the ASS mask at decoded timestamps."""
+    from PIL import Image
+    import numpy as np
+    from tempfile import TemporaryDirectory
+
+    ass = work/"captions.ass"
+    lines = ass.read_text().splitlines()
+    events = [line.split(",",4) for line in lines if line.startswith("Dialogue: ")]
+    def seconds(value):
+        h,m,s = value.split(":")
+        return int(h)*3600+int(m)*60+float(s)
+    times = sorted({frame/FPS for _,start,end,style,_ in events if style == "Subtitle"
+                    for frame in [math.ceil(seconds(start)*FPS)]
+                    if frame/FPS < seconds(end)})
+    if not times:
+        raise EditError("В ASS нет кадров с видимыми субтитрами.")
+    results = []
+    with TemporaryDirectory(dir=work,prefix="subtitle-qa-") as directory:
+        folder = Path(directory)
+        script = folder/"mask.ass"
+        script.write_text("\n".join(line for line in lines if not line.startswith("Dialogue: ")
+                                    or ",Subtitle," in line),encoding="utf-8")
+        for at in (times[len(times)//5],times[len(times)//2],times[len(times)*4//5]):
+            mask,actual = folder/"mask.png",folder/"actual.png"
+            graph = ";".join(
+                f"color={color}:s=540x960:r=30,trim=end_frame=1,setpts=PTS+{at}/TB,"
+                f"ass={script.name}:fontsdir=../caption-fonts[{label}]"
+                for color,label in (("black","a"),("white","b"))) + ";[a][b]hstack"
+            ffmpeg("-filter_complex_threads","1","-filter_complex",graph,"-frames:v","1",
+                   "-update","1",str(mask),cwd=folder)
+            ffmpeg("-ss",str(at),"-i",str(target),"-vf","scale=540:960","-frames:v","1",
+                   "-update","1",str(actual))
+            with Image.open(mask) as im, Image.open(actual) as frame:
+                black,white = np.split(np.asarray(im.convert("RGB"),dtype=np.int16),2,axis=1)
+                pixels = np.asarray(frame.convert("RGB"),dtype=np.int16)
+            opaque = (white-black).max(axis=2) < 18
+            core = np.logical_and.reduce([opaque,np.roll(opaque,1,0),np.roll(opaque,-1,0),
+                                          np.roll(opaque,1,1),np.roll(opaque,-1,1)])
+            if np.count_nonzero(core) < 18:
+                continue
+            matches = float((np.abs(pixels[core]-black[core]).max(axis=1)<75).mean())
+            results.append({"output_s":at,"matched":round(matches,3)})
+        if not results or sum(row["matched"]>=.55 for row in results) < min(2,len(results)):
+            raise EditError("Субтитры в итоговом MP4 не совпали с контрольными кадрами.")
+    return results
+
+
 def _styled_title_events(title, style, duration, positions, split, ad_length, safe):
     if not title or style["timing"] == "hidden":
         return []

@@ -162,6 +162,32 @@ def run(job):
     scope = active_budget.set(Budget(job.folder, state.get("budget_usd") if focus is None
                                     else state.get("prepare_budget_limit")))
     try:
+        if state.get("batch_editorial_titles") and focus is not None and state["auto_stage"] == "script":
+            from . import twitch_editor as editor
+            from .overlay import layers
+            from .studio_appearance import render_mode
+            from .twitch_media import EditError
+            queue = [clip for clip in state["clips"] if clip["id"] in focus and layers(render_mode(state,clip))[1]]
+            used = {(c.get("overlay_title") or {}).get("text","").casefold()
+                    for c in state["clips"] if c not in queue}
+            model = None
+            try:
+                for i, clip in enumerate(queue):
+                    worker.progress("Подготавливаю заголовки",i,len(queue))
+                    try:
+                        if model is None and editor.analysis_config()[2]:
+                            model = editor.create_editor()
+                        clip["overlay_title"] = worker.prepare_public_title(clip,model,used)
+                        used.add(clip["overlay_title"]["text"].casefold())
+                        clip.pop("title_error",None)
+                    except RiverAnalysisStop:
+                        raise
+                    except EditError as error:
+                        clip["title_error"] = str(error)
+                    worker.update(clips=state["clips"])
+            finally:
+                if model:
+                    model.close()
         if state["auto_stage"] == "analysis":
             if not state.get("manual_mode"):
                 worker.analyze()

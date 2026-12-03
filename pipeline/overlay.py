@@ -40,7 +40,13 @@ def clean_title(value):
     return value if len(value) <= 90 else ""
 
 
-def title_result(payload, evidence, *, used=(), start=0):
+def public_title(value):
+    title = clean_title(value)
+    return bool(re.search(r"[А-Яа-яЁё]", title) and not re.match(
+        r"^(?:аргумент|фрагмент|сюжетная часть|эпизод|клип)\b",title,re.I))
+
+
+def title_result(payload, evidence, *, used=(), start=0, editorial=False):
     payload = payload if isinstance(payload, dict) and isinstance(payload.get("variants"), list) else {}
     variants = []
     generic = {"невероятный момент", "ты не поверишь", "смотри до конца", "это просто жесть",
@@ -48,7 +54,8 @@ def title_result(payload, evidence, *, used=(), start=0):
     for value in (payload or {}).get("variants", []):
         title = clean_title(value)
         norm = " ".join(re.findall(r"\w+", title.casefold()))
-        if norm and norm not in generic and all(norm != " ".join(re.findall(r"\w+", x.casefold())) for x in variants):
+        if (norm and norm not in generic and (not editorial or public_title(title))
+                and all(norm != " ".join(re.findall(r"\w+", x.casefold())) for x in variants)):
             variants.append(title)
     available = [v for v in variants if v.casefold() not in used]
     if len(variants) == 3 and available:
@@ -56,6 +63,8 @@ def title_result(payload, evidence, *, used=(), start=0):
         if available[0] != variants[0]:
             reason = "Лучший вариант модели, ещё не использованный в подборке"
         return dict(text=available[0], variants=variants, reason=str(reason), origin="ai")
+    if editorial:
+        return dict(text="",variants=variants,reason="Заголовок ещё не подготовлен",origin="missing")
     fallback = clean_title(evidence)
     norm = " ".join(re.findall(r"\w+", fallback.casefold()))
     if not norm or norm in generic or fallback.casefold() in used:
