@@ -87,3 +87,14 @@ class BatchRecoveryTests(unittest.TestCase):
         self.assertFalse(confirmed_next_section_cut(original,span,span,10,10,11.3,12.15))
         wrong = [{"words":[*span[0]["words"][:2],word("Actually",1.84,2.12),*span[0]["words"][3:]]}]
         self.assertFalse(confirmed_next_section_cut(original,span,wrong,10,10,11.3,11.9))
+
+    def test_caption_verification_accepts_attested_number_and_name_notation(self):
+        from pipeline.speech_integrity import same_unsubtitled_speech
+        self.assertTrue(same_unsubtitled_speech("Зарегистрируй за три тысячи сто пятьдесят.",
+                                               "Зарегистрируй за 3 150."))
+        self.assertFalse(same_unsubtitled_speech("Зарегистрируй за три тысячи сто пятьдесят.",
+                                                "Зарегистрируй за 3155."))
+        self.assertTrue(same_unsubtitled_speech("Он оставит подарок в Ла Перле.",
+                                               "Он оставит подарок в Лаперле."))
+        self.assertFalse(same_unsubtitled_speech("Он оставит подарок в Ла Перле.",
+                                                "Он не оставит подарок в Лаперле."))

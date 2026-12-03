@@ -134,6 +134,14 @@ COMPOUND_CARDINAL = re.compile(
                if 1 <= int(value) <= 9) + r")\b"
 )
 GROUPED_CARDINAL = re.compile(r"(?<!\w)[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3})+(?!\w)")
+CARDINAL_HUNDREDS = "|".join(word for word, value in RUSSIAN_CARDINAL_TOKENS.items()
+                            if 100 <= int(value) < 1000)
+CARDINAL_REMAINDER = "|".join(word for word, value in RUSSIAN_CARDINAL_TOKENS.items()
+                             if 0 < int(value) < 100)
+SPOKEN_THOUSAND_REMAINDER = re.compile(
+    rf"\b(?P<scale>\d{{1,3}}|{CARDINAL_REMAINDER})\s+(?:{'|'.join(sorted(THOUSAND_FORMS))})\s+"
+    rf"(?P<hundred>{CARDINAL_HUNDREDS})(?:\s+(?P<remainder>\d{{1,2}}|{CARDINAL_REMAINDER}))?\b"
+)
 
 
 def same_unsubtitled_speech(expected, actual):
@@ -170,6 +178,9 @@ def same_unsubtitled_speech(expected, actual):
         text = re.sub(r"(?<=на )ограбление(?= банкоматов со списком)", "ограбления", text)
         text = re.sub(r"\b(?:every\s*ride\s*\.?\s*me)\b", "everyrideme", text)
         text = re.sub(r"\b(?:йосемити|yosemite)\b", "йосемити", text)
+        text = re.sub(r"\b(?:в ла перле|в лаперле)\b", "в лаперле", text)
+        text = re.sub(r"\b(?:фелипе|фелипом|филиппе)\b", "фелипе", text)
+        text = re.sub(r"\b(?:power\s*play|пауэр[- ]плея)\b", "powerplay", text)
         text = re.sub(r"\b(?:хот[- ]род [«]?32 хастлер|hot rod 32 hustler)\b", "хотрод32хастлер", text)
         text = re.sub(r"(?<=я вынес )полок(?= украшений почти на\b)", "с полок", text)
         text = re.sub(r"(?<=литл[- ])кьюбе\b", "кюбе", text)
@@ -186,6 +197,12 @@ def same_unsubtitled_speech(expected, actual):
         text = GROUPED_CARDINAL.sub(lambda m: "".join(m[0].split()), text)
         text = COMPOUND_CARDINAL.sub(lambda m: str(int(RUSSIAN_CARDINAL_TOKENS[m[1]])
                                                   + int(RUSSIAN_CARDINAL_TOKENS[m[2]])), text)
+        def full_number(match):
+            scale, hundred, remainder = match["scale"], match["hundred"], match["remainder"] or "0"
+            return str(int(RUSSIAN_CARDINAL_TOKENS.get(scale,scale))*1000
+                       + int(RUSSIAN_CARDINAL_TOKENS[hundred])
+                       + int(RUSSIAN_CARDINAL_TOKENS.get(remainder,remainder)))
+        text = SPOKEN_THOUSAND_REMAINDER.sub(full_number,text)
         words = tokens(text)
         words = [RUSSIAN_CARDINAL_TOKENS.get(word, word) for word in words]
         result = []
