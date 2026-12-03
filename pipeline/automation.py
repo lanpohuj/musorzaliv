@@ -149,11 +149,15 @@ def publish_ready(worker):
         filename = entry.get("file")
         if not filename or clip.get("manual_error"):
             continue
-        if (not state.get("batch_editorial_titles") or entry.get("qa_status") == "passed"
-                and entry.get("render_identity") == worker.preview_identity(state, clip)
-                and (worker.output / filename).is_file()):
+        if not state.get("batch_editorial_titles") or current_batch_export(worker,state,clip,entry):
             exported[clip_id] = filename
     return state, exported
+
+
+def current_batch_export(worker, state, clip, entry):
+    return (entry and entry.get("file") and entry.get("qa_status") == "passed"
+            and (worker.output / entry["file"]).is_file()
+            and entry.get("render_identity") == worker.preview_identity(state,clip))
 
 
 def run(job):
@@ -294,12 +298,19 @@ def run(job):
                                                   else "Клип не прошёл подготовку к экспорту.")
             status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
-        notice = (f"Готово {len(exported)} из {len(focus)}. Требуют исправления: "
-                  f"{len(set(focus) - exported.keys())}" if focus is not None and issues else
-                  f"Требуют внимания: {len(issues)}" if issues else None)
+        notice = f"Требуют внимания: {len(issues)}" if issues else None
+        partial_result = False
+        if focus is not None and state.get("batch_editorial_titles"):
+            manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
+            selected = [clip for clip in state["clips"] if clip["selected"]]
+            ready = sum(bool(current_batch_export(worker,state,clip,manifest.get(clip["id"]))) for clip in selected)
+            if ready < len(selected):
+                partial_result = True
+                notice = f"Готово {ready} из {len(selected)}. Требуют исправления: {len(selected)-ready}"
         if not files and not issues:
             notice = "Не найдено эпизодов, прошедших редакционную проверку."
-        job.update(status="review" if issues else "done", auto_stage="finished", export_focus_ids=None, auto_retry_clip=None,
+        job.update(status="review" if issues or partial_result else "done",
+                   auto_stage="finished", export_focus_ids=None, auto_retry_clip=None,
                    auto_issues=issues, files=files, error=notice, progress=None, prepare_focus_ids=None,
                    **({"studio_finalize":False, "repair_delivery":False, "reuse_translations_only":False,
                        "studio_finalized":True, "prepare_progress":None} if state.get("studio_finalize") else {}))
