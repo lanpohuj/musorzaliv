@@ -836,6 +836,13 @@ class EditingModel:
                             "Do not reuse rejected_wording. "
                             "The recognized text is evidence of a problem, not the source. "
                             "Preserve every claim, constraint, time reference and number.",
+            "evidence-grounded-dub-repair": (
+                "Inspect the exact English source, its neighbors and the verified facts before editing. "
+                "The audio transcript is evidence, not a source of facts. Return one line per ID with text, "
+                "repair_type (NO_TEXT_CHANGE_REQUIRED or COMPACT_DELIVERY) and explanation. For a confirmed timing "
+                "overflow, propose the smallest natural shortening that preserves every claim, number, unit, "
+                "negation and confirmed entity. Do not reuse a rejected rendition. If a safe improvement is "
+                "unavailable, return NO_TEXT_CHANGE_REQUIRED with the original text."),
             "compact-dub": "Offer one clearly shorter, natural spoken Russian version. Preserve every source claim, "
                            "negation, name, number, gaming term and joke. Return the original if there is no safe shortening.",
             "semantic-repair": "Repair the single block, retaining its whole meaning. Check the reported issue against "
@@ -1242,54 +1249,41 @@ class FishVoices:
 
 
 class DubVerificationError(EditError):
-    def __init__(self, message, recognized=None, *, timing_status="tts_review"):
+    def __init__(self, message, recognized=None, *, timing_status="tts_review", alignment=False, silent=False):
         super().__init__(message)
         self.recognized = recognized
         self.timing_status = timing_status
+        self.alignment = alignment
+        self.silent = silent
+        self.readings = [recognized] if recognized else []
 
 
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
-    written = turn["russian"].split()
+    from .dub_recovery import caption_anchors, equivalent_reading
+    from .speech_integrity import spoken_number_text
+
+    written = turn["russian"]
     actual = [word for segment in heard for word in segment.get("words", []) if tokens(word["word"])]
     recognized = " ".join(w["word"].strip() for w in actual)
-    matches = same_spoken_tokens(tokens(turn["russian"]), tokens(recognized))
-    if not matches and turn.get("synthesis_text") and len(tokens(turn["russian"])) == len(tokens(turn["synthesis_text"])):
-        matches = same_spoken_tokens(tokens(turn["synthesis_text"]), tokens(recognized))
-    equivalent_reading = not matches and same_unsubtitled_speech(turn["russian"], recognized)
-    if equivalent_reading:
-        matches = True
+    expected = tokens(spoken_number_text(written))
+    observed = tokens(spoken_number_text(recognized))
+    source = turn.get("verified_english") or turn.get("english", "")
+    matches = same_spoken_tokens(expected, observed) or equivalent_reading(written, recognized, source)
     if not actual or not matches:
         raise DubVerificationError("Распознанная русская озвучка расходится с текстом. Проверьте реплику или повторите синтез.",
                                    recognized=recognized)
     last_start = -1.
     for word in actual:
         if not (last_start <= word["start"] < min(word["end"], speech_length)) or word["start"] < 0:
-            raise DubVerificationError("ASR не смог подтвердить границы каждого русского слова.", recognized=recognized)
+            raise DubVerificationError("ASR не смог подтвердить границы каждого русского слова.", recognized=recognized,
+                                       alignment=True)
         last_start = word["start"]
     if not build:
         return []
-    if equivalent_reading:
-        # A numeral or proper name can have a different number of recognized
-        # tokens. Use only the observed word anchors, not interpolated times.
-        return [{"start":turn["start"]+group[0]["start"],
-                 "end":turn["start"]+min(group[-1]["end"],speech_length),
-                 "text":" ".join(w["word"].strip() for w in group)}
-                for i in range(0,len(actual),5) if (group := actual[i:i+5])]
-    aligned = [w for w in actual for _ in tokens(w["word"])]
-    cues = []
-    cursor = 0
-    for i in range(0, len(written), 5):
-        chunk = " ".join(written[i:i+5])
-        count = len(tokens(chunk))
-        if not count:
-            continue
-        lo = aligned[cursor]["start"]
-        hi = min(speech_length, aligned[cursor+count-1]["end"])
-        if not 0 <= lo < hi or (cues and lo + turn["start"] < cues[-1]["end"]):
-            raise EditError("Некорректные метки русской озвучки. Повторите распознавание.")
-        cues.append({"start": turn["start"] + lo, "end": turn["start"] + hi, "text": chunk})
-        cursor += count
-    return cues
+    aligned = caption_anchors(written, actual, speech_length)
+    return [{"start": turn["start"] + group[0]["start"], "end": turn["start"] + group[-1]["end"],
+             "text": " ".join(w["text"] for w in group)}
+            for i in range(0, len(aligned), 5) if (group := aligned[i:i+5])]
 
 
 @lru_cache(maxsize=1)
@@ -1337,26 +1331,65 @@ def cached_dub_verifier():
 
 
 def verified_dub_words(target, turn, duration, speech, build_captions):
+    from .dub_recovery import contextual_reading, ENTITY_READING_VERSION
+
+    strict = assemble_dub_verification.get()
+    source = turn.get("verified_english") or turn.get("english", "")
+    expected = turn["russian"]
+
     def validate(heard, provenance):
-        if not build_captions:
+        if not build_captions or strict:
             heard = _audio_only_anchors(heard)
         return heard, captions_for_turn(turn, heard, duration, build=build_captions), provenance
 
+    def reading(rows):
+        return " ".join(word["word"].strip() for row in rows for word in row.get("words", []) if tokens(word["word"]))
+
+    primary = speech.read(target, "ru", vad_filter=False)
+    first_text = reading(primary)
+    first_error = None
+    validated = None
     try:
-        return validate(speech.read(target, "ru", vad_filter=False), None)
-    except DubVerificationError:
-        path = dub_verifier_path() or (cached_dub_verifier() if assemble_dub_verification.get() else None)
-        if not path:
-            raise
-        verifier = _dub_verifier(path)
-        alternative, _, _ = verifier.transcribe(str(target), vad_filter=False)
-        return validate(alternative, verifier.provenance("ru", False))
+        validated = validate(primary, None)
+    except DubVerificationError as error:
+        first_error = error
+    requires_context = strict and not same_unsubtitled_speech(expected, first_text) and (
+        contextual_reading(expected, first_text, source) != (expected, first_text))
+    if validated and not requires_context:
+        return validated
+    path = dub_verifier_path() or (cached_dub_verifier() if strict else None)
+    if not path:
+        if first_error:
+            raise first_error
+        raise DubVerificationError("Для подтверждения игрового названия нужна вторая локальная проверка.",
+                                   recognized=first_text)
+    verifier = _dub_verifier(path)
+    alternative, _, _ = verifier.transcribe(str(target), vad_filter=False)
+    second_text = reading(alternative)
+    try:
+        checked = validate(alternative, verifier.provenance("ru", False))
+    except DubVerificationError as error:
+        error.readings = [first_text, second_text]
+        raise
+    # A contextual spelling repair needs corroboration. A full ordinary reading
+    # of the take can still resolve an omission by the primary recognizer.
+    if strict and not validated and not same_unsubtitled_speech(expected, second_text):
+        error = DubVerificationError("Локальные распознаватели расходятся в подтверждении названия.",
+                                     recognized=second_text)
+        error.readings = [first_text, second_text]
+        raise error
+    if strict:
+        turn["tts_recovery_evidence"] = dict(primary=first_text, alternative=second_text,
+                                              dictionary_version=ENTITY_READING_VERSION,
+                                              alternative_asr=checked[2])
+    return checked
 
 
 def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: EditingModel,
              speech: LocalSpeech, *, available_end: float | None = None, build_captions=True,
              raw_root: Path | None = None, russian_pronunciation: bool = False,
-             alternate_take: bool = False, narration_style=None, nearby=()) -> tuple[Path, dict, list[dict]]:
+             alternate_take: bool = False, narration_style=None, nearby=(),
+             verified_english=None, cache_only=False) -> tuple[Path, dict, list[dict]]:
     from . import narration
     from .speech_integrity import FISH_GLOSSARY_VERSION, russian_fish_text
     original = turn["russian"]
@@ -1391,6 +1424,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     target = work / f"{identity}.wav"
     limit = turn["end"] - turn["start"]
     result = dict(turn)
+    if verified_english:
+        result["verified_english"] = verified_english
     if text != result["russian"] or narration_style:
         result["synthesis_text"] = text
     if narration_style:
@@ -1403,8 +1438,23 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     raw = raw_root / f"{raw_key}.wav"
     trimmed = work / f"{identity}.trimmed.wav"
     tmp = work / f"{identity}.partial.wav"
+    failure_file = work / f"{identity}.qa.json"
+    failure_key = None
+    if assemble_dub_verification.get():
+        from .dub_recovery import ENTITY_READING_VERSION
+        failure_key = [ENTITY_READING_VERSION, verified_english, str(cached_dub_verifier() or "")]
+        failed = read_json(failure_file)
+        if failed and raw.is_file() and failed["key"] == failure_key and failed["raw_sha256"] == source_hash(raw):
+            error = DubVerificationError(failed["message"], recognized=failed["recognized"],
+                                         timing_status=failed["timing_status"], alignment=failed["alignment"],
+                                         silent=failed["silent"])
+            error.readings = failed["readings"]
+            raise error
     try:
         if not raw.is_file():
+            if cache_only:
+                from .dub_recovery import CachedTakeUnavailable
+                raise CachedTakeUnavailable()
             pending = raw.with_suffix(".partial")
             dispatch = raw.with_suffix(".request")
             if dispatch.exists():
@@ -1439,7 +1489,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
         ffmpeg("-i", str(raw), "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(trimmed))
         raw_length = dub_timing.trim_digital_silence(trimmed)
         if not raw_length:
-            raise DubVerificationError("Fish Audio вернул тишину.")
+            raise DubVerificationError("Fish Audio вернул тишину.", silent=True)
         if available_end is not None and raw_length > limit:
             limit += min(max(0., available_end - turn["end"]), 1., raw_length - limit)
         usable = max(0.04, limit - .035)
@@ -1481,7 +1531,15 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
             result["narration_quality"] = narration.quality(raw_length,actual,tempo,build_captions)
         tmp.replace(target)
         write_json(meta, {"turn": result, "wav_sha256": source_hash(target)})
+        failure_file.unlink(missing_ok=True)
         return target, result, cues
+    except DubVerificationError as error:
+        if failure_key and raw.is_file():
+            write_json(failure_file, dict(key=failure_key, raw_sha256=source_hash(raw),
+                                          message=str(error), recognized=error.recognized, readings=error.readings,
+                                          timing_status=error.timing_status, alignment=error.alignment,
+                                          silent=error.silent))
+        raise
     finally:
         trimmed.unlink(missing_ok=True)
         tmp.unlink(missing_ok=True)

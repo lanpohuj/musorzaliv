@@ -174,6 +174,11 @@ def run(job):
     worker = Worker(job.folder, job.output.parent)
     state = job.read()
     focus = state.get("prepare_focus_ids")
+    if state.get("studio_finalize") and focus is not None:
+        manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
+        focus = [c["id"] for c in state["clips"] if c["id"] in focus
+                 and not current_batch_export(worker, state, c, manifest.get(c["id"]))]
+        state = worker.update(prepare_focus_ids=focus)
     verification = assemble_dub_verification.set(bool(state.get("studio_finalize")))
     scope = active_budget.set(Budget(job.folder, state.get("budget_usd") if focus is None
                                     else state.get("prepare_budget_limit")))
@@ -193,9 +198,12 @@ def run(job):
                     worker.update(batch_active_clip=clip["id"])
                     worker.progress("Подготавливаю заголовки",i,len(queue))
                     try:
-                        if model is None and editor.analysis_config()[2]:
-                            model = editor.create_editor()
-                        clip["overlay_title"] = worker.prepare_public_title(clip,model,used)
+                        def title_model():
+                            nonlocal model
+                            if model is None and editor.analysis_config()[2]:
+                                model = editor.create_editor()
+                            return model
+                        clip["overlay_title"] = worker.prepare_public_title(clip,title_model,used)
                         used.add(clip["overlay_title"]["text"].casefold())
                         clip.pop("title_error",None)
                     except BudgetExceeded as error:
@@ -243,9 +251,10 @@ def run(job):
                 blocks = clip.get("translation_blocks", [])
                 for block in blocks:
                     if retryable_audio_review(block):
-                        block["timing_status"] = "ready"
-                if blocks and not clip.get("scripted"):
-                    coverage.publish(clip, blocks)
+                        block["timing_status"] = "rechecking_audio"
+                if blocks and (not clip.get("scripted") or any(
+                        block["timing_status"] == "rechecking_audio" for block in blocks)):
+                    coverage.publish(clip, blocks, audio_pending=True)
             worker.update(clips=state["clips"])
         if blocked is None and job.read()["auto_stage"] == "script":
             try:

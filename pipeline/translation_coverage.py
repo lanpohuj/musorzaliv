@@ -269,7 +269,7 @@ def timing(blocks, duration):
         if not bounded or not (0 <= start < end <= duration+.001 and end-start >= (.15 if joins_previous else .17)
                                and start <= source_end+.5 and end >= source_start-.5):
             block["timing_status"] = "misaligned"
-        elif block.get("timing_status") not in {"tts_review", TIMING_REVIEW}:
+        elif block.get("timing_status") not in {"tts_review", TIMING_REVIEW, "rechecking_audio"}:
             block["timing_status"] = "ready"
     active = []
     for right in sequence:
@@ -285,8 +285,8 @@ def ordered(blocks):
     return sorted(blocks, key=lambda b: (b["start"], b["end"], b["source_rows"][0]))
 
 
-def ready(blocks):
-    return bool(blocks) and all(b["coverage_status"] in {"equivalent", "human_verified"} and b["timing_status"] == "ready"
+def ready(blocks, *, audio_pending=False):
+    return bool(blocks) and all(b["coverage_status"] in {"equivalent", "human_verified"} and (b["timing_status"] == "ready" or audio_pending and b["timing_status"] == "rechecking_audio")
                and usable_text(b["adapted_text"]) for b in blocks)
 
 
@@ -338,7 +338,7 @@ def refresh_review_counts(clip):
                 translation_suspicions=counts["suspected"])
 
 
-def publish(clip, blocks):
+def publish(clip, blocks, *, audio_pending=False):
     for block in blocks:
         issue = surface_issue(block) if block["adapted_text"] else None
         if issue and (block["coverage_status"] != "human_verified" or issue["structural_kind"] == "english"):
@@ -350,7 +350,7 @@ def publish(clip, blocks):
                 and right["coverage_status"] != "human_verified"):
             right.update(coverage_status="suspected", reason="Русский текст дублирует соседний исходный блок.")
     timing(blocks, clip["end"]-clip["start"])
-    complete = ready(blocks)
+    complete = ready(blocks, audio_pending=audio_pending)
     clip.update(translation_blocks=blocks, translation_status="verified" if complete else NEEDS_REVIEW,
                 scripted=complete,
                 turns=[dict(translation_id=b["id"], start=b["start"], end=b["end"], role=b["speaker"] if b["speaker"] in {"streamer", "guest"} else "streamer",
@@ -407,6 +407,43 @@ def delivery_repair_block(turn, blocks):
 
 def compact_dub(block, call, *, available_seconds):
     return repair_dub_text(block, call, "compact-dub", dict(available_seconds=round(available_seconds, 2)))
+
+
+class EvidenceRepairLine(BaseModel):
+    id: str
+    text: str
+    repair_type: Literal["NO_TEXT_CHANGE_REQUIRED", "COMPACT_DELIVERY"]
+    explanation: str
+
+
+class EvidenceRepairBatch(BaseModel):
+    lines: list[EvidenceRepairLine]
+
+
+def evidence_grounded_compact(block, call, *, available_seconds, previous, following, readings):
+    if block.get("manual_text"):
+        return None
+    row = dict(id=block["id"], source=block.get("verified_source_text") or block["source_text"],
+               russian=block["adapted_text"], full=block["translated_text"])
+    context = dict(available_seconds=round(available_seconds, 2), issue="TIMING_OVERFLOW",
+                   previous=previous, following=following, recognized=readings)
+    proposals = unique_lines(call("evidence-grounded-dub-repair", [row], context,
+                                 EvidenceRepairBatch).lines, {row["id"]})
+    item = proposals.get(row["id"])
+    if not item or item.repair_type != "COMPACT_DELIVERY" or not usable_text(item.text):
+        return None
+    revised = item.text.strip()
+    if len(revised) >= len(row["russian"]) or tokens(revised) == tokens(row["russian"]):
+        return None
+    from .dub_recovery import critical_tokens
+    if critical_tokens(revised) != critical_tokens(row["russian"]):
+        return None
+    audits = unique_lines(call("audit-evidence-grounded-dub-repair", [dict(row, russian=revised)],
+                              context, AuditBatch).lines, {row["id"]})
+    if coverage(dict(block, source_text=row["source"], adapted_text=revised),
+                audits.get(row["id"]))["coverage_status"] == "equivalent":
+        return revised
+    return None
 
 
 def pronunciation_candidates(block, call, recognized):

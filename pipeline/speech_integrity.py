@@ -144,6 +144,53 @@ SPOKEN_THOUSAND_REMAINDER = re.compile(
 )
 
 
+RUSSIAN_MONTHS = dict(zip(
+    "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(),
+    range(1, 13), strict=True))
+ORDINAL_DAYS = dict(zip(
+    "первое второе третье четвертое пятое шестое седьмое восьмое девятое десятое".split(),
+    range(1, 11), strict=True))
+
+
+def calendar_notation(text):
+    def date_key(day, month, year):
+        from datetime import date
+        try:
+            stamp = date(int(year), int(month), int(day))
+        except ValueError:
+            return None
+        return f" дата {stamp.day} месяц {stamp.month} год {stamp.year} "
+
+    def written(match):
+        return date_key(*match.groups()) or match[0]
+
+    def spoken(match):
+        day = ORDINAL_DAYS.get(match[1].casefold().replace("ё", "е"), match[1])
+        return date_key(day, RUSSIAN_MONTHS[match[2].casefold()], match[3]) or match[0]
+
+    text = re.sub(r"(?<![\w.])(\d{1,2})\.(\d{1,2})\.(\d{4})\b", written, text)
+    months = "|".join(RUSSIAN_MONTHS)
+    days = "|".join(ORDINAL_DAYS).replace("четвертое", "четв[её]ртое")
+    return re.sub(rf"\b(\d{{1,2}}|{days})\s+({months})\s+(\d{{4}})(?:\s+года)?\b", spoken, text,
+                  flags=re.I)
+
+
+def spoken_number_text(text):
+    """Keep meaningful notation before tokenization strips punctuation."""
+    text = calendar_notation(text)
+    currencies = {"$": "долларов", "€": "евро", "₽": "рублей", "£": "фунтов"}
+    text = re.sub(r"([$€₽£])\s*(\d+(?:[ \u00a0\u202f]\d{3})*)",
+                  lambda m: f"{m[2]} {currencies[m[1]]}", text)
+    text = re.sub(r"(\d)\s*([$€₽£])", lambda m: f"{m[1]} {currencies[m[2]]}", text)
+    text = GROUPED_CARDINAL.sub(lambda m: "".join(m[0].split()), text)
+    text = re.sub(r"\b(\d+)\s*[–—-]\s*(\d+)\b", r"от \1 до \2", text)
+    text = re.sub(r"(?<=\d)\s*%", " процентов", text)
+    text = re.sub(r"\bпроцент(?:а|ов|ы)?\b", "процентов", text, flags=re.I)
+    text = re.sub(r"(?<=\d)[,.](?=\d)", " десятичнаядоля ", text)
+    return re.sub(r"(?<!\w)[−-](?=\d)", " минус ", text)
+
+
+
 def same_unsubtitled_speech(expected, actual):
     """Compare equivalent readings without needing a one-to-one caption alignment."""
     def normalized(text):
@@ -179,8 +226,6 @@ def same_unsubtitled_speech(expected, actual):
         text = re.sub(r"\b(?:every\s*ride\s*\.?\s*me)\b", "everyrideme", text)
         text = re.sub(r"\b(?:йосемити|yosemite)\b", "йосемити", text)
         text = re.sub(r"\b(?:в ла перле|в лаперле)\b", "в лаперле", text)
-        text = re.sub(r"\b(?:фелипе|фелипом|филиппе)\b", "фелипе", text)
-        text = re.sub(r"\b(?:power\s*play|пауэр[- ]плея)\b", "powerplay", text)
         text = re.sub(r"\b(?:хот[- ]род [«]?32 хастлер|hot rod 32 hustler)\b", "хотрод32хастлер", text)
         text = re.sub(r"(?<=я вынес )полок(?= украшений почти на\b)", "с полок", text)
         text = re.sub(r"(?<=литл[- ])кьюбе\b", "кюбе", text)
@@ -191,7 +236,7 @@ def same_unsubtitled_speech(expected, actual):
                       lambda match: "".join(str(digits.index(word)) for word in tokens(match[0])), text)
         text = re.sub(r"\b(?:двадцати|20[ -]*)(?=процентн)", "20", text)
         text = re.sub(r"\b(?:эври райд ми|everyrideme|everywrite *\.? *me)\b", "everyrideme", text)
-        text = re.sub(r"(?<=\d)\s*%", " процентов", text)
+        text = spoken_number_text(text)
         text = DURATION_COMPOUND.sub(lambda m: f"{RUSSIAN_CARDINAL_TOKENS[m[1]]} {m[2]}", text)
         text = DURATION_NUMERIC_SUFFIX.sub(r"\1 \2", text)
         text = GROUPED_CARDINAL.sub(lambda m: "".join(m[0].split()), text)
@@ -203,6 +248,9 @@ def same_unsubtitled_speech(expected, actual):
                        + int(RUSSIAN_CARDINAL_TOKENS[hundred])
                        + int(RUSSIAN_CARDINAL_TOKENS.get(remainder,remainder)))
         text = SPOKEN_THOUSAND_REMAINDER.sub(full_number,text)
+        cardinal = rf"(?:\d{{1,3}}|{CARDINAL_REMAINDER}|{CARDINAL_HUNDREDS})"
+        text = re.sub(rf"\bот ({cardinal}) до ({cardinal}) ({'|'.join(sorted(THOUSAND_FORMS))})\b",
+                      r"от \1 \3 до \2 \3", text)
         words = tokens(text)
         words = [RUSSIAN_CARDINAL_TOKENS.get(word, word) for word in words]
         result = []

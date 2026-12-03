@@ -969,6 +969,11 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
             turn_intervals = (dialogue["source_speech"] if dialogue is not None else
                               [(t["start"], t["end"]) for t in turns if t.get("russian")])
             duck_expr = build_ducking_volume_expr(turn_intervals, base_vol=0.78, duck_vol=0.16, fade=0.10)
+            tails = (dialogue or {}).get("verified_source_tails", [])
+            if tails:
+                tail_expr = build_ducking_volume_expr([(r["start"], r["end"]) for r in tails],
+                                                       base_vol=1., duck_vol=.22, fade=.08)
+                duck_expr = f"({duck_expr})*({tail_expr})"
             graph.extend([
                 f"[1:a]{sound},asplit=2[key][dub]",
                 f"[original]volume=eval=frame:volume='{duck_expr}'[quiet]",

@@ -81,6 +81,7 @@ def delivery_turns(turns, split=None):
     def can_join(left, right):
         return (left.get("translation_id") and right.get("translation_id")
                 and left["role"] == right["role"] and left["emotion"] == right["emotion"]
+                and left.get("voice_assignment") != "default" and right.get("voice_assignment") != "default"
                 and min(left["end"]-left["start"], right["end"]-right["start"]) < .9
                 and 0 <= right["start"]-left["end"] <= .45 and right["end"]-left["start"] <= 12
                 and (split is None or not left["start"] < split < right["end"]))
@@ -89,7 +90,8 @@ def delivery_turns(turns, split=None):
     for index, turn in enumerate(turns):
         previous = delivery[-1] if delivery else None
         following = turns[index+1] if index+1 < len(turns) else None
-        bridge = turn["english"].rstrip().endswith("?") and turn["end"]-turn["start"] < .9
+        bridge = (turn["english"].rstrip().endswith("?") or
+                  turn["english"].strip().casefold() in {"now,", "so,", "well,"}) and turn["end"]-turn["start"] < .9
         if (previous and can_join(previous, turn)
                 and not (bridge and following and can_join(turn, following))):
             joined = dict(previous, end=turn["end"], english=f'{previous["english"]} {turn["english"]}',
@@ -186,6 +188,26 @@ def uncovered_speech(spans, timeline, minimum=SPEECH_GAP_SECONDS):
         if end-cursor >= minimum:
             gaps.append([round(cursor, 3), round(end, 3)])
     return gaps
+
+
+def verified_source_tails(gaps, timeline, clip_start):
+    """A fully translated source slot may outlast its complete Russian reading."""
+    confirmed = []
+    for lo, hi in gaps:
+        for turn in timeline:
+            source = turn.get("source_span") or {}
+            words = turn.get("heard_words")
+            if (not words or not source.get("rows") or not turn.get("translation_id")
+                    and not turn.get("semantic_ids")):
+                continue
+            if (source["start"]-clip_start <= lo+.002 and hi <= source["end"]-clip_start+.002
+                    and abs(turn["start"]+words[-1]["end"]-lo) <= .003
+                    and turn["start"] <= source["start"]-clip_start+.45):
+                confirmed.append(dict(start=lo, end=hi, source_rows=source["rows"],
+                                      semantic_ids=turn.get("semantic_ids") or [turn["translation_id"]]))
+                break
+    return confirmed
+
 
 
 def final_speech_windows(timeline):

@@ -131,8 +131,6 @@ function studioRanges(clip) {
 function studioCard(item, busy) {
   const {clip, story} = item;
   const ready = studioExport(clip);
-  const problem = clip?.manual_error || clip?.dub_gaps?.length
-    || state.job.restyle_issues?.[clip?.id] || state.job.auto_issues?.find(r => r.id === clip?.id)?.reason;
   const status = studioTechnical(clip);
   const img = element("img", {src: studioThumb(item.key), loading: "lazy", alt: ""});
   img.addEventListener("error", () => img.remove(), {once:true});
@@ -147,11 +145,6 @@ function studioCard(item, busy) {
       : story?.category === "recommended" ? "Выбран · рекомендация AI" : "Выбран")
       : story?.decision === "rejected" ? "Отклонён вами" : "Не выбран";
   const controls = element("div", {className:"workspace-card-actions"}, [choose, edit]);
-  if (problem && !ready && clip?.selected && state.job.studio_finalized) {
-    const retry = button("Повторить исправление", () => studioAssemble([clip.id]));
-    retry.disabled = busy;
-    controls.append(retry);
-  }
   return element("article", {className:"workspace-card"}, [
     element("div", {className:"workspace-cover"}, [img,
       element("span", {className:"workspace-status" + (ready ? " is-ready" : ""), textContent:status})]),
@@ -244,10 +237,7 @@ function renderWorkspace(job) {
     edit.disabled = !selected.length;
     actions.push(edit);
     if (selected.some(c => !c.appearance_current)) {
-      const label = job.studio_finalized && issues.size
-        ? "Автоматически исправить и продолжить"
-        : "Подготовить и собрать " + selected.length + " клипов";
-      const build = button(label,() =>
+      const build = button("Подготовить и собрать выбранные",() =>
         studioAssemble(selected.map(c => c.id)),"primary");
       build.disabled = busy;
       actions.push(build);
@@ -435,7 +425,7 @@ function studioEditor(clip, presets) {
   settings.addEventListener("toggle", () => { openAdvanced = settings.open; });
   const save = button("Сохранить оформление", () => commit(false), "primary");
   const build = button("Пересобрать клип", () => studioRefresh(() => studioAction("rebuild",{restyle_clip:clip.id})));
-  const buildBatch = button("Подготовить и собрать", () =>
+  const buildBatch = button("Подготовить и собрать выбранные", () =>
     studioAssemble(state.job.clips.filter(c => c.selected).map(c => c.id)),"primary");
   const applySelected = button("Применить к выбранным", () => commit(true));
   const undo = button("Отменить правку", () => stepHistory(past,future));
@@ -720,7 +710,6 @@ function studioEditor(clip, presets) {
     const busy = active.has(state.job.status);
     const picked = state.job.clips.filter(c => c.selected);
     const selected = picked.length;
-    buildBatch.textContent = "Подготовить и собрать " + selected + " клипов";
     buildBatch.hidden = !selected || !picked.every(c => c.appearance) || picked.every(c => c.appearance_current);
     buildBatch.disabled = busy || dirty;
     applySelected.textContent = "Применить ко всем выбранным" + (selected ? " · " + selected : "");
