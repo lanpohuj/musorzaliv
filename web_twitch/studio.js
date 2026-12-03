@@ -204,7 +204,10 @@ function apply(job, keepDraft = false, fromPoll = false) {
   if (progress) {
     const counts = progress.total ? " · " + progress.done + "/" + progress.total : "";
     const batchPosition = progress.total ? " · " + Math.min(progress.done+1,progress.total) + " из " + progress.total : "";
-    $("progress-text").textContent = job.operation === "assemble" ? progress.message + batchPosition
+    const batchIds = new Set(job.prepare_focus_ids || []);
+    const batchReady = job.clips?.filter(c => batchIds.has(c.id) && c.appearance_current).length || 0;
+    const batchSummary = batchIds.size ? " · Готово " + batchReady + " из " + batchIds.size : "";
+    $("progress-text").textContent = job.operation === "assemble" ? progress.message + batchPosition + batchSummary
       : job.automatic_mode ? (automaticLabel || progress.message) + counts
       : progress.message + counts + analysisProgress(progress);
     const bar = $("progress").querySelector("progress");

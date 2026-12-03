@@ -107,6 +107,8 @@ class Job:
     @cached_property
     def source_verifier(self):
         path = os.environ.get("TWITCH_SOURCE_VERIFIER_PATH") or os.environ.get("TWITCH_TTS_VERIFIER_PATH")
+        if not path and self.read().get("studio_finalize"):
+            path = editor.cached_dub_verifier()
         if path and (Path(path) / "model.bin").is_file():
             settings = dict(self.local_speech._resolve_transcriber_cfg(), model_size=path)
             return editor.LocalSpeech({"whisper": settings})
@@ -1018,10 +1020,29 @@ class Job:
                 merged = asr_review.SpeechRows(transcript, dict(transcript.review, intervals=remaining,
                                                                status="uncertain" if remaining else "success"))
                 method = "independent_boundary_agreement"
+            evidence = {}
+            if (merged is None and verifier and issue["reason"] == "vad_without_asr"
+                    and 0 < hi-lo <= .7 and abs(hi-clip["end"]) <= .025
+                    and self.read().get("studio_finalize") and transcript.review.get("language") == "en"):
+                source_end = self.read()["source_info"]["duration"]
+                before, after = max(clip["start"], hi-3.2), min(source_end, hi+3.3)
+                if after > hi+.5:
+                    primary = self._reviewed_speech(speech, folder, True, before, after, "en", False,
+                                                    fingerprint=fingerprint)
+                    alternate = self._reviewed_speech(verifier, folder, True, before, after, "en", False,
+                                                      fingerprint=fingerprint)
+                    if asr_review.confirmed_next_section_cut(transcript, primary, alternate, clip["start"],
+                                                            before, lo, hi):
+                        remaining = [row for row in transcript.review["intervals"] if row is not issue]
+                        merged = asr_review.SpeechRows(transcript, dict(transcript.review, intervals=remaining,
+                                                                       status="uncertain" if remaining else "success"))
+                        method = "independent_partial_next_section_cut"
+                        evidence = dict(context_bounds=[before,after], context_cache=[primary.cache_name,
+                                                                                       alternate.cache_name])
             if merged is not None:
                 merged.cache_name = transcript.cache_name
                 merged.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []),
-                    dict(bounds=[lo, hi], cache_name=retry.cache_name, asr=retry_provenance, method=method)]
+                    dict(bounds=[lo, hi], cache_name=retry.cache_name, asr=retry_provenance, method=method, **evidence)]
                 transcript = merged
         pending = transcript.review["intervals"]
         if (verifier and 0 < len(pending) <= 4 and all(
@@ -1340,6 +1361,8 @@ class Job:
         used = set()
         try:
             for n, clip in enumerate(selected, 1):
+                if data.get("studio_finalize"):
+                    self.update(batch_active_clip=clip["id"])
                 self.progress(f"Адаптация реплик · клип {n} из {len(selected)}", n - 1, len(selected))
                 try:
                     has_audio = data["source_info"]["audio"]
@@ -1500,8 +1523,9 @@ class Job:
             if result["origin"] != "ai":
                 raise media.EditError("Заголовок ещё не подготовлен. Модель не вернула три пригодных варианта.")
             return response,usage
+        trace = SelectionTrace(self.folder,source_hash(self.source),state["source_info"]["duration"],"editorial-title")
         answer,_ = self._cloud_cache(["studio-public-title-v1",clip["id"],generation,context],
-                                     editor.OverlayTitles,generate)
+                                     editor.OverlayTitles,generate,trace=trace)
         result = title_result(answer.model_dump(),"",used=exclude,editorial=True)
         if result["origin"] != "ai":
             raise media.EditError("Заголовок ещё не подготовлен. Варианты повторяются в подборке.")
@@ -2243,6 +2267,8 @@ class Job:
 
         failures = []
         for n, clip in enumerate(clips, 1):
+            if data.get("studio_finalize"):
+                self.update(batch_active_clip=clip["id"])
             message = "Собираю MP4" if data.get("studio_finalize") else f"Экспорт 1080×1920 · {n} из {len(clips)}"
             self.progress(message, n - 1, len(clips))
             if incremental:

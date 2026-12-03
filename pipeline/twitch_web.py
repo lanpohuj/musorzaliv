@@ -1119,7 +1119,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 return manager.start(job, action, river_confirmation=options.river_confirmation, changes=dict(
                     prepare_focus_ids=[c["id"] for c in clips], prepare_budget_limit=cap, prepare_defer_export=False,
                     studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
-                    batch_editorial_titles=True,
+                    batch_editorial_titles=not state.get("manual_mode") or state.get("dubbing",True),
                     translation_focus=None, preview_focus=None,
                     reuse_translations_only=False,
                     voices=(state.get("voices") or manager.reusable_voices(state)) if state.get("dubbing") else state.get("voices"),

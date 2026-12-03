@@ -247,6 +247,36 @@ def confirm_contextual_coverage(original, alternate, offset, start, end):
     return matching == 1
 
 
+def confirmed_next_section_cut(original, primary, alternate, clip_start, window_start, gap_start, clip_end):
+    """Confirm a clipped opening marker without deleting or inventing a full word."""
+    def words(rows):
+        return [word for row in rows for word in row.get("words", []) if tokens(word["word"])]
+
+    tail = words(original)[-2:]
+    if len(tail) != 2 or not tail[-1]["word"].strip().endswith((".", "!", "?")):
+        return False
+    for rows in (primary, alternate):
+        context = words(rows)
+        for index, marker in enumerate(context[2:-1], start=2):
+            digit = context[index+1]
+            previous = context[index-2:index]
+            if (tokens(marker["word"]) != ["number"]
+                    or tokens(digit["word"]) not in [[n] for n in "one two three four five six seven eight nine ten".split()]
+                    or [tokens(w["word"]) for w in previous] != [tokens(w["word"]) for w in tail]):
+                continue
+            onset, finish = marker["start"] + window_start, marker["end"] + window_start
+            if (0 < clip_end-onset <= .12 and finish > clip_end+.025
+                    and digit["start"]+window_start >= clip_end
+                    and .25 <= onset-(previous[-1]["end"]+window_start) <= .8
+                    and abs(previous[-1]["end"]+window_start-gap_start) <= .12
+                    and abs(tail[-1]["end"]+clip_start-gap_start) <= .12
+                    and min(w.get("probability",0) for w in (*previous,marker,digit)) >= .8):
+                break
+        else:
+            return False
+    return True
+
+
 def merge_verified_retry(original, retry, offset, start, end, *, retry_start=None):
     """Keep accepted lines; a retry can fill a gap but cannot erase or overwrite a line."""
     if end-start > MAX_RETRY_SECONDS:

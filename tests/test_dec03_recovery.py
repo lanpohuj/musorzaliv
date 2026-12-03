@@ -22,3 +22,68 @@ class BatchRecoveryTests(unittest.TestCase):
             require_caption_data([], [{"text":"Слово","start":1,"end":1}], 2, speech=True)
         require_caption_data([], [{"text":"Слово","start":.5,"end":1}], 2, speech=True)
         require_caption_data([], [], 2, speech=False)
+
+    def test_caption_pixels_read_back_rendered_video(self):
+        import shutil
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from pipeline import twitch_media as media
+        from pipeline.studio_appearance import Appearance, appearance_data
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("FFmpeg unavailable")
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            target, plain = work / "with.mp4", work / "without.mp4"
+            media.write_ass(work / "captions.ass",
+                            [{"text":"Проверка русских субтитров","start":.2,"end":1.2}],
+                            duration=2, appearance=appearance_data(Appearance()))
+            for path, filters in [(target, ["-vf","ass=captions.ass"]),(plain, [])]:
+                media.ffmpeg("-f","lavfi","-i","color=c=0x224488:s=540x960:r=30:d=2",
+                             *filters,"-c:v","libx264","-pix_fmt","yuv420p",str(path),cwd=work)
+            self.assertTrue(media.verify_caption_pixels(target,work))
+            with self.assertRaisesRegex(media.EditError, "не совпали"):
+                media.verify_caption_pixels(plain,work)
+
+    def test_project_mode_updates_only_selected_clips_and_survives_readback(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from fastapi.testclient import TestClient
+        from pipeline.studio_appearance import render_mode
+        from pipeline.twitch_web import create_app
+        from pipeline.twitch_workflow import Jobs
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = Jobs(root/"jobs",root/"exports")
+            job = manager.create("", "Проверка режима", overlay_mode="title_only")
+            appearance = {"overlay_mode":"title_only","video":{"blur":12},"captions":{"size":76}}
+            clips = [dict(id=f"{i:020x}", start=float(i), end=float(i+1), selected=i<11,
+                          title=f"Эпизод {i}", appearance=appearance) for i in range(13)]
+            job.update(clips=clips)
+            with TestClient(create_app(manager),base_url="http://localhost") as api:
+                token = {"X-Twitch-Token":api.get("/api/status").json()["token"]}
+                response = api.put(f"/api/jobs/{job.id}/overlay-mode/subtitles_and_title",headers=token)
+                self.assertEqual(response.status_code,200,response.text)
+            restored = manager.get(job.id).read()
+            self.assertEqual(restored["overlay_mode"],"subtitles_and_title")
+            for clip in restored["clips"][:11]:
+                self.assertEqual(render_mode(restored,clip),"subtitles_and_title")
+                self.assertEqual(clip["appearance"]["video"]["blur"],12)
+                self.assertEqual(clip["appearance"]["captions"]["size"],76)
+            self.assertEqual(restored["clips"][11:],clips[11:])
+
+    def test_source_review_accepts_only_a_confirmed_partial_next_section_marker(self):
+        from pipeline.asr_review import confirmed_next_section_cut
+
+        def word(text, start, end):
+            return {"word":text,"start":start,"end":end,"probability":.95}
+
+        original = [{"words":[word("your",.8,1),word("money.",1,1.3)]}]
+        span = [{"words":[word("your",.8,1),word("money.",1,1.3),
+                          word("Number",1.84,2.12),word("four,",2.12,2.4),
+                          word("deal",2.4,2.6)]}]
+        self.assertTrue(confirmed_next_section_cut(original,span,span,10,10,11.3,11.9))
+        self.assertFalse(confirmed_next_section_cut(original,span,span,10,10,11.3,12.15))
+        wrong = [{"words":[*span[0]["words"][:2],word("Actually",1.84,2.12),*span[0]["words"][3:]]}]
+        self.assertFalse(confirmed_next_section_cut(original,span,wrong,10,10,11.3,11.9))

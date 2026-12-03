@@ -42,7 +42,9 @@ def clean_title(value):
 
 def public_title(value):
     title = clean_title(value)
-    return bool(re.search(r"[А-Яа-яЁё]", title) and not re.match(
+    russian = re.findall(r"[А-Яа-яЁё]+",title)
+    latin = re.findall(r"[A-Za-z]+",title)
+    return bool(russian and len(russian) >= len(latin) and not re.match(
         r"^(?:аргумент|фрагмент|сюжетная часть|эпизод|клип)\b",title,re.I))
 
 
@@ -58,7 +60,7 @@ def title_result(payload, evidence, *, used=(), start=0, editorial=False):
                 and all(norm != " ".join(re.findall(r"\w+", x.casefold())) for x in variants)):
             variants.append(title)
     available = [v for v in variants if v.casefold() not in used]
-    if len(variants) == 3 and available:
+    if ((3 <= len(variants) <= 5 if editorial else len(variants) == 3) and available):
         reason = payload.get("reason") or "Первый вариант по оценке модели"
         if available[0] != variants[0]:
             reason = "Лучший вариант модели, ещё не использованный в подборке"

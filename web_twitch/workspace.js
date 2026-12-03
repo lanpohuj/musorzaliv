@@ -101,7 +101,12 @@ $("open-diagnostics").addEventListener("click",studioDiagnostics);
 function studioTechnical(clip) {
   if (!clip) return "Не подготовлен";
   if (clip.appearance_current) return "Готов";
-  if (active.has(state.job.status) && state.job.prepare_focus_ids?.includes(clip.id)) return "В работе";
+  if (active.has(state.job.status) && state.job.prepare_focus_ids?.includes(clip.id)) {
+    if (state.job.batch_active_clip === clip.id)
+      return {script:"Готовлю перевод и заголовок",preview:"Озвучка и субтитры",
+        export:"Сборка и проверка MP4"}[state.job.auto_stage] || "В работе";
+    return "В очереди";
+  }
   if (clip.title_error) return "Не подготовлен заголовок";
   if (clip.asr_review?.intervals?.length && !clip.scripted) return "Нужно уточнить исходную речь";
   if (!clip.scripted && clip.translation_status && clip.dub_status !== "tts_review") return "Не готов перевод";

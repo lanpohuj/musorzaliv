@@ -4,7 +4,7 @@ import math
 from threading import Lock
 from uuid import uuid4
 
-from .river_analysis_state import RiverAnalysisStop
+from .river_analysis_state import RiverAnalysisStop, RiverUncertain
 from .speech_integrity import write_json
 from .twitch_editor import read_json
 
@@ -99,6 +99,7 @@ def preview_selected(worker):
         changes = {"preview_focus":clip["id"]}
         if state.get("studio_finalize"):
             changes["prepare_progress"] = [index,len(pending)]
+            changes["batch_active_clip"] = clip["id"]
         worker.update(**changes)
         try:
             worker.preview()
@@ -106,8 +107,10 @@ def preview_selected(worker):
             return error
         except BudgetExceeded as error:
             blocked = error
-        except RiverAnalysisStop:
-            raise
+        except RiverAnalysisStop as error:
+            if not state.get("batch_editorial_titles"):
+                raise
+            return error
         except EditError as error:
             current = worker.read()["clips"]
             item = next(c for c in current if c["id"] == clip["id"])
@@ -144,7 +147,9 @@ def publish_ready(worker):
         clip = next(c for c in state["clips"] if c["id"] == clip_id)
         entry = manifest.get(clip_id) or {}
         filename = entry.get("file")
-        if (filename and entry.get("qa_status") == "passed" and not clip.get("manual_error")
+        if not filename or clip.get("manual_error"):
+            continue
+        if (not state.get("batch_editorial_titles") or entry.get("qa_status") == "passed"
                 and entry.get("render_identity") == worker.preview_identity(state, clip)
                 and (worker.output / filename).is_file()):
             exported[clip_id] = filename
@@ -168,6 +173,7 @@ def run(job):
     verification = assemble_dub_verification.set(bool(state.get("studio_finalize")))
     scope = active_budget.set(Budget(job.folder, state.get("budget_usd") if focus is None
                                     else state.get("prepare_budget_limit")))
+    blocked = None
     try:
         if state.get("batch_editorial_titles") and focus is not None and state["auto_stage"] == "script":
             from . import twitch_editor as editor
@@ -180,6 +186,7 @@ def run(job):
             model = None
             try:
                 for i, clip in enumerate(queue):
+                    worker.update(batch_active_clip=clip["id"])
                     worker.progress("Подготавливаю заголовки",i,len(queue))
                     try:
                         if model is None and editor.analysis_config()[2]:
@@ -187,8 +194,11 @@ def run(job):
                         clip["overlay_title"] = worker.prepare_public_title(clip,model,used)
                         used.add(clip["overlay_title"]["text"].casefold())
                         clip.pop("title_error",None)
-                    except RiverAnalysisStop as error:
+                    except BudgetExceeded as error:
                         clip["title_error"] = f"Заголовок ещё не подготовлен. {error}"
+                    except RiverAnalysisStop as error:
+                        blocked = error
+                        break
                     except EditError as error:
                         clip["title_error"] = str(error)
                     worker.update(clips=state["clips"])
@@ -233,8 +243,7 @@ def run(job):
                 if blocks and not clip.get("scripted"):
                     coverage.publish(clip, blocks)
             worker.update(clips=state["clips"])
-        blocked = None
-        if job.read()["auto_stage"] == "script":
+        if blocked is None and job.read()["auto_stage"] == "script":
             try:
                 if state.get("dubbing") and any(c["selected"] for c in job.read()["clips"]):
                     if state.get("auto_retry_clip"):
@@ -242,9 +251,13 @@ def run(job):
                     worker.script()
             except BudgetExceeded as error:
                 blocked = error
+            except RiverAnalysisStop as error:
+                if not state.get("batch_editorial_titles"):
+                    raise
+                blocked = error
             if blocked is None:
                 worker.update(auto_stage="preview")
-        if not isinstance(blocked, ProviderBalanceExhausted) and job.read()["auto_stage"] in {"script", "preview"}:
+        if (blocked is None or type(blocked) is BudgetExceeded) and job.read()["auto_stage"] in {"script", "preview"}:
             blocked = preview_selected(worker) or blocked
             if blocked is None:
                 worker.update(auto_stage="export")
@@ -267,7 +280,8 @@ def run(job):
         state, exported = publish_ready(worker)
         files = list(dict.fromkeys([*(state.get("files") or []), *exported.values()])) if focus is not None else list(exported.values())
         if blocked is not None:
-            job.update(status="paused", files=files, export_focus_ids=None, error=str(blocked), progress=None)
+            job.update(status="paused", files=files, export_focus_ids=None, error=str(blocked), progress=None,
+                       **({"river_uncertain":blocked.pending} if isinstance(blocked,RiverUncertain) else {}))
             return
         issues = ([row for row in state.get("auto_issues", []) if row["id"] not in focus] if focus is not None else
                   [dict(id=row["story_id"], title=row["title"], status="NEEDS_ATTENTION", reason=row["review_error"])
