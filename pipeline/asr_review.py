@@ -268,7 +268,7 @@ def confirmed_next_section_cut(original, primary, alternate, clip_start, window_
             if (0 < clip_end-onset <= .12 and finish > clip_end+.025
                     and digit["start"]+window_start >= clip_end
                     and .25 <= onset-(previous[-1]["end"]+window_start) <= .8
-                    and abs(previous[-1]["end"]+window_start-gap_start) <= .12
+                    and abs(previous[-1]["end"]+window_start-gap_start) <= .15
                     and abs(tail[-1]["end"]+clip_start-gap_start) <= .12
                     and min(w.get("probability",0) for w in (*previous,marker,digit)) >= .8):
                 break

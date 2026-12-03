@@ -84,6 +84,8 @@ class BatchRecoveryTests(unittest.TestCase):
                           word("Number",1.84,2.12),word("four,",2.12,2.4),
                           word("deal",2.4,2.6)]}]
         self.assertTrue(confirmed_next_section_cut(original,span,span,10,10,11.3,11.9))
+        jitter = [{"words":[span[0]["words"][0],word("money.",1,1.42),*span[0]["words"][2:]]}]
+        self.assertTrue(confirmed_next_section_cut(original,jitter,span,10,10,11.3,11.9))
         self.assertFalse(confirmed_next_section_cut(original,span,span,10,10,11.3,12.15))
         wrong = [{"words":[*span[0]["words"][:2],word("Actually",1.84,2.12),*span[0]["words"][3:]]}]
         self.assertFalse(confirmed_next_section_cut(original,span,wrong,10,10,11.3,11.9))
