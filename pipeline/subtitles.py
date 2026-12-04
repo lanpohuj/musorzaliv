@@ -7,10 +7,9 @@ Features:
 """
 
 import os
-import re
 from typing import List, Dict, Any, Optional, Tuple
 
-
+from .caption_display import normalize_caption_display_text
 from .overlay import legacy_layers, title_event, title_style
 
 
@@ -75,8 +74,8 @@ class SubtitleGenerator:
         for w in clip_words:
             rw_start = max(0.0, w["start"] - clip_start)
             rw_end = max(rw_start + 0.1, w["end"] - clip_start)
-            clean_word = re.sub(r"[^\w\s\?!,\.-]", "", w["word"]).strip().upper()
-            if clean_word:
+            clean_word = w["word"].strip().upper()
+            if normalize_caption_display_text(clean_word):
                 rel_words.append({
                     "word": clean_word,
                     "start": rw_start,
@@ -118,7 +117,7 @@ class SubtitleGenerator:
                     # Frame line with active word highlighted
                     line_parts = []
                     for j, other_w in enumerate(group):
-                        w_text = other_w["word"].replace("\\", "")
+                        w_text = normalize_caption_display_text(other_w["word"]).upper()
                         if j == k:
                             line_parts.append(f"{{\\c{self.highlight_color}}}{w_text}{{\\c{self.sub_color}}}")
                         else:
@@ -130,7 +129,7 @@ class SubtitleGenerator:
                     events.append(f"Dialogue: 0,{s_str},{e_str},Subtitle,,0,0,0,,{ass_text}")
             else:
                 # Static group line
-                full_text = " ".join(w["word"].replace("\\", "") for w in group)
+                full_text = " ".join(normalize_caption_display_text(w["word"]).upper() for w in group)
                 s_str = format_ass_time(max(0.0, (g_start - time_offset) / speed))
                 e_str = format_ass_time(max(0.3 / speed, (g_end - time_offset) / speed))
                 events.append(f"Dialogue: 0,{s_str},{e_str},Subtitle,,0,0,0,,{full_text}")

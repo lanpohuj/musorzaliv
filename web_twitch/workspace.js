@@ -890,16 +890,19 @@ function studioEditor(clip, presets) {
 
   function captionCorrectionPanel() {
     const source = config?.caption_source_preview ? [] : config?.captions || [];
-    const select = element("select",{},source.map((word,index) =>
-      new Option(word.start.toFixed(2)+" с · "+word.text,String(index))));
+    const options = source.flatMap((word,index) => {
+      const display = normalizeCaptionDisplayText(word.text);
+      return display ? [new Option(word.start.toFixed(2)+" с · "+display,String(index))] : [];
+    });
+    const select = element("select",{},options);
     const text = element("input",{type:"text",maxLength:160});
     const start = element("input",{type:"number",min:0,step:"any"});
     const end = element("input",{type:"number",min:0,step:"any"});
     const feedback = element("p",{className:"muted",role:"status"});
     const pick = () => {
       const word = previewWords()[Number(select.value)];
-      if (!word) return;
-      text.value = word.text;
+      if (select.selectedIndex < 0 || !word) return;
+      text.value = normalizeCaptionDisplayText(word.text);
       start.value = word.start;
       end.value = word.end;
       feedback.textContent = "";
@@ -915,7 +918,8 @@ function studioEditor(clip, presets) {
     const actions = [
       button("Слово у указателя",() => {
         const at = sourceTime(duration()*point/100);
-        const index = previewWords().findIndex(word => word.start <= at && at < word.end);
+        const index = previewWords().findIndex((word, index) => word.start <= at && at < word.end &&
+          options.some(option => Number(option.value) === index));
         if (index < 0) {
           feedback.textContent = "В этой точке нет сохранённой метки слова.";
           return;
@@ -927,11 +931,14 @@ function studioEditor(clip, presets) {
         const index = Number(select.value);
         const words = previewWords();
         const base = source[index];
-        const word = {text:text.value.trim(),start:start.valueAsNumber,end:end.valueAsNumber};
+        if (select.selectedIndex < 0 || !base) return;
+        const display = normalizeCaptionDisplayText(text.value);
+        const word = {text:display === normalizeCaptionDisplayText(words[index].text) ? words[index].text : text.value.trim(),
+          start:start.valueAsNumber,end:end.valueAsNumber};
         const changeTiming = word.start !== base.start || word.end !== base.end;
         const lo = words[index-1]?.end ?? 0;
         const hi = words[index+1]?.start ?? rangeEnd-rangeStart;
-        if (!word.text || changeTiming && !(lo <= word.start && word.start < word.end && word.end <= hi)) {
+        if (!display || changeTiming && !(lo <= word.start && word.start < word.end && word.end <= hi)) {
           feedback.textContent = "Введите текст и укажите интервал между соседними словами.";
           return;
         }
@@ -941,7 +948,7 @@ function studioEditor(clip, presets) {
       }),
       button("Вернуть исходную метку",() => update(captionEdits.filter(edit => edit.index !== Number(select.value)))),
     ];
-    return element("details",{className:"studio-caption-correction",hidden:!source.length},[
+    return element("details",{className:"studio-caption-correction",hidden:!options.length},[
       element("summary",{textContent:"Исправить слово и интервал"}),
       field("Метка слова",select),field("Текст слова",text),field("Начало слова, с",start),field("Конец слова, с",end),
       ...actions,feedback,

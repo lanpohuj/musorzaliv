@@ -2007,7 +2007,7 @@ class Job:
         return editor.stable_id([editor.EDITOR_VERSION, editor.DUB_VERSION, cls.media_parameters(data, clip),*revision])
 
     @classmethod
-    def preview_identity(cls, data, clip, *, version=media.LAYOUT_VERSION):
+    def preview_identity(cls, data, clip, *, version=media.LAYOUT_VERSION, caption_display=True):
         params = cls.media_parameters(data, clip)
         mode = render_mode(data, clip) if version >= 7 else params[5]
         key = [editor.EDITOR_VERSION, editor.DUB_VERSION, version, media.LOCAL_CAPTION_FONT.is_file(),
@@ -2021,6 +2021,9 @@ class Job:
             key.append("uncropped-source-frame")
         if layers(mode)[0] and clip.get("caption_edits"):
             key.append(clip["caption_edits"])
+        if caption_display and version == media.LAYOUT_VERSION and layers(mode)[0]:
+            from .caption_display import CAPTION_DISPLAY_VERSION
+            key.append(CAPTION_DISPLAY_VERSION)
         if clip.get("narration_revision"):
             key.append(clip["narration_revision"])
         if clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
@@ -2070,7 +2073,8 @@ class Job:
             return None
         key = self.media_identity(data, clip)
         if prepared.get("media_key") is None and any(
-                prepared["key"] == self.preview_identity(data, clip, version=v) for v in (5, 6, media.LAYOUT_VERSION)):
+                prepared["key"] == self.preview_identity(data, clip, version=v, caption_display=display)
+                for v, display in ((5, False), (6, False), (media.LAYOUT_VERSION, False), (media.LAYOUT_VERSION, True))):
             prepared["media_key"] = key
             if migrate:
                 editor.write_json(file, prepared)

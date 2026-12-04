@@ -14,6 +14,7 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+from .caption_display import normalize_caption_display_text
 from .subtitles import format_ass_time
 from .overlay import title_event, title_style
 from .studio_appearance import Appearance, FONT_FILES, ass_color, gameplay_geometry, measuring_font, safe_area, title_lines
@@ -523,19 +524,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if captions and timed_words:
         cues = []
         for group in caption_groups(timed_words, captions["words"], split):
-            for i, word in enumerate(group):
-                tokens = [re.sub(r"\s+", "\u00a0", w["text"].strip().upper()) for w in group]
+            display = [(i, text) for i, word in enumerate(group)
+                       if (text := normalize_caption_display_text(word["text"]).upper())]
+            for active, (i, _) in enumerate(display):
+                word = group[i]
                 end = group[i+1]["start"] if i+1 < len(group) else word["end"]
                 if styled_captions:
-                    cues.append(dict(start=word["start"], end=min(end,word["end"]), tokens=tokens, active=i))
+                    tokens = [text.replace(" ", "\u00a0") for _, text in display]
+                    cues.append(dict(start=word["start"], end=min(end,word["end"]), tokens=tokens, active=active))
                     continue
-                rendered = [_ass_escape(w["text"].upper()) for w in group]
-                rendered[i] = rf"{{\c{ass_color(captions['active'])}&}}" + rendered[i] + rf"{{\c{primary}&}}"
+                rendered = [_ass_escape(text) for _, text in display]
+                rendered[active] = rf"{{\c{ass_color(captions['active'])}&}}" + rendered[active] + rf"{{\c{primary}&}}"
                 cues.append(dict(start=word["start"], end=end, formatted=" ".join(rendered)))
     layouts = {}
     for cue in cues:
+        text = normalize_caption_display_text(cue.get("text", "")).upper()
         if styled_captions:
-            tokens = tuple(cue.get("tokens") or cue["text"].upper().split())
+            tokens = tuple(cue.get("tokens") or text.split())
             if not tokens:
                 continue
             if tokens not in layouts:
@@ -556,7 +561,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     index += 1
                 formatted.append(" ".join(rendered))
         else:
-            text = cue["formatted"] if "formatted" in cue else _ass_escape(cue["text"].upper())
+            text = cue.get("formatted") or _ass_escape(text)
+            if not text:
+                continue
         for begin, finish, y in positions or [(0, float("inf"), 1490)]:
             start, end = max(begin, cue["start"]), min(finish, cue["end"])
             chunks = [(start, end)]
@@ -946,7 +953,9 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
                   appearance=appearance, title_positions=title_positions, timed_words=timed_words)
         if overlay_qa is not None:
             expect_title = bool(title) and (not styling or styling["timing"] != "hidden")
-            overlay_qa.update(verify_overlay_script(work / "captions.ass", expect_title, bool(cues or timed_words)))
+            visible_rows = timed_words if appearance and timed_words else cues or ()
+            visible_captions = any(normalize_caption_display_text(row["text"]) for row in visible_rows)
+            overlay_qa.update(verify_overlay_script(work / "captions.ass", expect_title, visible_captions))
         graph.append(f"[{input_label}]ass=captions.ass:fontsdir=caption-fonts[out]")
         return "out"
 

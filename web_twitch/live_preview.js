@@ -134,6 +134,18 @@ function studioWriteText(ctx, text, style, x, y, size, width) {
   ctx.fillText(text, x, y, width);
 }
 
+// Match pipeline/caption_display.py. Keep these strings separate from timed evidence.
+function normalizeCaptionDisplayText(text) {
+  const symbols = {"%":"процентов","‰":"промилле","$":"долларов","€":"евро",
+    "₽":"рублей","£":"фунтов","+":"плюс","№":"номер"};
+  return text.normalize("NFC")
+    .replace(/(^|[\s([{])[-−](?=[0-9])/gu,"$1минус ")
+    .replace(/[0-9]+(?:[.,][0-9]+)+/g, value =>
+      (value.match(/[.,]/g) || []).length === 1 ? value.replace(/[.,]/g," запятая ") : value)
+    .replace(/[^\p{L}\p{M}\p{N}]/gu, char => symbols[char] ? " " + symbols[char] + " " : " ")
+    .trim().replace(/ +/g," ");
+}
+
 const studioCaptionCache = new WeakMap();
 
 function studioTimedCaption(words, limit, split, position, exactEnds) {
@@ -146,16 +158,26 @@ function studioTimedCaption(words, limit, split, position, exactEnds) {
   const key = limit + "/" + split + "/" + exactEnds;
   if (!byStyle.has(key)) {
     const groups = [];
+    let count = 0;
     for (const word of words) {
       const last = groups.at(-1);
-      if (!last || last.length === limit || word.start-last.at(-1).end > .5 ||
-          split != null && last[0].start < split && split <= word.start) groups.push([]);
+      const weight = word.text.trim().split(/\s+/).filter(Boolean).length;
+      if (!last || count + weight > limit || word.start-last.at(-1).end > .5 ||
+          split != null && last[0].start < split && split <= word.start) {
+        groups.push([]);
+        count = 0;
+      }
       groups.at(-1).push(word);
+      count += weight;
     }
-    const events = groups.flatMap(group => group.map((word,index) => {
-      const next = group[index+1]?.start ?? word.end;
-      return {start:word.start,end:exactEnds ? Math.min(next,word.end) : next,group,index};
-    }));
+    const events = groups.flatMap(group => {
+      const visible = group.map((word, anchor) =>
+        ({...word, anchor, text:normalizeCaptionDisplayText(word.text)})).filter(word => word.text);
+      return visible.map((word,index) => {
+        const next = group[word.anchor+1]?.start ?? word.end;
+        return {start:word.start,end:exactEnds ? Math.min(next,word.end) : next,group:visible,index};
+      });
+    });
     byStyle.set(key,events);
   }
   const events = byStyle.get(key);
@@ -286,11 +308,12 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
     const event = inAd ? null : studioTimedCaption(words,captions.words,config?.ad_at,position,captions.enabled);
     const cue = inAd || words.length ? null : config?.cues?.find(row => position >= row.start && position < row.end);
     const line = event?.group || [];
+    const cueText = cue ? normalizeCaptionDisplayText(cue.text) : "";
     const captionY = studioClamp(captions.y, safe[2], safe[3]);
     if (captions.enabled) {
       const example = config && !words.length && !config.cues?.length && !inAd;
       const tokens = event ? line.map(row => row.text.trim().replace(/\s+/g,"\u00a0"))
-        : cue ? cue.text.trim().split(/\s+/) : example ? ["ПРИМЕР","СТИЛЯ"] : [];
+        : cueText ? cueText.split(" ") : example ? ["ПРИМЕР","СТИЛЯ"] : [];
       const active = event?.index ?? (example ? 0 : -1);
       const interval = event || cue;
       const opacity = captions.animated && interval ? studioClamp(Math.min(position-interval.start,interval.end-position)/.045,0,1) : 1;
@@ -308,8 +331,8 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
         studioWriteText(ctx,row.text.toUpperCase(),{...captions,color},x+width/2,captionY,captions.size*scale,width);
         x += width;
       });
-    } else if (cue) {
-      studioWriteText(ctx, cue.text.toUpperCase(), captions, 490, captionY, captions.size, safe[1]-safe[0]);
+    } else if (cueText) {
+      studioWriteText(ctx, cueText.toUpperCase(), captions, 490, captionY, captions.size, safe[1]-safe[0]);
     }
   }
   if (visible) {
