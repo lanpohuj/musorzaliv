@@ -428,11 +428,15 @@ def _ass_escape(text: str) -> str:
 
 def caption_groups(words, limit, split):
     groups = []
+    count = 0
     for word in words:
-        if (not groups or len(groups[-1]) == limit or word["start"] - groups[-1][-1]["end"] > .5
+        weight = len(word["text"].split()) if "text" in word else 1
+        if (not groups or count + weight > limit or word["start"] - groups[-1][-1]["end"] > .5
                 or split is not None and groups[-1][0]["start"] < split <= word["start"]):
             groups.append([])
+            count = 0
         groups[-1].append(word)
+        count += weight
     return groups
 
 
@@ -1095,7 +1099,7 @@ def verify_visual_export(path: Path, duration: float) -> dict:
     return {"version": 1, "minimum_black_run_seconds": .5}
 
 
-def measure_dub_sync(mp4: Path, voice: Path, timeline: list[dict]) -> list[dict]:
+def measure_dub_sync(mp4: Path, voice: Path, timeline: list[dict], *, verify_endings=False) -> list[dict]:
     """Locate the approved voice waveform in the *decoded mix*, including post-ad offsets."""
     import numpy as np
     hz = 8000
@@ -1111,17 +1115,26 @@ def measure_dub_sync(mp4: Path, voice: Path, timeline: list[dict]) -> list[dict]
     for turn in timeline:
         delay = turn["output_slot_start"] - turn["start"]
         errors, correlations, gains = [], [], []
+        ending_evidence = {}
         # Check every recognized word, including the first and last. Choose the
         # loudest 80 ms within each word to avoid measuring a silent boundary.
-        for word in turn["heard_words"]:
+        words = turn["heard_words"]
+        probes = [(word, False) for word in words]
+        if verify_endings and words:
+            probes.append((words[-1], True))
+        for word, ending in probes:
             at = round((turn["start"] + word["start"]) * hz)
             stop = round((turn["start"] + word["end"]) * hz)
             sound = reference[at:stop]
-            width = min(len(sound), round(.08*hz))
+            width = min(len(sound), round((.045 if ending else .08)*hz))
             if width < 8:
                 raise EditError("Слишком короткая метка слова для проверки конечного MP4.")
             energy = np.convolve(sound**2, np.ones(width, dtype=np.float32), mode="valid")
             peak = int(np.argmax(energy))
+            if ending and energy[peak] >= 1e-8:
+                # Use the last sustained audible portion of the aligned word,
+                # including low-energy endings relative to its loudest region.
+                peak = int(np.flatnonzero(energy >= max(1e-8, energy[peak] * .10))[-1])
             snippet = sound[peak:peak+width]
             expected = at + peak + round(delay * hz)
             lo, hi = max(0, expected - hz//7), min(len(output), expected + hz//7 + width)
@@ -1138,12 +1151,17 @@ def measure_dub_sync(mp4: Path, voice: Path, timeline: list[dict]) -> list[dict]
             gain_db = float(20 * np.log10(max(float(amplitude), 1e-12)))
             if score < .55 or abs(error) > .075 or gain_db < -20:
                 raise EditError(f"Проверьте звук MP4 на {expected/hz:.2f} с: совпадение {score:.2f}, сдвиг {error:.3f} с, уровень {gain_db:.1f} дБ.")
-            errors.append(error)
-            correlations.append(round(score, 4))
-            gains.append(round(gain_db, 2))
+            if ending:
+                ending_evidence = {"ending": {"error_s": error, "correlation": round(score, 4),
+                                              "gain_db": round(gain_db, 2)}}
+            else:
+                errors.append(error)
+                correlations.append(round(score, 4))
+                gains.append(round(gain_db, 2))
         measurements.append({"english": turn["english"], "russian": turn["russian"],
                              "output_start": turn["output_slot_start"], "word_errors_s": errors,
-                             "correlations": correlations, "gain_db": gains})
+                             "correlations": correlations, "gain_db": gains,
+                             **ending_evidence})
     return measurements
 
 

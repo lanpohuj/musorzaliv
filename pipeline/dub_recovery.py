@@ -107,8 +107,74 @@ def classify_failure(expected, readings=(), *, timing=False, alignment=False, pr
     return Decision("ASR_UNCERTAIN", "UNCERTAIN", "check_cached_alternative", evidence, True)
 
 
-def caption_anchors(written, actual, duration):
-    """Map approved text to observed intervals, grouping ambiguous token spans."""
+PRONUNCIATION_REPAIR_VERSION = "fish-targeted-ru-v1"
+
+
+def corrected_pronunciation(expected, source, readings):
+    """Change only a source-attested name with a known Fish reading."""
+    from .speech_integrity import FISH_CONTEXTUAL_PRONUNCIATIONS
+
+    if len(readings) != 2:
+        return None
+    rules = (
+        ("fister growler", "fister growler", FISH_CONTEXTUAL_PRONUNCIATIONS["Fister Growler"]["spoken"],
+         ("фистер гролер",)),
+        # A saved take with the Latin mission spelling was confirmed by both
+        # recognizers on the Dec 3 source. Keep the approved Cyrillic captions.
+        ("making gains", "мейкинг гейнз", "Making Gains", ("мейкин гейн", "making gain")),
+    )
+    for source_name, display, spoken, bad_forms in rules:
+        pattern = rf"\b{display}\b"
+        if not re.search(rf"\b{source_name}\b", source, re.I):
+            continue
+        revised, count = re.subn(pattern, spoken, expected, flags=re.I)
+        if count == 1:
+            alternatives = {tuple(tokens(re.sub(pattern, wrong, expected, flags=re.I))) for wrong in bad_forms}
+            if all(tuple(tokens(row)) in alternatives for row in readings):
+                return revised
+    return None
+
+
+def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False):
+    """Try the original and saved alternate before one distinct repair input."""
+    from .twitch_editor import DubVerificationError
+
+    try:
+        return synthesize(turn)
+    except DubVerificationError as original:
+        failure = original
+        persist(error=original, action="check_cached_alternative")
+        try:
+            return synthesize(turn, alternate_take=True, cache_only=True)
+        except CachedTakeUnavailable:
+            pass
+        except DubVerificationError as alternate:
+            failure = alternate
+        proposal = corrected_pronunciation(turn["russian"], source, original.pronunciation_readings)
+        if failure is not original and proposal != corrected_pronunciation(
+                turn["russian"], source, failure.pronunciation_readings):
+            raise failure
+        if not proposal or proposal == original.synthesis_text:
+            raise failure
+        attempt = checkpoint.get("pronunciation_attempt")
+        if attempt and attempt != proposal:
+            raise failure
+        try:
+            return synthesize(turn, pronunciation_text=proposal, cache_only=True)
+        except CachedTakeUnavailable:
+            if attempt or cache_only:
+                raise failure from None
+        checkpoint["pronunciation_attempt"] = proposal
+        persist(error=original, action="synthesize_corrected_pronunciation")
+        return synthesize(turn, pronunciation_text=proposal)
+
+
+class CaptionAlignmentError(EditError):
+    pass
+
+
+def caption_anchors(written, actual, duration, source=""):
+    """Keep intact word anchors and localize an ASR token split to its neighbors."""
     display = [word for word in written.split() if tokens(word)]
     observed = [word for word in actual if tokens(word["word"])]
     if not display or not observed:
@@ -116,24 +182,54 @@ def caption_anchors(written, actual, duration):
     matcher = SequenceMatcher(a=[tuple(tokens(spoken_number_text(w))) for w in display],
                               b=[tuple(tokens(spoken_number_text(w["word"]))) for w in observed],
                               autojunk=False)
-    opcodes = matcher.get_opcodes()
-    if any(a == b or c == d for _, a, b, c, d in opcodes):
-        # A valid complete reading can attach extra orthographic tokens to either
-        # neighbor. Keep one phrase anchor when that split is not justified.
-        return [dict(text=" ".join(display), start=observed[0]["start"],
-                     end=min(duration, observed[-1]["end"]))]
-    result = []
-    for tag, a, b, c, d in opcodes:
-        if tag == "equal" or b-a == d-c:
-            pairs = ((x, x+1, y, y+1) for x, y in zip(range(a,b), range(c,d)))
+    def split_replacement(a, b, c, d):
+        # When spellings vary for several adjacent words, recover verified
+        # suffix anchors (e.g. "двадцать процентов" aligned to "20%").
+        suffixes = []
+        while b-a > 1 and d-c > 1:
+            match = next(((x, y) for x in range(b-1, max(a, b-5), -1)
+                          for y in range(d-1, max(c, d-5), -1)
+                          if equivalent_reading(" ".join(display[x:b]),
+                              " ".join(w["word"].strip() for w in observed[y:d]), source)), None)
+            if match is None:
+                break
+            x, y = match
+            suffixes.append((x,b,y,d))
+            b,d = x,y
+        return [(a,b,c,d), *reversed(suffixes)]
+
+    spans = []
+    pending = None
+    for tag, a, b, c, d in matcher.get_opcodes():
+        if tag == "equal" or (b-a == d-c and a < b):
+            pairs = [(x, x+1, y, y+1) for x, y in zip(range(a,b),range(c,d))]
         else:
-            pairs = ((a,b,c,d),)
-        for lo, hi, begin, last in pairs:
-            anchor = dict(text=" ".join(display[lo:hi]), start=observed[begin]["start"],
-                          end=min(duration, observed[last-1]["end"]))
+            pairs = split_replacement(a,b,c,d)
+        for lo, hi, begin, end in pairs:
+            if pending:
+                lo, begin = pending
+                pending = None
+            if lo == hi or begin == end:
+                if spans:
+                    pl, _, pb, _ = spans[-1]
+                    spans[-1] = (pl, hi, pb, end)
+                else:
+                    pending = (lo, begin)
+                continue
+            spans.append((lo, hi, begin, end))
+    result = []
+    for lo, hi, begin, end in spans:
+        anchor = dict(text=" ".join(display[lo:hi]), start=observed[begin]["start"],
+                      end=min(duration, observed[end-1]["end"]))
+        if result and anchor["start"] == result[-1]["start"]:
+            result[-1]["text"] += " " + anchor["text"]
+            result[-1]["end"] = max(result[-1]["end"], anchor["end"])
+        else:
             if result and anchor["start"] < result[-1]["end"]:
-                result[-1]["text"] += " " + anchor["text"]
-                result[-1]["end"] = max(result[-1]["end"], anchor["end"])
-            else:
-                result.append(anchor)
+                result[-1]["end"] = anchor["start"]
+            result.append(anchor)
+    if not result or any(len(a["text"].split()) > 5 or
+                         (" " in a["text"] and (len(a["text"]) > 52 or a["end"]-a["start"] > 3.))
+                         for a in result):
+        raise CaptionAlignmentError("Недостаточно звуковых опор для читаемых субтитров.")
     return result

@@ -190,55 +190,63 @@ def uncovered_speech(spans, timeline, minimum=SPEECH_GAP_SECONDS):
     return gaps
 
 
-def verified_source_tails(gaps, timeline, clip_start):
-    """A fully translated source slot may outlast its complete Russian reading."""
+def verified_source_tails(gaps, timeline, clip_start, blocks=()):
+    """Allow short timing tails only for an exact, independently approved line."""
+    from .dub_recovery import equivalent_reading
+    from .speech_integrity import tokens
+
+    verified = {b["id"]: b for b in blocks if b.get("coverage_status") == "human_verified"}
     confirmed = []
     for lo, hi in gaps:
+        if not 0 < hi-lo <= 3.:
+            continue
         for turn in timeline:
             source = turn.get("source_span") or {}
-            words = turn.get("heard_words")
-            if (not words or not source.get("rows") or not turn.get("translation_id")
-                    and not turn.get("semantic_ids")):
+            words = turn.get("heard_words") or []
+            block = verified.get(turn.get("translation_id"))
+            if (not block or not words or source.get("first_token") is None
+                    or source.get("rows") != block.get("source_rows")
+                    or source.get("token_count") != len(tokens(turn["english"]))
+                    or turn.get("russian") != block.get("verified_text")
+                    or turn["english"] != block.get("source_text")
+                    or turn.get("delivery_repair")):
                 continue
             if (source["start"]-clip_start <= lo+.002 and hi <= source["end"]-clip_start+.002
                     and abs(turn["start"]+words[-1]["end"]-lo) <= .003
-                    and turn["start"] <= source["start"]-clip_start+.45):
+                    and abs(turn["start"] - (source["start"]-clip_start)) <= .45
+                    and turn["tts_seconds"] >= .60*(source["end"]-source["start"])
+                    and equivalent_reading(turn["russian"], " ".join(w["word"].strip() for w in words),
+                                           turn.get("verified_english") or turn["english"])):
                 confirmed.append(dict(start=lo, end=hi, source_rows=source["rows"],
-                                      semantic_ids=turn.get("semantic_ids") or [turn["translation_id"]]))
+                                      semantic_ids=[block["id"]], coverage="exact_human_verified"))
                 break
     return confirmed
 
 
-
 def final_speech_windows(timeline):
-    """Three word-aligned samples on the MP4 clock, including any ad offset."""
-    words = sorted((turn["output_slot_start"]+word["start"], turn["output_slot_start"]+word["end"], word["word"])
-                   for turn in timeline for word in turn.get("heard_words", []))
-    if not words:
+    """Sample complete approved Russian turns on the MP4 clock."""
+    turns = [turn for turn in timeline if turn.get("heard_words")]
+    if not turns:
         return []
-    picks = []
-    middle = (words[0][0] + words[-1][1])/2
-    nearest = min(words, key=lambda word: abs((word[0] + word[1])/2-middle))
-    for center in (words[0][0], (nearest[0] + nearest[1])/2, words[-1][1]):
-        sample = [word for word in words if word[0] >= center-2.9 and word[1] <= center+2.9]
-        if sample:
-            window = dict(start=sample[0][0], end=sample[-1][1], expected=" ".join(word[2] for word in sample))
-            if window not in picks:
-                picks.append(window)
-    return picks
+    middle = (turns[0]["output_slot_start"] + turns[-1]["output_audio_end"])/2
+    nearest = min(range(len(turns)), key=lambda i: abs(
+        (turns[i]["output_slot_start"] + turns[i]["output_audio_end"])/2-middle))
+    return [dict(start=t["output_slot_start"], end=t["output_audio_end"], expected=t["russian"],
+                 source=t.get("verified_english") or t.get("english", ""))
+            for i in sorted({0, nearest, len(turns)-1}) for t in (turns[i],)]
 
 
 def inspect_final_speech(mp4, work, timeline, duration, recognizer):
     from tempfile import TemporaryDirectory
     from faster_whisper.audio import decode_audio
     from . import asr_review, twitch_media as media
-    from .speech_integrity import same_unsubtitled_speech
+    from .dub_recovery import equivalent_reading
 
     evidence = []
     with TemporaryDirectory(dir=work, prefix="final-speech-") as folder:
         path = Path(folder) / "sample.wav"
         for sample in final_speech_windows(timeline):
-            lo, hi = max(0., sample["start"]-.15), min(duration, sample["end"]+.15)
+            lo, hi = max(0., sample["start"]), min(duration, sample["end"])
             media.ffmpeg("-ss", str(lo), "-i", str(mp4), "-t", str(hi-lo), "-vn",
                          "-ar", str(media.ASR_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(path))
             samples = decode_audio(str(path))
@@ -248,6 +256,6 @@ def inspect_final_speech(mp4, work, timeline, duration, recognizer):
             rows = recognizer.read(path, "ru", vad_filter=False)
             heard = " ".join(row["text"] for row in rows)
             evidence.append(dict(**sample, heard=heard, vad_spans=[[round(lo+a, 3), round(lo+b, 3)] for a,b in activity],
-                                 status="equivalent" if same_unsubtitled_speech(sample["expected"], heard) else "inconclusive"))
-    return {"version": 1, "time_reference": "output_s", "samples": evidence,
+                                 status="equivalent" if equivalent_reading(sample["expected"], heard, sample["source"]) else "inconclusive"))
+    return {"version": 2, "time_reference": "output_s", "samples": evidence,
             "asr": recognizer.provenance("ru", False) if evidence else None}

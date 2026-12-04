@@ -92,7 +92,7 @@ class DubRecoveryTests(unittest.TestCase):
         turn = dict(start=1., translation_id="line", heard_words=heard("Готово")[0]["words"],
                     source_span={"start": 11., "end": 13., "rows": [1, 2]})
         gaps = [[1.2, 3.], [3.1, 4.9]]
-        self.assertEqual([d["source_rows"] for d in verified_source_tails(gaps, [turn], 10.)], [[1, 2]])
+        self.assertFalse(verified_source_tails(gaps, [turn], 10.))
         self.assertFalse(verified_source_tails(gaps, [{**turn, "heard_words": []}], 10.))
         self.assertFalse(verified_source_tails([[1.2, 3.1]], [turn], 10.))
 

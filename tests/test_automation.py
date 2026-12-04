@@ -556,12 +556,12 @@ class FinalSpeechQATests(unittest.TestCase):
     def test_final_audio_samples_beginning_middle_end_on_output_clock(self):
         from pipeline.dub_timing import final_speech_windows
 
-        turns = [dict(output_slot_start=5.+index*2, heard_words=[
-            dict(word=str(index), start=.1, end=.9)]) for index in range(9)]
+        turns = [dict(output_slot_start=5.+index*2, output_audio_end=6.+index*2, russian=str(index),
+                      heard_words=[dict(word=str(index), start=.1, end=.9)]) for index in range(9)]
         windows = final_speech_windows(turns)
-        self.assertEqual([item["expected"] for item in windows], ["0 1", "3 4 5", "7 8"])
-        self.assertAlmostEqual(windows[0]["start"], 5.1)
-        self.assertAlmostEqual(windows[-1]["end"], 21.9)
+        self.assertEqual([item["expected"] for item in windows], ["0", "4", "8"])
+        self.assertAlmostEqual(windows[0]["start"], 5.0)
+        self.assertAlmostEqual(windows[-1]["end"], 22.0)
 
     def test_one_shared_boundary_connector_does_not_mask_changed_meaning(self):
         from pipeline.speech_integrity import same_unsubtitled_speech

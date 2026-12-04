@@ -1256,10 +1256,12 @@ class DubVerificationError(EditError):
         self.alignment = alignment
         self.silent = silent
         self.readings = [recognized] if recognized else []
+        self.pronunciation_readings = []
+        self.synthesis_text = None
 
 
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
-    from .dub_recovery import caption_anchors, equivalent_reading
+    from .dub_recovery import CaptionAlignmentError, caption_anchors, equivalent_reading
     from .speech_integrity import spoken_number_text
 
     written = turn["russian"]
@@ -1280,7 +1282,10 @@ def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, bu
         last_start = word["start"]
     if not build:
         return []
-    aligned = caption_anchors(written, actual, speech_length)
+    try:
+        aligned = caption_anchors(written, actual, speech_length, source)
+    except CaptionAlignmentError as error:
+        raise DubVerificationError(str(error), recognized=recognized, alignment=True) from error
     return [{"start": turn["start"] + group[0]["start"], "end": turn["start"] + group[-1]["end"],
              "text": " ".join(w["text"] for w in group)}
             for i in range(0, len(aligned), 5) if (group := aligned[i:i+5])]
@@ -1370,6 +1375,15 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
         checked = validate(alternative, verifier.provenance("ru", False))
     except DubVerificationError as error:
         error.readings = [first_text, second_text]
+        if strict and first_error and not (first_error.alignment or error.alignment):
+            primary_model = speech.provenance("ru", False).get("model")
+            alternate_model = verifier.provenance("ru", False).get("model")
+            def confident(rows):
+                return all(float(word.get("probability", 0)) >= .70
+                           for row in rows for word in row.get("words", []) if tokens(word["word"]))
+            if (primary_model and alternate_model and primary_model != alternate_model
+                    and confident(primary) and confident(alternative)):
+                error.pronunciation_readings = error.readings
         raise
     # A contextual spelling repair needs corroboration. A full ordinary reading
     # of the take can still resolve an omission by the primary recognizer.
@@ -1389,18 +1403,23 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
              speech: LocalSpeech, *, available_end: float | None = None, build_captions=True,
              raw_root: Path | None = None, russian_pronunciation: bool = False,
              alternate_take: bool = False, narration_style=None, nearby=(),
-             verified_english=None, cache_only=False) -> tuple[Path, dict, list[dict]]:
+             verified_english=None, cache_only=False, pronunciation_text=None) -> tuple[Path, dict, list[dict]]:
     from . import narration
     from .speech_integrity import FISH_GLOSSARY_VERSION, russian_fish_text
     original = turn["russian"]
     text = (russian_fish_text(original,contextual=bool(narration_style))
             if russian_pronunciation or narration_style else original)
+    if pronunciation_text:
+        from .dub_recovery import PRONUNCIATION_REPAIR_VERSION
+        text = pronunciation_text
     tone = narration.delivery(turn,narration_style,fish.model,nearby=nearby) if narration_style else turn["emotion"]
     # An identical request can still take the original raw cache path.
     legacy_text = russian_fish_text(original) if russian_pronunciation else original
     changed_request = tone != turn["emotion"] or text != legacy_text
     plan = ([narration.VERSION,FISH_GLOSSARY_VERSION,original,text,tone,"default-prosody"]
             if changed_request else [])
+    if pronunciation_text:
+        plan.append(PRONUNCIATION_REPAIR_VERSION)
     common = [DUB_VERSION, "natural-tempo-v1", fish.model, voice_id, turn, available_end,
               speech.provenance("ru", False), dub_verifier_path(), build_captions]
     take_key = ["alternate-take-v1"] if alternate_take else []
@@ -1442,13 +1461,16 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     failure_key = None
     if assemble_dub_verification.get():
         from .dub_recovery import ENTITY_READING_VERSION
-        failure_key = [ENTITY_READING_VERSION, verified_english, str(cached_dub_verifier() or "")]
+        failure_key = [ENTITY_READING_VERSION, "dub-proof-v2", verified_english,
+                       str(dub_verifier_path() or cached_dub_verifier() or "")]
         failed = read_json(failure_file)
         if failed and raw.is_file() and failed["key"] == failure_key and failed["raw_sha256"] == source_hash(raw):
             error = DubVerificationError(failed["message"], recognized=failed["recognized"],
                                          timing_status=failed["timing_status"], alignment=failed["alignment"],
                                          silent=failed["silent"])
             error.readings = failed["readings"]
+            error.pronunciation_readings = failed.get("pronunciation_readings", [])
+            error.synthesis_text = text
             raise error
     try:
         if not raw.is_file():
@@ -1534,9 +1556,11 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
         failure_file.unlink(missing_ok=True)
         return target, result, cues
     except DubVerificationError as error:
+        error.synthesis_text = text
         if failure_key and raw.is_file():
             write_json(failure_file, dict(key=failure_key, raw_sha256=source_hash(raw),
                                           message=str(error), recognized=error.recognized, readings=error.readings,
+                                          pronunciation_readings=error.pronunciation_readings,
                                           timing_status=error.timing_status, alignment=error.alignment,
                                           silent=error.silent))
         raise

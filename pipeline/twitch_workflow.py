@@ -1635,13 +1635,8 @@ class Job:
                 transcript = editor.read_json(work / clip["transcript_file"]) or []
             duration_source = clip["end"] - clip["start"]
             source_speech = dub_timing.speech_intervals(transcript, duration_source)
-            if synthesize:
-                if not transcript or not source_speech:
-                    raise coverage.ReviewRequired("Нет проверенной расшифровки. Подготовьте перевод повторно.")
-                try:
-                    attach_source_spans([dict(turn) for turn in clip["turns"]], transcript, clip["start"])
-                except media.EditError as error:
-                    raise coverage.ReviewRequired(str(error)) from error
+            if synthesize and (not transcript or not source_speech):
+                raise coverage.ReviewRequired("Нет проверенной расшифровки. Подготовьте перевод повторно.")
             ad, ad_info = self._ad(data, clip)
             split = media.frames(clip["ad_at"]) / media.FPS if ad else None
             if split is not None and any(
@@ -1679,6 +1674,12 @@ class Job:
                 cues.extend({k: row[k] for k in ("start", "end", "text")} for row in transcript)
             turns = clip["turns"] if synthesize else []
             delivery = dub_timing.delivery_turns(turns, split) if auto else turns
+            anchored = [dict(turn) for turn in delivery]
+            if synthesize:
+                try:
+                    attach_source_spans(anchored, transcript, clip["start"])
+                except media.EditError as error:
+                    raise coverage.ReviewRequired(str(error)) from error
             from .narration import Style
             narration_style = Style.model_validate(data["dub_style"]) if data.get("dub_style") else None
             from . import dub_recovery
@@ -1705,7 +1706,7 @@ class Job:
                     if ("getaway driver" in verified_english.casefold()
                             and any("felipe" in row["english"].casefold() for row in adjacent)):
                         verified_english += " (Felipe)"
-                def synthesize_turn(line, *, alternate_take=False, cache_only=False):
+                def synthesize_turn(line, *, alternate_take=False, cache_only=False, pronunciation_text=None):
                     nearby = [item["english"] for item in delivery[max(0,i-1):i+2] if item is not turn]
                     return editor.dub_turn(
                         line, data["voices"][role], work, fish, None, speech,
@@ -1716,6 +1717,7 @@ class Job:
                         **({"alternate_take": True} if alternate_take else {}),
                         **({"verified_english": verified_english} if studio and verified_english else {}),
                         **({"cache_only": True} if cache_only else {}),
+                        **({"pronunciation_text": pronunciation_text} if pronunciation_text else {}),
                         **({} if captions_enabled else {"build_captions": False}),
                     )
 
@@ -1738,20 +1740,28 @@ class Job:
                 try:
                     record("DETECT")
                     try:
-                        try:
+                        if studio:
+                            checkpoint = recovery.get(recovery_key, {})
+
+                            def checkpoint_attempt(**details):
+                                error = details.pop("error")
+                                decision = dub_recovery.classify_failure(turn["russian"], error.readings,
+                                    timing=error.timing_status == dub_timing.TIMING_REVIEW,
+                                    alignment=error.alignment, silent=error.silent)
+                                if details["action"] == "synthesize_corrected_pronunciation":
+                                    recovery[recovery_key]["pronunciation_attempt"] = checkpoint["pronunciation_attempt"]
+                                    record("CLASSIFY", cause="TTS_MISPRONUNCIATION", status="RECOVERABLE",
+                                           action=details["action"], evidence=error.pronunciation_readings)
+                                else:
+                                    record("CLASSIFY", **decision.record())
+                                record("REPAIR", **details)
+
+                            path, spoken, captions = dub_recovery.recover_take(
+                                turn, verified_english or turn["english"], synthesize_turn,
+                                checkpoint, checkpoint_attempt,
+                                cache_only=bool(data.get("reuse_translations_only")))
+                        else:
                             path, spoken, captions = synthesize_turn(turn)
-                        except editor.DubVerificationError as error:
-                            if not studio:
-                                raise
-                            decision = dub_recovery.classify_failure(turn["russian"], error.readings,
-                                timing=error.timing_status == dub_timing.TIMING_REVIEW,
-                                alignment=error.alignment, silent=error.silent)
-                            record("CLASSIFY", **decision.record())
-                            record("REPAIR", action="check_cached_alternative")
-                            try:
-                                path, spoken, captions = synthesize_turn(turn, alternate_take=True, cache_only=True)
-                            except dub_recovery.CachedTakeUnavailable:
-                                raise error from None
                     except editor.DubVerificationError as error:
                         if repair_block is None or repair_block.get("manual_text") or data.get("reuse_translations_only"):
                             raise
@@ -1884,6 +1894,7 @@ class Job:
                                       automatic_advance_s=round(advance, 4))
                         captions = [dict(cue, start=cue["start"]-advance, end=cue["end"]-advance)
                                     for cue in captions]
+                spoken = dict(spoken, source_span=anchored[i]["source_span"])
                 parts.append({"start": spoken["start"], "end": spoken["end"], "path": path})
                 cues.extend(captions)
                 shift = media.frames(ad_info.duration) / media.FPS if ad and spoken["start"] >= split else 0
@@ -1917,7 +1928,10 @@ class Job:
                     temporary_voice.unlink(missing_ok=True)
             timed = self.caption_words(resolved, transcript) if captions_enabled else []
             gaps = dub_timing.uncovered_speech(source_speech, resolved) if voice else []
-            tails = (dub_timing.verified_source_tails(gaps, resolved, clip["start"])
+            tail_blocks = [b for b in blocks_by_id.values()
+                           if b.get("source_rows") and all(0 <= j < len(transcript) and transcript[j].get("words")
+                                                           for j in b["source_rows"])]
+            tails = (dub_timing.verified_source_tails(gaps, resolved, clip["start"], tail_blocks)
                      if studio and dub_timing.covers_delivery(resolved, turns) else [])
             explained = {(tail["start"], tail["end"]) for tail in tails}
             dialogue = (dict(source_speech=source_speech, clip_source_start=clip["start"],
@@ -2019,7 +2033,8 @@ class Job:
             from .dub_recovery import caption_anchors
             return [dict(w, start=t["start"]+w["start"], end=t["start"]+w["end"])
                     for t in timeline if t.get("heard_words")
-                    for w in caption_anchors(t["russian"], t["heard_words"], t["tts_seconds"])]
+                    for w in caption_anchors(t["russian"], t["heard_words"], t["tts_seconds"],
+                                             t.get("verified_english") or t.get("english", ""))]
         return [dict(text=w["word"], start=w["start"], end=w["end"])
                 for row in transcript for w in row.get("words", [])]
 
@@ -2332,7 +2347,9 @@ class Job:
                 overlay_qa["caption_pixels"] = media.verify_caption_pixels(target,work)
             if data.get("studio_finalize"):
                 self.progress("Проверяю видео и звук", n - 1, len(clips))
-            measurements = media.measure_dub_sync(target, voice, prepared["timeline"]) if voice else []
+            measurements = (media.measure_dub_sync(target, voice, prepared["timeline"],
+                                                    **({"verify_endings": True} if data.get("studio_finalize") else {}))
+                            if voice else [])
             visual_qa = media.verify_visual_export(target, prepared["duration"]) if focus is not None else None
             if visual_qa is not None and clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
                 visual_qa["held_lead_frames"] = clip["visual_lead_frames"]
