@@ -242,7 +242,8 @@ function apply(job, keepDraft = false, fromPoll = false) {
   localStorage.setItem("twitch-job", job.id);
   $("start").hidden = true;
   $("project").hidden = false;
-  const autoPhases = { analysis: "Поиск сюжетов", script: "Перевод и озвучка", preview: "Монтаж", export: "Проверка качества" };
+  const autoPhases = { analysis: "Поиск сюжетов", script: "Перевод и озвучка", preview: "Монтаж",
+    recovery: "Автоматически исправляем проблемные реплики", export: "Проверка качества" };
   const automaticLabel = job.status === "automating" ? autoPhases[job.auto_stage]
     : job.auto_stage === "finished" ? (job.auto_issues?.length ? "Обработка завершена с замечаниями" : "Готово")
     : null;

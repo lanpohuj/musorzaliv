@@ -82,7 +82,22 @@ def retryable_audio_review(block):
         "tts_review", TIMING_REVIEW}
 
 
-def preview_selected(worker):
+def reopen_audio_checks(clips, focus):
+    from . import translation_coverage as coverage
+
+    for clip in clips:
+        if focus is None or clip["id"] not in focus:
+            continue
+        blocks = clip.get("translation_blocks", [])
+        for block in blocks:
+            if retryable_audio_review(block):
+                block["timing_status"] = "rechecking_audio"
+        if blocks and (not clip.get("scripted") or any(
+                block["timing_status"] == "rechecking_audio" for block in blocks)):
+            coverage.publish(clip, blocks, audio_pending=True)
+
+
+def preview_selected(worker, *, only=None):
     from .twitch_media import EditError
 
     state = worker.read()
@@ -90,6 +105,7 @@ def preview_selected(worker):
     pending = [
         clip for clip in state["clips"]
         if (state.get("prepare_focus_ids") is None or clip["id"] in state["prepare_focus_ids"])
+        and (only is None or clip["id"] in only)
         and (not state.get("auto_retry_clip") or clip["id"] == state["auto_retry_clip"])
         and clip["selected"] and (not state.get("dubbing") or clip.get("scripted"))
         and (not worker.exportable_preview(state, clip)
@@ -244,17 +260,7 @@ def run(job):
                 return
             worker.update(auto_stage="script")
         if state.get("studio_finalize"):
-            from . import translation_coverage as coverage
-            for clip in state["clips"]:
-                if focus is None or clip["id"] not in focus:
-                    continue
-                blocks = clip.get("translation_blocks", [])
-                for block in blocks:
-                    if retryable_audio_review(block):
-                        block["timing_status"] = "rechecking_audio"
-                if blocks and (not clip.get("scripted") or any(
-                        block["timing_status"] == "rechecking_audio" for block in blocks)):
-                    coverage.publish(clip, blocks, audio_pending=True)
+            reopen_audio_checks(state["clips"], focus)
             worker.update(clips=state["clips"])
         if blocked is None and job.read()["auto_stage"] == "script":
             try:
@@ -272,6 +278,18 @@ def run(job):
                 worker.update(auto_stage="preview")
         if (blocked is None or type(blocked) is BudgetExceeded) and job.read()["auto_stage"] in {"script", "preview"}:
             blocked = preview_selected(worker) or blocked
+            if blocked is None:
+                worker.update(auto_stage="recovery" if state.get("studio_finalize") else "export")
+        if blocked is None and job.read()["auto_stage"] == "recovery":
+            current = job.read()
+            retry = {clip["id"] for clip in current["clips"]
+                     if focus is not None and clip["id"] in focus and clip["selected"]
+                     and clip.get("tts_issues") and not worker.exportable_preview(current, clip)}
+            if retry:
+                worker.progress("Автоматически исправляем проблемные реплики", 0, len(retry))
+                reopen_audio_checks(current["clips"], retry)
+                worker.update(clips=current["clips"])
+                blocked = preview_selected(worker, only=retry)
             if blocked is None:
                 worker.update(auto_stage="export")
         if focus is not None and state.get("prepare_defer_export"):
