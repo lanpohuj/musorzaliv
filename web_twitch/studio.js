@@ -255,9 +255,9 @@ function apply(job, keepDraft = false, fromPoll = false) {
   if (progress) {
     const counts = progress.total ? " · " + progress.done + "/" + progress.total : "";
     const batchPosition = progress.total ? " · " + Math.min(progress.done+1,progress.total) + " из " + progress.total : "";
-    const batchIds = new Set(job.prepare_focus_ids || []);
-    const batchReady = job.clips?.filter(c => batchIds.has(c.id) && c.appearance_current).length || 0;
-    const batchSummary = batchIds.size ? " · Готово " + batchReady + " из " + batchIds.size : "";
+    const batchSelection = job.clips?.filter(c => c.selected) || [];
+    const batchReady = batchSelection.filter(c => c.appearance_current).length;
+    const batchSummary = batchSelection.length ? " · Готово " + batchReady + " из " + batchSelection.length : "";
     $("progress-text").textContent = job.status === "loading" ? sourceProgress(progress)
       : job.operation === "assemble" ? progress.message + batchPosition + batchSummary
       : job.automatic_mode ? (automaticLabel || progress.message) + counts
@@ -278,7 +278,9 @@ function apply(job, keepDraft = false, fromPoll = false) {
     note.textContent = [note.textContent, analysisProgress(job.story_map
       ? {...job.analysis_stats, story_parts: job.story_map.parts.length} : job.analysis_stats).replace(/^ · /, "")]
       .filter(Boolean).join(" · ");
-  note.hidden = !note.textContent || Boolean((job.clips?.length || job.story_map?.parts?.length) && !job.source_error);
+  const batchResult = job.operation === "assemble" && ["review", "paused", "failed"].includes(job.status);
+  note.hidden = !note.textContent || Boolean((job.clips?.length || job.story_map?.parts?.length)
+    && !job.source_error && !batchResult);
   const setup = $("setup");
   setup.hidden = !job.source_info || active.has(job.status) || job.status === "done" || job.status === "failed";
   if (!setup.hidden) {
@@ -1558,11 +1560,17 @@ function renderClips() {
                       ["preview", "Предпросмотр"], ["export", "Экспорт"]];
       controls.prepend(element("p", {className: "muted", textContent: labels
         .map(([key, name]) => name + (stage[key] ? " ✓" : " —")).join(" · ")}));
-      if (clip.manual_error) controls.prepend(element("p", {className: "notice error", textContent: clip.manual_error}));
+      if (clip.manual_error) {
+        const message = original.tts_issues?.length
+          ? "Озвучка не прошла проверку. Подробности по репликам ниже."
+          : clip.manual_error;
+        controls.prepend(element("p", {className: "notice error", textContent: message}));
+      }
       if (original.tts_issues?.length) {
         const issues = original.tts_issues.map(issue => element("li", {textContent:
           formatTime(issue.source_s) + " · " + issue.message + " Текст: " + issue.expected
-          + (issue.recognized == null ? "" : " Распознано: " + (issue.recognized || "речь отсутствует"))}));
+          + (issue.recognized == null ? "" : " Распознано: " + (issue.recognized || "речь отсутствует"))
+          + (issue.diagnostic?.cause ? " · " + issue.diagnostic.cause : "")}));
         controls.prepend(element("details", {className: "panel"}, [
           element("summary", {textContent: "Реплики для проверки · " + issues.length}), element("ul", {}, issues),
         ]));
