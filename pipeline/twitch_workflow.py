@@ -1574,6 +1574,7 @@ class Job:
         auto = data.get("status") == "automating"
         original_manual = auto and data.get("manual_mode") and not dubbing
         repair_trace = None
+        frame_evidence = editor.read_json(self.folder / "source-frame-labels-v1.json") or {}
 
         def get_model():
             nonlocal model
@@ -1584,6 +1585,12 @@ class Job:
         def render_one(clip):
             nonlocal model, fish, repair_trace
             mode = render_mode(data, clip)
+            corrections = []
+            if data.get("studio_finalize") and frame_evidence.get("source_sha256") == source_hash(self.source):
+                corrections = [item for item in frame_evidence.get("corrections", [])
+                               if clip["start"] <= item["source_video_s"] < clip["end"]]
+                if corrections:
+                    clip["source_entity_revision"] = editor.stable_id(corrections)
             captions_enabled, title_enabled = layers(mode)
             if title_enabled and data.get("batch_editorial_titles") and clip.get("title_error"):
                 raise media.EditError(clip["title_error"])
@@ -1710,6 +1717,15 @@ class Job:
             recovery = (editor.read_json(evidence_file) or {}) if studio else {}
             blocks_by_id = {b["id"]: b for b in clip.get("translation_blocks", [])}
             for i, turn in enumerate(delivery):
+                source_correction = None
+                unit = blocks_by_id.get(turn.get("translation_id"), {})
+                if not unit.get("manual_text"):
+                    for correction in corrections:
+                        if abs(clip["start"] + turn["start"] - correction["source_video_s"]) <= .05:
+                            source_correction = coverage.source_label_pronunciation(turn, correction)
+                            if source_correction:
+                                turn = source_correction
+                                break
                 role = turn["role"]
                 if clip.get("ad_at") is not None and ad:
                     point = media.frames(clip["ad_at"]) / media.FPS
@@ -1723,6 +1739,8 @@ class Job:
                 semantic_ids = turn.get("semantic_ids") or [turn.get("translation_id")]
                 units = [blocks_by_id[id_] for id_ in semantic_ids if id_ in blocks_by_id]
                 verified_english = " ".join(b.get("verified_source_text") or b["source_text"] for b in units)
+                if source_correction:
+                    verified_english = source_correction["verified_english"]
                 if studio and units and not re.search(r"\bfelipe\b", verified_english, re.I):
                     adjacent = delivery[max(0,i-2):i]
                     if ("getaway driver" in verified_english.casefold()
@@ -1731,6 +1749,9 @@ class Job:
                 def synthesize_turn(line, *, alternate_take=False, cache_only=False, pronunciation_text=None,
                                     recheck_audio=False):
                     nearby = [item["english"] for item in delivery[max(0,i-1):i+2] if item is not turn]
+                    label_reading = line.get("phonetic_repair") or {}
+                    if label_reading.get("origin") == "source_frame":
+                        pronunciation_text = label_reading["tts_text"]
                     return editor.dub_turn(
                         line, data["voices"][role], work, fish, None, speech,
                         available_end=available_end,
@@ -1748,6 +1769,8 @@ class Job:
                 block = next((item for item in clip.get("translation_blocks", [])
                               if item["id"] == turn.get("translation_id")), None)
                 repair_block = (block or coverage.delivery_repair_block(turn, clip.get("translation_blocks", []))) if auto else None
+                if repair_block and source_correction:
+                    repair_block = dict(repair_block, adapted_text=turn["russian"], verified_source_text=verified_english)
                 recovery_key = editor.stable_id([semantic_ids, turn["russian"], role, turn["start"], turn["end"]])
                 def record(stage, **details):
                     if studio and (recovery_key in recovery or stage == "CLASSIFY"
@@ -1763,6 +1786,9 @@ class Job:
 
                 try:
                     record("DETECT")
+                    if source_correction:
+                        record("CLASSIFY", cause="ACTUAL_MISPRONUNCIATION", action="repair_source_attested_name",
+                               evidence=source_correction["phonetic_repair"])
                     try:
                         if studio:
                             checkpoint = recovery.get(recovery_key, {})
@@ -2186,6 +2212,8 @@ class Job:
     def media_parameters(data, clip, *, analysis=None):
         fields = ("preview_source_sha256", "original_asr", "source_sha256", "asr", "script_key", "dub_original", "start", "end", "turns", "camera_mode", "camera_box", "cameras", "ad_at", "ad_enabled")
         clip_params = {field: clip.get(field) for field in fields}
+        if clip.get("source_entity_revision"):
+            clip_params["source_entity_revision"] = clip["source_entity_revision"]
         if data.get("auto_stage") and data.get("dubbing", True):
             clip_params["automatic_alignment_version"] = dub_timing.QA_VERSION
         return [analysis or editor.analysis_config()[:2], data.get("voices"), data.get("ad"), editor.asr_settings(),

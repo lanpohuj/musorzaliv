@@ -542,6 +542,28 @@ def phonetic_candidate(row, canonical, spoken, display=None):
                 pronunciation_candidates=[spoken], tts_text=text)
 
 
+def source_label_pronunciation(turn, correction):
+    """Bind an attested on-screen spelling to an already-spoken source entity."""
+    observed, canonical = correction["observed"], correction["canonical"]
+    label, spoken = correction["source_label"], correction["spoken"]
+    if (not canonical or not re.fullmatch(r"[A-Za-z][A-Za-z' -]{2,79}", observed)
+            or not re.fullmatch(r"[А-Яа-яЁё][А-Яа-яЁё -]{2,90}", spoken)):
+        return None
+    if not re.search(rf"(?<!\w){re.escape(canonical)}(?!\w)", label, re.I):
+        return None
+    pattern = rf"(?<!\w){re.escape(observed)}(?!\w)"
+    source, source_count = re.subn(pattern, lambda _: canonical, turn["english"], flags=re.I)
+    display, display_count = re.subn(pattern, lambda _: canonical, turn["russian"], flags=re.I)
+    if source_count != 1 or display_count != 1:
+        return None
+    row = dict(source=source, russian=display)
+    pronunciation = phonetic_candidate(row, canonical, spoken)
+    if not pronunciation:
+        return None
+    return dict(turn, russian=display, verified_english=source,
+                phonetic_repair=dict(pronunciation, origin="source_frame", source_label=label))
+
+
 def pronunciation_candidates(block, call, recognized):
     context = dict(recognized=recognized)
     repaired = repair_dub_text(block, call, "pronunciation-dub", context)

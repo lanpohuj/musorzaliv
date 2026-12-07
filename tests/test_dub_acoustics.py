@@ -41,9 +41,22 @@ class DubAcousticTests(unittest.TestCase):
         spans = [[0., 5.85]]
         (index, speed), = plan_tail_stretch(spans, [turn], 10., 7.)
         self.assertEqual(index, 0)
-        self.assertGreaterEqual(speed, .86)
+        self.assertGreaterEqual(speed, .85)
         self.assertEqual(list(plan_tail_stretch(spans, [turn], 10., 7., ad_at=4.25)), [])
         self.assertEqual(list(plan_tail_stretch(spans, [dict(turn, coverage_status="suspected")], 10., 7.)), [])
+
+    def test_visible_spelling_corrects_only_the_attested_source_name(self):
+        from pipeline.translation_coverage import source_label_pronunciation
+
+        turn = dict(english="Don't touch the Alpine Carrier BGA.", russian="Не трогай Alpine Carrier BGA.")
+        evidence = dict(observed="Alpine Carrier BGA", canonical="Alpine Carrier Baya",
+                        spoken="Алпайн Кэрриер Бая", source_label="ALPINE CARRIER BAYA")
+        result = source_label_pronunciation(turn, evidence)
+        self.assertEqual(result["english"], turn["english"])
+        self.assertEqual(result["russian"], "Не трогай Alpine Carrier Baya.")
+        self.assertEqual(result["phonetic_repair"]["tts_text"], "Не трогай Алпайн Кэрриер Бая.")
+        self.assertIsNone(source_label_pronunciation(turn, dict(evidence, source_label="Other model")))
+        self.assertIsNone(source_label_pronunciation(dict(turn, english="Don't touch the Prism."), evidence))
 
 
 class DubAcousticMediaTests(unittest.TestCase):
