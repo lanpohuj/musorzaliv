@@ -1271,7 +1271,7 @@ class DubVerificationError(EditError):
 
 
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
-    from .dub_recovery import CaptionAlignmentError, caption_anchors, equivalent_reading
+    from .dub_recovery import CaptionAlignmentError, caption_anchors, equivalent_reading, verified_entity_reading
     from .speech_integrity import spoken_number_text
 
     written = turn["russian"]
@@ -1281,7 +1281,8 @@ def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, bu
     expected = tokens(spoken_number_text(verification_text))
     observed = tokens(spoken_number_text(recognized))
     source = turn.get("verified_english") or turn.get("english", "")
-    matches = same_spoken_tokens(expected, observed) or equivalent_reading(verification_text, recognized, source)
+    matches = (verified_entity_reading(written, verification_text, recognized) if turn.get("phonetic_repair")
+               else same_spoken_tokens(expected, observed) or equivalent_reading(verification_text, recognized, source))
     if not actual or not matches:
         raise DubVerificationError("Распознанная русская озвучка расходится с текстом. Проверьте реплику или повторите синтез.",
                                    recognized=recognized)
@@ -1347,7 +1348,7 @@ def cached_dub_verifier():
 
 
 def verified_dub_words(target, turn, duration, speech, build_captions):
-    from .dub_recovery import contextual_reading, ENTITY_READING_VERSION
+    from .dub_recovery import contextual_reading, ENTITY_READING_VERSION, verified_entity_reading
 
     strict = assemble_dub_verification.get()
     source = turn.get("verified_english") or turn.get("english", "")
@@ -1383,8 +1384,8 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
     verifier = _dub_verifier(path)
     alternative, _, _ = verifier.transcribe(str(target), vad_filter=False)
     second_text = reading(alternative)
-    if phonetic and (not validated or not same_unsubtitled_speech(expected, first_text)
-                    or not same_unsubtitled_speech(expected, second_text)
+    if phonetic and (not validated or not verified_entity_reading(turn["russian"], expected, first_text)
+                    or not verified_entity_reading(turn["russian"], expected, second_text)
                     or speech.provenance("ru", False).get("model") == verifier.provenance("ru", False).get("model")):
         error = DubVerificationError("Фонетическую форму не подтвердили два независимых распознавателя.",
                                      recognized=second_text)
@@ -1484,7 +1485,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     earlier_readings = []
     if assemble_dub_verification.get():
         from .dub_recovery import ENTITY_READING_VERSION
-        failure_key = [ENTITY_READING_VERSION, "dub-proof-v2", verified_english,
+        proof_version = "phonetic-proof-v2" if turn.get("phonetic_repair") else "dub-proof-v2"
+        failure_key = [ENTITY_READING_VERSION, proof_version, verified_english,
                        str(dub_verifier_path() or cached_dub_verifier() or "")]
         failed = read_json(failure_file)
         if failed and raw.is_file() and failed["key"] == failure_key and failed["raw_sha256"] == source_hash(raw):

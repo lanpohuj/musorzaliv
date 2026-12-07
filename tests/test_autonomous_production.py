@@ -19,8 +19,11 @@ class AutonomousProductionTests(TestCase):
                               for i, word in enumerate(words.split())]}]
         captions = captions_for_turn(turn, heard("Возьми Зефир Вантара."), 1.)
         self.assertEqual(captions[0]["text"], "Возьми Zephyr Vantara.")
+        self.assertEqual(captions_for_turn(turn, heard("Возьми Zephyr Vantara."), 1.), captions)
         with self.assertRaises(DubVerificationError):
             captions_for_turn(turn, heard("Брось Зефир Вантара."), 1.)
+        with self.assertRaises(DubVerificationError):
+            captions_for_turn(turn, heard("Возьми Zephyr Vortex."), 1.)
         self.assertIsNone(coverage.phonetic_candidate(row, "Vortex Vantara", "Вортекс Вантара"))
 
     def test_cache_only_is_applied_to_the_first_synthesis(self):
