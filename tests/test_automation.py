@@ -489,18 +489,23 @@ class AutomaticBudgetPauseTests(unittest.TestCase):
             job = manager.create("", "fixture", dubbing=True)
             pending = {"token": "pending", "window": None}
             job.update(status="paused", operation="assemble", auto_stage="script", river_uncertain=pending,
-                       clips=[dict(id="clip", title="clip", selected=True, scripted=True)])
+                       clips=[dict(id="clip", title="clip", selected=True, scripted=True),
+                              dict(id="partial", title="partial", selected=True, scripted=True)],
+                       auto_issues=[dict(id="clip", reason="outdated"), dict(id="partial", reason="two lines")])
 
             def preview(worker):
                 self.assertTrue(worker.read()["reuse_translations_only"])
                 self.assertEqual(worker.read()["river_uncertain"], pending)
+                clips = worker.read()["clips"]
+                clips[1]["manual_error"] = "one line"
+                worker.update(clips=clips)
 
             with (patch.object(Job, "script", side_effect=AssertionError("Paid script started")),
                   patch.object(automation, "preview_selected", side_effect=preview),
                   patch.object(automation, "publish_ready", side_effect=lambda worker: (
                       worker.read(), {"clip": "verified.mp4"}))):
                 started = manager.start(job, "assemble", changes={
-                    "prepare_focus_ids": ["clip"], "studio_finalize": True, "auto_stage": "script",
+                    "prepare_focus_ids": ["clip", "partial"], "studio_finalize": True, "auto_stage": "script",
                 })
                 manager.worker.shutdown(wait=True)
             self.assertEqual(started["auto_stage"], "preview")
@@ -509,6 +514,8 @@ class AutomaticBudgetPauseTests(unittest.TestCase):
                              ("paused", "script", ["verified.mp4"]))
             self.assertEqual(state["river_uncertain"], pending)
             self.assertFalse(state["reuse_translations_only"])
+            self.assertEqual([(row["id"], row["reason"]) for row in state["auto_issues"]],
+                             [("partial", "one line")])
 
     def test_uncertain_river_dispatch_allows_cache_only_preview_before_publish(self):
         from unittest.mock import patch

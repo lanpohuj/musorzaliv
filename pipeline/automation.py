@@ -324,12 +324,6 @@ def run(job):
                 worker.update(reuse_translations_only=state.get("reuse_translations_only", False))
         state, exported = publish_ready(worker)
         files = list(dict.fromkeys([*(state.get("files") or []), *exported.values()])) if focus is not None else list(exported.values())
-        if blocked is not None:
-            job.update(status="paused", files=files, export_focus_ids=None, error=str(blocked), progress=None,
-                       **({"auto_stage": state.get("river_resume_stage") or "preview",
-                           "reuse_translations_only": False, "river_resume_stage": None} if local_pending else {}),
-                       **({"river_uncertain":blocked.pending} if isinstance(blocked,RiverUncertain) else {}))
-            return
         issues = ([row for row in state.get("auto_issues", []) if row["id"] not in focus] if focus is not None else
                   [dict(id=row["story_id"], title=row["title"], status="NEEDS_ATTENTION", reason=row["review_error"])
                    for row in state.get("story_map", {}).get("parts", []) if row.get("review_error")])
@@ -341,6 +335,13 @@ def run(job):
                                                   else "Клип не прошёл подготовку к экспорту.")
             status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
+        if blocked is not None:
+            job.update(status="paused", files=files, export_focus_ids=None, error=str(blocked), progress=None,
+                       **({"auto_issues": issues} if state.get("studio_finalize") and focus is not None else {}),
+                       **({"auto_stage": state.get("river_resume_stage") or "preview",
+                           "reuse_translations_only": False, "river_resume_stage": None} if local_pending else {}),
+                       **({"river_uncertain": blocked.pending} if isinstance(blocked, RiverUncertain) else {}))
+            return
         notice = f"Требуют внимания: {len(issues)}" if issues else None
         partial_result = False
         if focus is not None and state.get("batch_editorial_titles"):
