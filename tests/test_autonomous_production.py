@@ -52,6 +52,15 @@ class AutonomousProductionTests(TestCase):
             cache_only=True, recheck=lambda: saved), saved)
         self.assertEqual(calls, [(False, True), (True, True)])
 
+    def test_restart_reuses_last_committed_take_over_unfinished_verification(self):
+        previous = dict(stage="VERIFY", wav="accepted.wav", sha256="audited")
+        journal = {"events": [
+            previous, dict(stage="COMMIT", wav="accepted.wav"),
+            dict(stage="VERIFY", wav="candidate.wav", sha256="unfinished"),
+            dict(stage="VERIFY", result="blocked"),
+        ]}
+        self.assertEqual(dub_recovery.committed_take(journal), previous)
+
     def test_boundary_needs_both_local_readings_to_match(self):
         def speech(values):
             return asr_review.SpeechRows(

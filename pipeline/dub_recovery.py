@@ -142,6 +142,13 @@ def corrected_pronunciation(expected, source, readings):
     return None
 
 
+def committed_take(checkpoint):
+    events = checkpoint.get("events", [])
+    committed = {event.get("wav") for event in events if event.get("stage") == "COMMIT"}
+    return next((event for event in reversed(events)
+                 if event.get("stage") == "VERIFY" and event.get("wav") in committed and event.get("sha256")), None)
+
+
 def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None):
     """Try the original and saved alternate before one distinct repair input."""
     from .twitch_editor import DubVerificationError

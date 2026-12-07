@@ -1767,6 +1767,26 @@ class Job:
                         if studio:
                             checkpoint = recovery.get(recovery_key, {})
 
+                            def synthesize_with_committed_take(line, **options):
+                                if options.get("alternate_take") or options.get("pronunciation_text"):
+                                    return synthesize_turn(line, **options)
+                                committed = dub_recovery.committed_take(checkpoint)
+                                filename = committed.get("wav", "") if committed else ""
+                                if re.fullmatch(r"[0-9a-f]{20}\.wav", filename):
+                                    wav = work / filename
+                                    cached = editor.read_json(wav.with_suffix(".json")) or {}
+                                    phonetic = (cached.get("turn") or {}).get("phonetic_repair")
+                                    if (phonetic and phonetic.get("display_text") == line["russian"]
+                                            and wav.is_file() and source_hash(wav) == committed["sha256"]):
+                                        revised = dict(line, phonetic_repair=phonetic)
+                                        for pronunciation in (None, phonetic["tts_text"]):
+                                            try:
+                                                return synthesize_turn(revised, pronunciation_text=pronunciation,
+                                                                       cache_only=True)
+                                            except (dub_recovery.CachedTakeUnavailable, editor.DubVerificationError):
+                                                continue
+                                return synthesize_turn(line, **options)
+
                             def checkpoint_attempt(**details):
                                 error = details.pop("error")
                                 decision = dub_recovery.classify_failure(turn["russian"], error.readings,
@@ -1781,7 +1801,7 @@ class Job:
                                 record("REPAIR", **details)
 
                             path, spoken, captions = dub_recovery.recover_take(
-                                turn, verified_english or turn["english"], synthesize_turn,
+                                turn, verified_english or turn["english"], synthesize_with_committed_take,
                                 checkpoint, checkpoint_attempt,
                                 cache_only=bool(data.get("reuse_translations_only")),
                                 recheck=lambda: synthesize_turn(turn, cache_only=True, recheck_audio=True))
