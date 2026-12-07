@@ -430,7 +430,8 @@ def evidence_grounded_compact(block, call, *, available_seconds, previous, follo
 
 
 def evidence_grounded_repair(block, call, *, issue, available_seconds, previous, following, readings,
-                              rejected=(), synthesis_text=None, known_entities=(), audio_recheck=None):
+                              rejected=(), synthesis_text=None, known_entities=(), audio_recheck=None,
+                              timing_evidence=None):
     if block.get("manual_text"):
         return None
     row = dict(id=block["id"], source=block.get("verified_source_text") or block["source_text"],
@@ -439,6 +440,7 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
                    previous=previous, following=following, recognized=readings,
                    **({"rejected": list(rejected)} if rejected else {}),
                    **({"local_audio_recheck": audio_recheck} if audio_recheck else {}),
+                   **({"measured_timing": timing_evidence} if timing_evidence else {}),
                    **({"synthesis_text": synthesis_text} if synthesis_text else {}))
     for entity in known_entities:
         candidate = phonetic_candidate(row, entity.get("canonical_name"), entity.get("spoken_form"))

@@ -63,6 +63,35 @@ class AutonomousProductionTests(TestCase):
         self.assertTrue(asr_review.confirmed_sentence_boundary(original, first, same, 10., 10.60, 11.))
         self.assertFalse(asr_review.confirmed_sentence_boundary(original, first, disagreement, 10., 10.60, 11.))
 
+    def test_long_cached_take_reports_measurement_without_new_synthesis(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+
+        from pipeline import twitch_editor as editor, twitch_media as media
+
+        with TemporaryDirectory() as folder:
+            work = Path(folder)
+            sample = work / "source.wav"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1.1", str(sample))
+            fish = Mock(model="s3-pro")
+            fish.synthesize.return_value = sample.read_bytes()
+            speech = Mock()
+            speech.provenance.return_value = {"model": "test"}
+            turn = dict(start=0., end=.5, russian="Это длинная реплика.", emotion="neutral")
+            token = editor.assemble_dub_verification.set(True)
+            try:
+                measurements = []
+                for cache_only in (False, True):
+                    with self.assertRaises(editor.DubVerificationError) as result:
+                        editor.dub_turn(turn, "voice", work, fish, None, speech, cache_only=cache_only)
+                    measurements.append(result.exception.timing_evidence)
+                self.assertEqual(measurements[0], measurements[1])
+                self.assertGreater(measurements[0]["speech_seconds"], measurements[0]["slot_seconds"])
+                self.assertEqual(fish.synthesize.call_count, 1)
+            finally:
+                editor.assemble_dub_verification.reset(token)
+
     def test_evidence_repair_supports_unseen_entity_and_preserves_numeric_facts(self):
         block = {"id": "b", "source_text": "Do not spend 500 on the Zephyr Vantara.",
                  "translated_text": "Не тратьте 500 на Zephyr Vantara.",

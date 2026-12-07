@@ -838,7 +838,9 @@ class EditingModel:
             "evidence-grounded-dub-repair": (
                 "Inspect the exact English source, its neighbors and the verified facts before editing. "
                 "The audio transcript is evidence, not a source of facts. Return one line per ID with text, "
-                "repair_type and explanation. For confirmed timing overflow use COMPACT_DELIVERY. For an audio "
+                "repair_type and explanation. For confirmed timing overflow use COMPACT_DELIVERY. Use the "
+                "measured speech duration, available slot and maximum rate to estimate the required shortening. "
+                "Prefer a short idiomatic expression that preserves the same point and emphasis. For an audio "
                 "reading mismatch, distinguish spelling and ASR errors from likely speech errors. If the same "
                 "meaning can be reliably spoken using less ambiguous words, use REPHRASE_WITH_SAME_MEANING. "
                 "For a source-attested name, preserve the exact entity and use ordinary Russian transcription "
@@ -1265,6 +1267,7 @@ class DubVerificationError(EditError):
         self.pronunciation_readings = []
         self.synthesis_text = None
         self.audio_recheck = None
+        self.timing_evidence = None
 
 
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
@@ -1485,7 +1488,9 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                        str(dub_verifier_path() or cached_dub_verifier() or "")]
         failed = read_json(failure_file)
         if failed and raw.is_file() and failed["key"] == failure_key and failed["raw_sha256"] == source_hash(raw):
-            if not recheck_audio or failed.get("audio_recheck") == "band_limited_v1":
+            stale_timing_measurement = (
+                failed["timing_status"] == dub_timing.TIMING_REVIEW and "timing_evidence" not in failed)
+            if not stale_timing_measurement and (not recheck_audio or failed.get("audio_recheck") == "band_limited_v1"):
                 error = DubVerificationError(failed["message"], recognized=failed["recognized"],
                                              timing_status=failed["timing_status"], alignment=failed["alignment"],
                                              silent=failed["silent"])
@@ -1493,6 +1498,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 error.pronunciation_readings = failed.get("pronunciation_readings", [])
                 error.synthesis_text = text
                 error.audio_recheck = failed.get("audio_recheck")
+                error.timing_evidence = failed.get("timing_evidence")
                 raise error
             earlier_readings = failed.get("readings", [])
     try:
@@ -1540,8 +1546,12 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
         usable = max(0.04, limit - .035)
         tempo = raw_length / usable if raw_length > limit else 1.
         if tempo > dub_timing.MAX_TEMPO:
-            raise DubVerificationError("Дубляж не помещается. Расширьте интервал или подтвердите более компактный перевод.",
-                                       timing_status=dub_timing.TIMING_REVIEW)
+            error = DubVerificationError(
+                "Дубляж не помещается. Расширьте интервал или подтвердите более компактный перевод.",
+                timing_status=dub_timing.TIMING_REVIEW)
+            error.timing_evidence = dict(speech_seconds=round(raw_length, 3), slot_seconds=round(usable, 3),
+                                         max_rate=dub_timing.MAX_TEMPO)
+            raise error
         def render_audio(speed):
             filters = ["loudnorm=I=-17:TP=-2:LRA=9"]
             if speed != 1:
@@ -1595,7 +1605,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                                           pronunciation_readings=error.pronunciation_readings,
                                           timing_status=error.timing_status, alignment=error.alignment,
                                           silent=error.silent,
-                                          audio_recheck=error.audio_recheck))
+                                          audio_recheck=error.audio_recheck,
+                                          timing_evidence=error.timing_evidence))
         raise
     finally:
         trimmed.unlink(missing_ok=True)

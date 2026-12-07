@@ -1810,7 +1810,7 @@ class Job:
                             decision = dub_recovery.classify_failure(
                                 turn["russian"], error.readings, timing=compact, alignment=error.alignment,
                                 silent=error.silent)
-                            record("CLASSIFY", **decision.record())
+                            record("CLASSIFY", **decision.record(), measured_timing=error.timing_evidence)
                             from .river_analysis_state import positive_env
                             limit = min(2, int(positive_env("TWITCH_DUB_RECOVERY_ATTEMPTS", 2)))
                             journal = recovery[recovery_key]
@@ -1829,7 +1829,8 @@ class Job:
                                 previous=delivery[i-1]["english"] if i else "",
                                 following=delivery[i+1]["english"] if i+1 < len(delivery) else "",
                                 readings=error.readings, rejected=rejected, synthesis_text=error.synthesis_text,
-                                known_entities=known_entities, audio_recheck=error.audio_recheck)
+                                known_entities=known_entities, audio_recheck=error.audio_recheck,
+                                timing_evidence=error.timing_evidence)
                             candidates = (candidate,)
                         elif compact:
                             candidates = (coverage.compact_dub(repair_block, request,
