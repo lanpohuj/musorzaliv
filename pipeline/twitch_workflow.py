@@ -1722,10 +1722,9 @@ class Job:
                 if not unit.get("manual_text"):
                     for correction in corrections:
                         if abs(clip["start"] + turn["start"] - correction["source_video_s"]) <= .05:
-                            source_correction = coverage.source_label_pronunciation(turn, correction)
-                            if source_correction:
-                                turn = source_correction
-                                break
+                            resolved_name = coverage.source_label_pronunciation(turn, correction)
+                            if resolved_name:
+                                source_correction = turn = resolved_name
                 role = turn["role"]
                 if clip.get("ad_at") is not None and ad:
                     point = media.frames(clip["ad_at"]) / media.FPS
@@ -2009,10 +2008,12 @@ class Job:
                             journal["remaining_strategies"] = []
                             journal["accepted_artifact"] = dict(file=path.name, sha256=source_hash(path))
                 except RiverAnalysisStop:
+                    record("WAIT", diagnosis="PROVIDER_FAILURE", next_action="preserve_paid_request")
                     raise
                 except editor.DubVerificationError as error:
                     record("VERIFY", result="blocked", readings=error.readings, reason=str(error),
-                           acoustic_evidence=error.acoustic_evidence, word_evidence=error.word_evidence)
+                           acoustic_evidence=error.acoustic_evidence, word_evidence=error.word_evidence,
+                           **({"diagnosis": "LOW_CONFIDENCE"} if error.acoustic_evidence and not error.acoustic_evidence.get("verified") else {}))
                     if turn.get("semantic_ids"):
                         clip["delivery_issue"] = dict(semantic_ids=turn["semantic_ids"],
                             clip_relative_s=turn["start"], reason=str(error), recognized=error.recognized,
@@ -2041,7 +2042,13 @@ class Job:
                     continue
                 except media.EditError as error:
                     record("CLASSIFY", **dub_recovery.classify_failure(turn["russian"], provider=True).record())
-                    record("VERIFY", result="blocked", reason=str(error))
+                    record("VERIFY", result="blocked", reason=str(error), diagnosis="PROVIDER_FAILURE")
+                    if studio:
+                        clip.setdefault("tts_issues", []).append(dict(
+                            index=i, source_s=round(clip["start"]+turn["start"], 3),
+                            clip_relative_s=turn["start"], expected=turn["russian"], recognized=None,
+                            message=str(error), semantic_ids=semantic_ids, diagnostic={"cause": "PROVIDER_FAILURE"}))
+                        self.update(clips=clips)
                     raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
                 evidence = spoken.get("tts_recovery_evidence") or {}
                 if evidence.get("recovered_primary_failure") or spoken.get("audio_recheck"):
@@ -2049,6 +2056,7 @@ class Job:
                            action="preserve_verified_wav", evidence=evidence)
                 record("VERIFY", wav=path.name, sha256=source_hash(path),
                        tts_text=spoken.get("synthesis_text", spoken["russian"]),
+                       diagnosis="ASR_TRANSCRIPTION_VARIANT" if evidence.get("acoustics") else "VERIFIED_CORRECT",
                        observed=" ".join(w["word"] for w in spoken.get("heard_words", [])))
                 for unit in units:
                     if unit["timing_status"] == "rechecking_audio":
@@ -2937,8 +2945,13 @@ class Jobs:
             if action in {"automatic", "prepare", "assemble", "script"} or (state.get("manual_mode") and action == "preview"):
                 pending = state.get("river_uncertain")
                 if pending and pending["token"] != river_confirmation:
-                    raise RiverUncertain(pending)
-                changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
+                    if action != "assemble" or river_confirmation is not None:
+                        raise RiverUncertain(pending)
+                    changes = {**(changes or {}), "auto_stage": "preview", "reuse_translations_only": True,
+                               "river_resume_stage": state.get("auto_stage"),
+                               "river_retry_confirmation": None, "river_uncertain": pending}
+                else:
+                    changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
             new_state = job.update(**(changes or {}), status=BUSY[action], operation=action,
                                    previous=status if status != "failed" else state.get("previous"), error=None,
                                    source_error=None,

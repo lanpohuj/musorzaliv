@@ -1240,6 +1240,8 @@ class FishVoices:
     def synthesize(self, voice_id: str, russian: str, tone: str) -> bytes:
         import httpx
 
+        if assemble_dub_verification.get() and self.model != FISH_MODEL:
+            raise EditError(f"Синтез Studio приостановлен. Для новых дублей требуется Fish Audio {FISH_MODEL}.")
         tag = f"[{tone}] " if tone != "neutral" else ""
         from .automation import active_budget, FISH_RATES
         budget = active_budget.get()

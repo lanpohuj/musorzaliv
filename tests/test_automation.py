@@ -478,6 +478,38 @@ class DialoguePlacementTests(unittest.TestCase):
 
 
 class AutomaticBudgetPauseTests(unittest.TestCase):
+    def test_assemble_without_pending_token_runs_only_local_checkpoints(self):
+        from unittest.mock import patch
+        from pipeline.twitch_workflow import Job, Jobs
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manager = Jobs(root / "jobs", root / "outputs")
+            self.addCleanup(manager.close)
+            job = manager.create("", "fixture", dubbing=True)
+            pending = {"token": "pending", "window": None}
+            job.update(status="paused", operation="assemble", auto_stage="script", river_uncertain=pending,
+                       clips=[dict(id="clip", title="clip", selected=True, scripted=True)])
+
+            def preview(worker):
+                self.assertTrue(worker.read()["reuse_translations_only"])
+                self.assertEqual(worker.read()["river_uncertain"], pending)
+
+            with (patch.object(Job, "script", side_effect=AssertionError("Paid script started")),
+                  patch.object(automation, "preview_selected", side_effect=preview),
+                  patch.object(automation, "publish_ready", side_effect=lambda worker: (
+                      worker.read(), {"clip": "verified.mp4"}))):
+                started = manager.start(job, "assemble", changes={
+                    "prepare_focus_ids": ["clip"], "studio_finalize": True, "auto_stage": "script",
+                })
+                manager.worker.shutdown(wait=True)
+            self.assertEqual(started["auto_stage"], "preview")
+            state = job.read()
+            self.assertEqual((state["status"], state["auto_stage"], state["files"]),
+                             ("paused", "script", ["verified.mp4"]))
+            self.assertEqual(state["river_uncertain"], pending)
+            self.assertFalse(state["reuse_translations_only"])
+
     def test_uncertain_river_dispatch_allows_cache_only_preview_before_publish(self):
         from unittest.mock import patch
         from pipeline.river_analysis_state import RiverUncertain

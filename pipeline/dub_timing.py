@@ -209,7 +209,7 @@ def plan_tail_stretch(source_speech, timeline, clip_start, clip_duration, ad_at=
                     and hi <= source_end + .003), None)
         if not gap or source_end <= onset:
             continue
-        required_speech_end = gap[1] - (SPEECH_GAP_SECONDS - .10)
+        required_speech_end = gap[1] - (SPEECH_GAP_SECONDS - .05)
         factor = (required_speech_end - onset) / words[-1]["end"]
         if not 1. < factor <= 1. / .85 or turn.get("tempo", 1.) / factor < .85:
             continue

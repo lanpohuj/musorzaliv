@@ -20,6 +20,21 @@ class DubAcousticTests(unittest.TestCase):
         self.assertEqual([item["word"] for item in proof["words"]], ["аб", "вг"])
         self.assertLessEqual(proof["words"][0]["end"], proof["words"][1]["start"])
 
+    def test_other_fish_model_is_rejected_before_studio_network_dispatch(self):
+        from unittest.mock import Mock
+        from pipeline import twitch_editor as editor
+
+        fish = editor.FishVoices()
+        fish.model = "s2.1-pro"
+        fish._client = Mock()
+        token = editor.assemble_dub_verification.set(True)
+        try:
+            with self.assertRaisesRegex(editor.EditError, "s3-pro"):
+                fish.synthesize("fixture", "Готовая реплика", "neutral")
+            fish._client.tts.convert.assert_not_called()
+        finally:
+            editor.assemble_dub_verification.reset(token)
+
     def test_forced_fit_cannot_hide_substitution_omission_truncated_ending_or_silence(self):
         for actual in ([0, 1, 2, 6, 3, 5, 0], [0, 1, 2, 0, 0, 0, 0],
                        [0, 1, 2, 6, 3, 0, 0], [0] * 12):
@@ -65,6 +80,16 @@ class DubAcousticTests(unittest.TestCase):
                                                audible_forms=result["phonetic_repair"]["audible_forms"]))
         self.assertIsNone(source_label_pronunciation(turn, dict(evidence, source_label="Other model")))
         self.assertIsNone(source_label_pronunciation(dict(turn, english="Don't touch the Prism."), evidence))
+
+        extended = dict(english=turn["english"] + " Meet River Crown.",
+                        russian=turn["russian"] + " Найди River Crown.")
+        first = source_label_pronunciation(extended, evidence)
+        second = source_label_pronunciation(first, dict(observed="River Crown", canonical="River Crown",
+            spoken="Ривер Краун", source_label="RIVER CROWN", audible_forms=["Ривер Кроун"]))
+        self.assertEqual(second["phonetic_repair"]["tts_text"],
+                         "Не трогай Алпайн Кэрриер Бая. Найди Ривер Краун.")
+        self.assertIn("Не трогай Алпайн Кэрьер Бая. Найди Ривер Кроун.",
+                      second["phonetic_repair"]["audible_forms"])
 
 
 class DubAcousticMediaTests(unittest.TestCase):

@@ -552,24 +552,36 @@ def source_label_pronunciation(turn, correction):
     if not re.search(rf"(?<!\w){re.escape(canonical)}(?!\w)", label, re.I):
         return None
     pattern = rf"(?<!\w){re.escape(observed)}(?!\w)"
-    source, source_count = re.subn(pattern, lambda _: canonical, turn["english"], flags=re.I)
-    display, display_count = re.subn(pattern, lambda _: canonical, turn["russian"], flags=re.I)
+    source, source_count = re.subn(pattern, lambda _: canonical,
+                                   turn.get("verified_english") or turn["english"], flags=re.I)
+    display_form = correction.get("display_form")
+    display_pattern = rf"(?<!\w){re.escape(display_form)}(?!\w)" if display_form else pattern
+    display, display_count = re.subn(display_pattern, lambda _: display_form or canonical, turn["russian"], flags=re.I)
     if source_count != 1 or display_count != 1:
         return None
     row = dict(source=source, russian=display)
-    pronunciation = phonetic_candidate(row, canonical, spoken)
+    pronunciation = phonetic_candidate(row, canonical, spoken, display_form)
     if not pronunciation:
         return None
-    readings = []
-    for variant in correction.get("audible_forms", [])[:3]:
-        alternative = phonetic_candidate(row, canonical, variant)
-        if alternative:
-            readings.append(alternative["tts_text"])
+    variants = [variant for variant in correction.get("audible_forms", [])[:3]
+                if phonetic_candidate(row, canonical, variant, display_form)]
+    previous = turn.get("phonetic_repair") or {}
+    previous_speech = previous.get("tts_text", turn["russian"])
+    actual, count = re.subn(display_pattern, lambda _: spoken, previous_speech, flags=re.I)
+    if count != 1:
+        return None
+    readings = list(dict.fromkeys(
+        re.sub(display_pattern, lambda _: variant, previous_form, flags=re.I)
+        for previous_form in [previous_speech, *previous.get("audible_forms", [])]
+        for variant in [spoken, *variants] if previous_form != previous_speech or variant != spoken
+    ))[:16]
     return dict(turn, russian=display, verified_english=source,
                 phonetic_repair=dict(pronunciation, origin="source_frame", source_label=label,
-                                     audible_forms=readings,
-                                     prefer_cached=observed.casefold() == canonical.casefold(),
-                                     diagnosed_mispronunciation=bool(correction.get("confirmed_wrong_sound"))))
+                                     tts_text=actual, audible_forms=readings,
+                                     prefer_cached=(observed.casefold() == canonical.casefold()
+                                                    and previous.get("prefer_cached", True)),
+                                     diagnosed_mispronunciation=bool(correction.get("confirmed_wrong_sound")
+                                                                     or previous.get("diagnosed_mispronunciation"))))
 
 
 def pronunciation_candidates(block, call, recognized):
