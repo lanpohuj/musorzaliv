@@ -4,7 +4,7 @@ const $ = (id) => document.getElementById(id);
 const state = { token: "", id: null, job: null, draft: [], jobs: [], busy: false, generation: 0, names: {} };
 const phases = {
   automating: "Обработка видео", watching: "Наблюдение за эфиром", live_done: "Наблюдение завершено",
-  created: "Подготовка", loading: "Загрузка исходника", source_ready: "Настройка задачи",
+  created: "Подготовка", loading: "Загрузка исходника", source_ready: "Исходник готов",
   analyzing: "Поиск моментов", review: "Отбор клипов", transcribing: "Распознавание речи", translating: "Адаптация",
   scripted: "Проверка дубляжа", preparing: "Сборка предпросмотра",
   preview: "Предпросмотр", rebuilding: "Пересборка оформления", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван", paused: "Анализ на паузе",
@@ -1781,6 +1781,7 @@ async function createLinkedJob(payload) {
 function newOptions() {
   return {overlay_mode: $("new-overlay").value, automatic_mode: $("new-mode").value,
     dubbing: $("new-dub").checked, preset: $("new-preset").value,
+    youtube_quality: $("new-youtube-quality").value,
     start_when_ready: $("new-auto-start").checked, review_before_preparation:true,
     budget_usd: $("new-budget").value === "" ? null : $("new-budget").valueAsNumber};
 }

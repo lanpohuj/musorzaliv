@@ -63,6 +63,7 @@ class TitleSettings(BaseModel):
 
 class NewJob(BaseModel):
     request_id: UUID4 | None = None
+    youtube_quality: Literal["720", "1080", "best"] = media.YOUTUBE_QUALITY_DEFAULT
     review_before_preparation: bool = False
     automatic_mode: Literal["stories", "highlights", "manual"] | None = None
     start_when_ready: bool = False
@@ -539,14 +540,15 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
 
     @app.post("/api/jobs", dependencies=write)
     def new_job(options: NewJob):
-        url = media.youtube_url(options.url) or options.url.strip()
+        youtube = media.youtube_url(options.url)
+        url = youtube or options.url.strip()
         channel = channel_name(url)
         if channel:
             if not editor.analysis_config()[2]:
                 raise media.EditError("Для анализа эфира настройте провайдера.")
             return live.start(channel, overlay_mode=options.overlay_mode, dubbing=options.dubbing)
         with manager.lock:
-            source_options = {}
+            source_options = {"youtube_quality": options.youtube_quality} if youtube else {}
             job_id = None
             if options.request_id and url:
                 request_id = str(options.request_id)
@@ -568,7 +570,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                                       start_when_ready=options.start_when_ready,
                                       review_before_preparation=options.review_before_preparation, budget_usd=options.budget_usd,
                                       analysis_mode="stories" if options.automatic_mode == "manual" else options.automatic_mode)
-            job = manager.create(url, Path(options.label).name, overlay_mode=options.overlay_mode,
+            label = f"YouTube {youtube.rsplit('=', 1)[1]}" if youtube and options.label == "Локальное видео" else options.label
+            job = manager.create(url, Path(label).name, overlay_mode=options.overlay_mode,
                                  dubbing=options.dubbing, job_id=job_id, source_options=source_options)
             return manager.start(job, "load") if url else job.read()
 

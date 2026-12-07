@@ -120,6 +120,7 @@ class Job:
         vod = state["vod"]
         if youtube or vod:
             path = media.fetch_source(self.folder, youtube=youtube or "", vod=vod,
+                                      quality=state.get("youtube_quality"),
                                       progress=lambda event: self.update(progress=event))
         else:
             if not state.get("source"):

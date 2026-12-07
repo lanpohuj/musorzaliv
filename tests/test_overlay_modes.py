@@ -100,8 +100,9 @@ class OverlayTests(unittest.TestCase):
             url = "https://www.youtube.com/watch?v=r3oAEokOT5w"
             job = Jobs(root / "jobs", root / "out").create(url, "Example", overlay_mode="title_only", dubbing=False)
 
-            def download(link, folder, *, progress):
+            def download(link, folder, *, quality, progress):
                 self.assertEqual(link, url)
+                self.assertIsNone(quality)
                 self.assertTrue(callable(progress))
                 path = Path(folder) / "source.mp4"
                 path.write_bytes(b"fixture")

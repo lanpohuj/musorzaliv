@@ -38,6 +38,8 @@ LOCAL_CAPTION_FONT = CAPTION_FONT.with_name("ObelixPro.ttf")
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 MAX_UPLOAD = 20 * 1024**3
 MAX_AD_UPLOAD = 500 * 1024**2
+SOURCE_DISK_RESERVE = 1024**3
+YOUTUBE_QUALITY_DEFAULT = "1080"
 SOURCE_DOWNLOAD_PROGRESS = [
     "--progress", "--newline", "--progress-delta", "1",
     "--progress-template", (
@@ -163,7 +165,7 @@ def youtube_url(raw: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
-def _youtube_command(url: str, output: Path) -> list[str]:
+def _youtube_command(url: str, output: Path, *, quality=YOUTUBE_QUALITY_DEFAULT) -> list[str]:
     from .downloader import find_js_runtime
 
     install = "Обновите зависимости Studio командой .venv-twitch/bin/python -m pip install -r requirements-twitch.txt."
@@ -179,6 +181,14 @@ def _youtube_command(url: str, output: Path) -> list[str]:
         if not shutil.which(executable(name)):
             raise SourceError(f"{name}_missing", "dependencies", f"Studio не нашла {name}.",
                               "Установите FFmpeg и перезапустите Studio.")
+    if quality is None:
+        # Jobs created before quality was stored can have resumable 720p format-ID files.
+        formats = ["-f", "bv[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/"
+                   "bv[height<=720]+ba/b[height<=720]/b"]
+    else:
+        height = "" if quality == "best" else f"[height<={quality}]"
+        formats = ["-f", f"bv*{height}+ba[ext=m4a]/bv*{height}+ba/b{height}",
+                   "-S", "res,fps,vcodec:h264,proto"]
     command = [
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--continue", "--part",
         *SOURCE_DOWNLOAD_PROGRESS, "--socket-timeout", "25",
@@ -186,7 +196,7 @@ def _youtube_command(url: str, output: Path) -> list[str]:
         "--retry-sleep", "http:exp=1:4", "--retry-sleep", "fragment:exp=1:4",
         "--extractor-retries", "1", "--abort-on-unavailable-fragments",
         "--js-runtimes", runtime, "--ffmpeg-location", executable("ffmpeg"),
-        "-f", "bv[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv[height<=720]+ba/b[height<=720]/b",
+        *formats,
         "--merge-output-format", "mp4", "--remux-video", "mp4", "--embed-chapters",
         "--max-filesize", "20G", "-o", str(output.with_suffix(".%(ext)s")),
     ]
@@ -233,6 +243,7 @@ def _run_source_download(command, stage: Path, progress) -> subprocess.Completed
             started = last_activity = monotonic()
             last_position = ("metadata", None)
             last_report = started
+            next_disk_check = started + 10
             diagnostics = deque(maxlen=100)
             buffer = b""
             try:
@@ -240,6 +251,11 @@ def _run_source_download(command, stage: Path, progress) -> subprocess.Completed
                     progress(_youtube_event("studio:metadata"))
                 while readable.get_map() or child.poll() is None:
                     now = monotonic()
+                    if now >= next_disk_check:
+                        next_disk_check = now + 10
+                        if shutil.disk_usage(stage).free < SOURCE_DISK_RESERVE:
+                            raise SourceError("source_disk", "download", "Свободного места меньше 1 ГиБ.",
+                                              "Освободите место на диске и повторите этап.")
                     idle_limit = 600 if last_position[0] == "merge" else 180
                     if now - last_activity > idle_limit or now - started > 8 * 3600:
                         phase = last_position[0]
@@ -338,7 +354,7 @@ def _validate_source_mp4(path: Path, *, provider="YouTube") -> None:
                           "Повторите загрузку или выберите исправный локальный файл.") from None
 
 
-def fetch_youtube(url: str, folder: Path, *, progress=None) -> Path:
+def fetch_youtube(url: str, folder: Path, *, quality=YOUTUBE_QUALITY_DEFAULT, progress=None) -> Path:
     if progress:
         progress({"stage": "url", "message": "Проверяем ссылку YouTube…"})
     url = youtube_url(url)
@@ -357,7 +373,7 @@ def fetch_youtube(url: str, folder: Path, *, progress=None) -> Path:
     stage = folder / (".youtube-" + url.rsplit("=", 1)[1])
     try:
         stage.mkdir(exist_ok=True, mode=0o700)
-        return _fetch_youtube_file(url, source, stage, progress)
+        return _fetch_youtube_file(url, source, stage, quality, progress)
     except OSError as error:
         if error.errno in {errno.ENOSPC, errno.EDQUOT}:
             raise _youtube_failure("no space left on device", None) from None
@@ -365,13 +381,13 @@ def fetch_youtube(url: str, folder: Path, *, progress=None) -> Path:
                           "Проверьте доступ на запись в папку задачи и повторите этап.") from None
 
 
-def _fetch_youtube_file(url: str, source: Path, stage: Path, progress) -> Path:
+def _fetch_youtube_file(url: str, source: Path, stage: Path, quality: str | None, progress) -> Path:
     staged = stage / source.name
-    if not staged.is_file() and shutil.disk_usage(stage).free < 1024**3:
+    if not staged.is_file() and shutil.disk_usage(stage).free < SOURCE_DISK_RESERVE:
         raise SourceError("source_disk", "download", "Свободного места меньше 1 ГиБ.",
                           "Освободите место на диске и повторите этап.")
     try:
-        result = _run_source_download(_youtube_command(url, staged), stage, progress)
+        result = _run_source_download(_youtube_command(url, staged, quality=quality), stage, progress)
     except FileNotFoundError:
         raise SourceError("ytdlp_missing", "dependencies", "Не удалось запустить yt-dlp в окружении Studio.",
                           "Переустановите зависимости Studio и повторите этап.") from None
@@ -398,9 +414,9 @@ def _fetch_youtube_file(url: str, source: Path, stage: Path, progress) -> Path:
     return source
 
 
-def fetch_source(folder: Path, *, youtube: str = "", vod: str = "", progress=None) -> Path:
+def fetch_source(folder: Path, *, youtube: str = "", vod: str = "", quality=YOUTUBE_QUALITY_DEFAULT, progress=None) -> Path:
     if youtube:
-        return fetch_youtube(youtube, folder, progress=progress)
+        return fetch_youtube(youtube, folder, quality=quality, progress=progress)
     if progress:
         return fetch_vod(vod, folder, progress=progress)
     return fetch_vod(vod, folder)
@@ -431,7 +447,7 @@ def fetch_vod(video_id: str, folder: Path, *, progress=None) -> Path:
         "-f", "b[ext=mp4][height<=1080]/b[height<=1080]/b",
         "--max-filesize", "20G", "--remux-video", "mp4", "--ffmpeg-location", executable("ffmpeg"),
     ]
-    if shutil.disk_usage(folder).free < 1024**3:
+    if shutil.disk_usage(folder).free < SOURCE_DISK_RESERVE:
         raise SourceError("source_disk", "download", "Свободного места меньше 1 ГиБ.",
                           "Освободите место на диске и повторите этап.")
     fallback = folder / ".twitch-ffmpeg"
@@ -457,7 +473,8 @@ def fetch_vod(video_id: str, folder: Path, *, progress=None) -> Path:
     if not source.is_file():
         raise SourceError("source_missing", "download", "Twitch не вернул видео.",
                           "Проверьте доступ к записи или выберите разрешённый локальный файл.")
-    _validate_source_mp4(source, provider="Twitch")
+    if not fallback.exists():
+        _validate_source_mp4(source, provider="Twitch")
     marker.touch()
     return source
 

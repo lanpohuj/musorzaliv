@@ -21,6 +21,30 @@ URL = f"https://www.youtube.com/watch?v={VIDEO_ID}"
 
 
 class SourceIngestTests(unittest.TestCase):
+    def test_youtube_quality_selects_real_resolution_and_keeps_native_fps(self):
+        from yt_dlp import YoutubeDL, parse_options
+
+        def select(quality, heights):
+            with patch("pipeline.downloader.find_js_runtime", return_value="node:/usr/bin/node"):
+                command = media._youtube_command(URL, Path("/tmp/source.mp4"), quality=quality)
+            options = parse_options(command[3:-2]).ydl_opts
+            formats = [dict(format_id=str(height), url=f"https://fixture.invalid/{height}.mp4", ext="mp4",
+                            vcodec="avc1", acodec="none", width=height * 16 // 9, height=height, fps=60)
+                       for height in heights]
+            formats.append(dict(format_id="audio", url="https://fixture.invalid/audio.m4a",
+                                ext="m4a", acodec="mp4a.40.2", vcodec="none"))
+            with YoutubeDL(dict(options, quiet=True, simulate=True)) as downloader:
+                return downloader.process_video_result(
+                    dict(id=VIDEO_ID, title="fixture", formats=formats, duration=10, webpage_url=URL), download=False)
+
+        cases = [(None, (720, 1080, 2160), 720),
+                 ("720", (720, 1080, 2160), 720), ("1080", (720, 1080, 2160), 1080),
+                 ("best", (720, 1080, 2160), 2160), ("1080", (360, 720), 720)]
+        for quality, available, expected in cases:
+            with self.subTest(quality=quality, available=available):
+                selected = select(quality, available)
+                self.assertEqual((selected["height"], selected["fps"]), (expected, 60))
+
     def test_structured_progress_reads_both_pipes_and_preserves_diagnostics(self):
         code = """
 import sys
@@ -153,7 +177,7 @@ sys.exit(1)
                 shutil.copyfile(fixture, path)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             with TestClient(create_app(jobs), base_url="http://localhost") as client, \
-                 patch.object(media, "_youtube_command", side_effect=lambda _url, staged: ["stub", str(staged)]), \
+                 patch.object(media, "_youtube_command", side_effect=lambda _url, staged, **options: ["stub", str(staged)]), \
                  patch.object(media, "_run_source_download", side_effect=fake_fetch), \
                  patch("pipeline.twitch_editor.create_editor", side_effect=AssertionError("paid AI")), \
                  patch("pipeline.twitch_editor.FishVoices", side_effect=AssertionError("Fish Audio")):
@@ -192,7 +216,7 @@ sys.exit(1)
             folder = Path(directory)
             for kind in ("corrupt", "silent"):
                 with self.subTest(kind=kind):
-                    def produce(_, staged):
+                    def produce(_, staged, **options):
                         if kind == "corrupt":
                             staged.write_bytes(b"incomplete")
                         else:
