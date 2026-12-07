@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+import errno
+import fcntl
 from importlib.util import find_spec
 import json
 import math
+import os
 from pathlib import Path
 import re
+from selectors import DefaultSelector, EVENT_READ
 import shutil
+import signal
 import subprocess
 import sys
+from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -31,6 +38,14 @@ LOCAL_CAPTION_FONT = CAPTION_FONT.with_name("ObelixPro.ttf")
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 MAX_UPLOAD = 20 * 1024**3
 MAX_AD_UPLOAD = 500 * 1024**2
+SOURCE_DOWNLOAD_PROGRESS = [
+    "--progress", "--newline", "--progress-delta", "1",
+    "--progress-template", (
+        'download:studio:download {"progress":%(progress.{status,downloaded_bytes,total_bytes,'
+        'total_bytes_estimate,speed,eta})j,"info":%(info.{vcodec,acodec})j}'
+    ),
+    "--progress-template", "postprocess:studio:merge",
+]
 
 
 class EditError(Exception):
@@ -166,7 +181,9 @@ def _youtube_command(url: str, output: Path) -> list[str]:
                               "Установите FFmpeg и перезапустите Studio.")
     command = [
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--continue", "--part",
-        "--no-progress", "--socket-timeout", "25", "--retries", "2", "--fragment-retries", "3",
+        *SOURCE_DOWNLOAD_PROGRESS, "--socket-timeout", "25",
+        "--retries", "2", "--fragment-retries", "3",
+        "--retry-sleep", "http:exp=1:4", "--retry-sleep", "fragment:exp=1:4",
         "--extractor-retries", "1", "--abort-on-unavailable-fragments",
         "--js-runtimes", runtime, "--ffmpeg-location", executable("ffmpeg"),
         "-f", "bv[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv[height<=720]+ba/b[height<=720]/b",
@@ -174,6 +191,100 @@ def _youtube_command(url: str, output: Path) -> list[str]:
         "--max-filesize", "20G", "-o", str(output.with_suffix(".%(ext)s")),
     ]
     return [*command, "--", url]
+
+
+def _youtube_event(line: str) -> dict | None:
+    if line == "studio:metadata":
+        return {"stage": "metadata", "message": "Получаем информацию о видео…"}
+    if line == "studio:merge" or line.startswith(("[Merger]", "[VideoRemuxer]", "[EmbedChapters]")):
+        return {"stage": "merge", "message": "Объединяем дорожки и сохраняем MP4…"}
+    if line.startswith("total_size=") and line.removeprefix("total_size=").isdigit():
+        return {"stage": "video", "message": "Скачиваем запись Twitch…",
+                "downloaded_bytes": int(line.removeprefix("total_size="))}
+    if not line.startswith("studio:download "):
+        return None
+    try:
+        event = json.loads(line.removeprefix("studio:download "))
+        progress, info = event["progress"], event["info"]
+        if progress.get("status") not in {"downloading", "finished"}:
+            return None
+        audio_only = info.get("vcodec") == "none" and info.get("acodec") != "none"
+        total = progress.get("total_bytes") or progress.get("total_bytes_estimate")
+        return {"stage": "audio" if audio_only else "video",
+                "message": "Скачиваем аудио…" if audio_only else "Скачиваем видео…",
+                "downloaded_bytes": progress.get("downloaded_bytes"),
+                "total_bytes": total, "total_estimated": bool(total and not progress.get("total_bytes")),
+                "speed": progress.get("speed"), "eta": progress.get("eta")}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _run_source_download(command, stage: Path, progress) -> subprocess.CompletedProcess:
+    """Drain both streams and bound both the run and time without progress."""
+    with (stage / ".download.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SourceError("source_busy", "download", "Предыдущая загрузка ещё завершается.",
+                              "Подождите немного и повторите этап.") from None
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              start_new_session=True, pass_fds=(lock.fileno(),)) as child, DefaultSelector() as readable:
+            readable.register(child.stdout, EVENT_READ)
+            started = last_activity = monotonic()
+            last_position = ("metadata", None)
+            last_report = started
+            diagnostics = deque(maxlen=100)
+            buffer = b""
+            try:
+                if progress:
+                    progress(_youtube_event("studio:metadata"))
+                while readable.get_map() or child.poll() is None:
+                    now = monotonic()
+                    idle_limit = 600 if last_position[0] == "merge" else 180
+                    if now - last_activity > idle_limit or now - started > 8 * 3600:
+                        phase = last_position[0]
+                        raise SourceError("source_timeout", phase if phase in {"metadata", "merge"} else "download",
+                                          "Загрузчик слишком долго не продвигается.",
+                                          "Повторите этап. Доступные части загрузки сохранены.")
+                    if not readable.get_map():
+                        try:
+                            child.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        continue
+                    if not readable.select(timeout=1):
+                        continue
+                    chunk = os.read(child.stdout.fileno(), 65536)
+                    if not chunk:
+                        readable.unregister(child.stdout)
+                        chunk = b"\n"
+                    lines = (buffer + chunk).replace(b"\r", b"\n").split(b"\n")
+                    buffer = lines.pop()[-65536:]
+                    for raw in lines:
+                        line = raw.decode(errors="replace").strip()
+                        event = _youtube_event(line)
+                        if not event:
+                            if line and not line.startswith("studio:"):
+                                diagnostics.append(line[-2048:])
+                            continue
+                        position = (event["stage"], event.get("downloaded_bytes"))
+                        if (position[1] or 0) > MAX_UPLOAD:
+                            raise SourceError("source_too_large", "download", "Размер видео превышает 20 ГиБ.",
+                                              "Подготовьте локальную копию меньшего размера.", retryable=False)
+                        if position != last_position:
+                            last_activity = now
+                        if event["stage"] != last_position[0] or now - last_report >= 1:
+                            if progress:
+                                progress(event)
+                            last_report = now
+                        last_position = position
+                return subprocess.CompletedProcess(command, child.wait(), "", "\n".join(diagnostics))
+            finally:
+                if child.poll() is None or readable.get_map():
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
 
 def _youtube_failure(stderr: str, returncode: int | None) -> SourceError:
@@ -190,11 +301,18 @@ def _youtube_failure(stderr: str, returncode: int | None) -> SourceError:
     elif any(token in failure for token in ("private video", "video is private", "video unavailable", "not available in your country",
                                             "members-only", "sign in to confirm your age", "has been removed")):
         code, stage, message, action = "youtube_unavailable", "metadata", "YouTube сообщает, что ролик недоступен.", local
+    elif "no space left on device" in failure or "disk quota exceeded" in failure:
+        code, stage, message, action = ("source_disk", "download", "Место на диске закончилось.",
+                                        "Освободите место на диске и повторите этап.")
     elif any(token in failure for token in ("postprocessing", "[merger]", "unable to merge")):
         code, stage, message, action = ("source_merge", "merge", "FFmpeg не смог объединить или сохранить дорожки.",
                                         "Проверьте FFmpeg и свободное место, затем повторите этап.")
     elif "http error 403" in failure:
         code, stage, message, action = "youtube_forbidden", "download", "YouTube отказал в доступе (HTTP 403).", local
+    elif ("challenge solving failed" in stderr.lower() or "error solving n challenge" in stderr.lower()) and (
+            "format is not available" in failure or "no video formats found" in failure):
+        code, stage, message, action = ("youtube_js_challenge", "metadata", "Не удалось пройти проверку форматов YouTube.",
+                                        "Проверьте совместимость yt-dlp, EJS и JavaScript-движка. " + local)
     elif "format is not available" in failure or "no video formats found" in failure:
         code, stage, message, action = ("youtube_format", "metadata", "YouTube не предоставил пригодный видеоформат.", local)
     elif any(token in failure for token in ("timed out", "connection reset", "network is unreachable", "unable to download",
@@ -207,7 +325,7 @@ def _youtube_failure(stderr: str, returncode: int | None) -> SourceError:
     return SourceError(code, stage, message, action, exit_code=returncode)
 
 
-def _validate_youtube_file(path: Path) -> None:
+def _validate_source_mp4(path: Path, *, provider="YouTube") -> None:
     try:
         info = probe(path)
         if (not info.audio_codec or not info.video_codec or not info.width or not info.height
@@ -216,11 +334,13 @@ def _validate_youtube_file(path: Path) -> None:
         ffmpeg("-ss", str(max(0, info.duration - .5)), "-xerror", "-i", str(path), "-map", "0:v:0",
                "-map", "0:a:0", "-t", "0.25", "-f", "null", "-", timeout=30)
     except EditError:
-        raise SourceError("source_invalid", "probe", "Файл YouTube повреждён или не содержит читаемых видео и звука.",
+        raise SourceError("source_invalid", "probe", f"Файл {provider} повреждён или не содержит читаемых видео и звука.",
                           "Повторите загрузку или выберите исправный локальный файл.") from None
 
 
-def fetch_youtube(url: str, folder: Path) -> Path:
+def fetch_youtube(url: str, folder: Path, *, progress=None) -> Path:
+    if progress:
+        progress({"stage": "url", "message": "Проверяем ссылку YouTube…"})
     url = youtube_url(url)
     if not url:
         raise SourceError("youtube_url", "url", "Нужна ссылка на конкретное видео YouTube.",
@@ -228,21 +348,30 @@ def fetch_youtube(url: str, folder: Path) -> Path:
     source = folder / "source.mp4"
     if source.is_file():
         try:
-            _validate_youtube_file(source)
+            if progress:
+                progress({"stage": "probe", "message": "Проверяем сохранённый исходник…"})
+            _validate_source_mp4(source)
             return source
         except SourceError:
             pass
     stage = folder / (".youtube-" + url.rsplit("=", 1)[1])
-    stage.mkdir(exist_ok=True, mode=0o700)
+    try:
+        stage.mkdir(exist_ok=True, mode=0o700)
+        return _fetch_youtube_file(url, source, stage, progress)
+    except OSError as error:
+        if error.errno in {errno.ENOSPC, errno.EDQUOT}:
+            raise _youtube_failure("no space left on device", None) from None
+        raise SourceError("source_write", "download", "Не удалось сохранить исходник на диске.",
+                          "Проверьте доступ на запись в папку задачи и повторите этап.") from None
+
+
+def _fetch_youtube_file(url: str, source: Path, stage: Path, progress) -> Path:
     staged = stage / source.name
-    if shutil.disk_usage(stage).free < 1024**3:
+    if not staged.is_file() and shutil.disk_usage(stage).free < 1024**3:
         raise SourceError("source_disk", "download", "Свободного места меньше 1 ГиБ.",
                           "Освободите место на диске и повторите этап.")
-    command = _youtube_command(url, staged)
     try:
-        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=8*3600)
-    except subprocess.TimeoutExpired:
-        raise _youtube_failure("connection timed out", None) from None
+        result = _run_source_download(_youtube_command(url, staged), stage, progress)
     except FileNotFoundError:
         raise SourceError("ytdlp_missing", "dependencies", "Не удалось запустить yt-dlp в окружении Studio.",
                           "Переустановите зависимости Studio и повторите этап.") from None
@@ -253,10 +382,12 @@ def fetch_youtube(url: str, folder: Path) -> Path:
                           "Проверьте доступность формата и размер записи. Studio принимает файлы до 20 ГиБ.",
                           exit_code=0)
     try:
+        if progress:
+            progress({"stage": "probe", "message": "Проверяем исходное видео и звук…"})
         if staged.stat().st_size > MAX_UPLOAD:
             raise SourceError("source_too_large", "probe", "Размер видео превышает 20 ГиБ.",
                               "Подготовьте локальную копию меньшего размера.")
-        _validate_youtube_file(staged)
+        _validate_source_mp4(staged)
     except SourceError:
         staged.unlink()
         raise
@@ -267,9 +398,11 @@ def fetch_youtube(url: str, folder: Path) -> Path:
     return source
 
 
-def fetch_source(folder: Path, *, youtube: str = "", vod: str = "") -> Path:
+def fetch_source(folder: Path, *, youtube: str = "", vod: str = "", progress=None) -> Path:
     if youtube:
-        return fetch_youtube(youtube, folder)
+        return fetch_youtube(youtube, folder, progress=progress)
+    if progress:
+        return fetch_vod(vod, folder, progress=progress)
     return fetch_vod(vod, folder)
 
 
@@ -285,7 +418,7 @@ def twitch_id(url: str) -> str:
     raise EditError("Нужна ссылка на запись Twitch вида https://www.twitch.tv/videos/123456.")
 
 
-def fetch_vod(video_id: str, folder: Path) -> Path:
+def fetch_vod(video_id: str, folder: Path, *, progress=None) -> Path:
     source = folder / "source.mp4"
     marker = folder / "download.complete"
     if source.is_file() and marker.is_file():
@@ -293,23 +426,49 @@ def fetch_vod(video_id: str, folder: Path) -> Path:
     url = f"https://www.twitch.tv/videos/{video_id}"
     command = [
         sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--continue",
-        "--check-formats", "--retries", "3", "--fragment-retries", "4",
-        "--abort-on-unavailable-fragments", "--no-progress", "--socket-timeout", "25",
+        *SOURCE_DOWNLOAD_PROGRESS, "--retries", "3", "--fragment-retries", "4",
+        "--abort-on-unavailable-fragments", "--socket-timeout", "25",
         "-f", "b[ext=mp4][height<=1080]/b[height<=1080]/b",
-        "--max-filesize", "20G", "--remux-video", "mp4",
-        "-o", str(folder / "source.%(ext)s"), "--", url,
+        "--max-filesize", "20G", "--remux-video", "mp4", "--ffmpeg-location", executable("ffmpeg"),
     ]
     if shutil.disk_usage(folder).free < 1024**3:
-        raise EditError("Для загрузки нужно освободить место на диске.")
-    try:
-        run_media(command, timeout=8 * 3600)
-    except EditError as exc:
-        raise EditError(f"Запись Twitch не скачалась. Проверьте доступность VOD и повторите. {exc}") from exc
+        raise SourceError("source_disk", "download", "Свободного места меньше 1 ГиБ.",
+                          "Освободите место на диске и повторите этап.")
+    fallback = folder / ".twitch-ffmpeg"
+    if not fallback.exists():
+        result = _run_source_download([*command, "--check-formats", "-o", str(folder / "source.%(ext)s"), "--", url],
+                                      folder, progress)
+        if result.returncode and "initialization fragment found after media fragments" in result.stderr.lower():
+            fallback.mkdir(mode=0o700, exist_ok=True)
+        elif result.returncode:
+            raise _twitch_failure(result)
+    if fallback.exists():
+        staged = fallback / source.name
+        result = _run_source_download([*command, "--no-check-formats", "--downloader", "m3u8:ffmpeg",
+                                       "--downloader-args", "ffmpeg_i:-rw_timeout 25000000",
+                                       "--downloader-args", "ffmpeg_o:-progress pipe:1 -nostats",
+                                       "-o", str(fallback / "source.%(ext)s"), "--", url], fallback, progress)
+        if result.returncode or not staged.is_file():
+            raise _twitch_failure(result)
+        _validate_source_mp4(staged, provider="Twitch")
+        if source.exists():
+            source.replace(fallback / f"previous-{uuid4().hex[:12]}.mp4")
+        staged.replace(source)
     if not source.is_file():
-        raise EditError("Twitch не вернул видео. Проверьте доступ к записи или загрузите локальный файл.")
-    probe(source)
+        raise SourceError("source_missing", "download", "Twitch не вернул видео.",
+                          "Проверьте доступ к записи или выберите разрешённый локальный файл.")
+    _validate_source_mp4(source, provider="Twitch")
     marker.touch()
     return source
+
+
+def _twitch_failure(result: subprocess.CompletedProcess) -> SourceError:
+    error = _youtube_failure(result.stderr, result.returncode)
+    if error.code in {"source_disk", "source_network", "source_merge"}:
+        return error
+    return SourceError("twitch_download_failed", error.stage, "Не удалось скачать запись Twitch.",
+                       "Проверьте доступ к VOD или выберите разрешённый локальный файл.",
+                       exit_code=result.returncode)
 
 
 def cloud_window(source: Path, start: float, end: float, path: Path, *, dense: bool = False) -> None:

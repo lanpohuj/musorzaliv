@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>MUSORZALIV Studio</title>
   <link rel="stylesheet" href="/ui/studio.css?v=visual-layers">
-  <script src="/ui/studio.js?v=natural-russian" defer></script>
+  <script src="/ui/studio.js?v=source-recovery" defer></script>
   <script src="/ui/live_preview.js?v=caption-display-v1" defer></script>
   <script src="/ui/workspace.js?v=caption-display-v1" defer></script>
 </head>
@@ -84,6 +84,7 @@
           </div>
           <details>
             <summary>Расширенные настройки</summary>
+            <label class="checkbox"><input type="checkbox" id="new-auto-start" checked> Начать анализ после загрузки исходника</label>
             <label for="new-budget">Лимит расходов в USD</label>
             <input id="new-budget" type="number" min="0" step="0.01" placeholder="Без лимита" form="url-form">
             <div class="controls-row">

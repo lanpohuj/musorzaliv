@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+printf '[%s] Studio start pid=%s workspace=%s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$$" "$PWD"
 
 for tool in ffmpeg ffprobe; do
     if ! command -v "$tool" >/dev/null && [ ! -x "bin/$tool" ]; then

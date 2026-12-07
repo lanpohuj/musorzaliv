@@ -36,6 +36,13 @@ function stringifyError(detail) {
   return "Запрос не выполнен.";
 }
 
+class StudioRequestError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
+
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
   if (state.token) headers.set("x-twitch-token", state.token);
@@ -43,14 +50,25 @@ async function api(path, options = {}) {
     headers.set("Content-Type", "application/json");
     options.body = JSON.stringify(options.json);
   }
-  const response = await fetch("/api" + path, { ...options, headers });
+  let response;
+  try {
+    response = await fetch("/api" + path, { ...options, headers });
+  } catch {
+    if (options.signal?.aborted) {
+      throw new StudioRequestError("Локальный сервер Studio не ответил вовремя.", "timeout");
+    }
+    throw new StudioRequestError("Связь с локальным сервером Studio прервалась. Проверьте, запущена ли Studio.", "connection");
+  }
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
+    const stale = response.headers.get("X-Studio-Error") === "stale-token";
     const fallback = response.status >= 500 ? "Сервер Studio не смог выполнить запрос. Обновите состояние задачи и повторите."
-      : response.status === 403 ? "Доступ к запросу истёк. Обновите страницу Studio." : "Запрос не выполнен.";
-    const detail = response.status === 403 ? fallback
+      : stale ? "Сеанс Studio устарел. Обновите страницу Studio."
+      : response.status === 403 ? "Локальный сервер отклонил запрос."
+      : response.status === 400 ? "Проверьте ссылку и настройки новой задачи." : "Запрос не выполнен.";
+    const detail = response.status === 403 || response.status >= 500 ? fallback
       : data.source_error ? sourceFailure(data.source_error) : data.detail ? stringifyError(data.detail) : fallback;
-    throw new Error(detail + " (HTTP " + response.status + ")");
+    throw new StudioRequestError(detail + " (HTTP " + response.status + ")", stale ? "stale-token" : response.status);
   }
   return response;
 }
@@ -63,7 +81,25 @@ function sourceFailure(error) {
     + (error.exit_code != null ? ", yt-dlp: " + error.exit_code : "") + " · Журнал: " + error.diagnostic_id;
 }
 
-const json = async (path, options) => (await api(path, options)).json();
+async function json(path, options = {}) {
+  const {timeoutMs, ...request} = options;
+  const controller = timeoutMs ? new AbortController() : null;
+  const timer = controller && setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await api(path, controller ? {...request, signal: controller.signal} : request);
+    try {
+      return await response.json();
+    } catch (error) {
+      if (controller?.signal.aborted)
+        throw new StudioRequestError("Ответ локального сервера Studio не получен вовремя.", "timeout");
+      if (error instanceof TypeError)
+        throw new StudioRequestError("Ответ локального сервера Studio прервался.", "connection");
+      throw new StudioRequestError("Локальный сервер Studio вернул некорректный ответ.", "invalid-response");
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 const route = (suffix = "") => "/jobs/" + state.id + suffix;
 
 function formatTime(value) {
@@ -73,10 +109,24 @@ function formatTime(value) {
   return parts.join(":");
 }
 
+function sourceProgress(progress) {
+  const {downloaded_bytes: downloaded, total_bytes: total, total_estimated: estimated, speed, eta} = progress;
+  const mib = bytes => (bytes / 1048576).toLocaleString("ru", {maximumFractionDigits: 1}) + " МиБ";
+  const details = [progress.message];
+  if (Number.isFinite(downloaded)) {
+    if (total > 0) details.push(Math.min(100, 100 * downloaded / total).toFixed(1) + "%");
+    details.push(mib(downloaded) + (total > 0 ? " / " + (estimated ? "≈" : "") + mib(total) : ""));
+  }
+  if (speed > 0) details.push(mib(speed) + "/с");
+  if (Number.isFinite(eta) && eta > 0) details.push("Осталось " + formatTime(eta));
+  return details.join(" · ");
+}
+
 async function catalogStatus() {
-  const settings = await json("/status");
+  const settings = await json("/status", {timeoutMs: 5000});
   state.fishPrice = settings.fish_price;
   state.token = settings.token;
+  state.sourceRequestVersion = settings.source_request_version;
   state.jobs = settings.jobs;
   const analysis = settings.analysis;
   $("services").replaceChildren(...[
@@ -192,8 +242,7 @@ function apply(job, keepDraft = false, fromPoll = false) {
   $("start").hidden = true;
   $("project").hidden = false;
   const autoPhases = { analysis: "Поиск сюжетов", script: "Перевод и озвучка", preview: "Монтаж", export: "Проверка качества" };
-  const automaticLabel = job.status === "loading" ? "Анализ видео"
-    : job.status === "automating" ? autoPhases[job.auto_stage]
+  const automaticLabel = job.status === "automating" ? autoPhases[job.auto_stage]
     : job.auto_stage === "finished" ? (job.auto_issues?.length ? "Обработка завершена с замечаниями" : "Готово")
     : null;
   $("phase").textContent = (job.automatic_mode && automaticLabel) || (job.status === "analyzing" && job.analysis_mode === "stories"
@@ -207,12 +256,16 @@ function apply(job, keepDraft = false, fromPoll = false) {
     const batchIds = new Set(job.prepare_focus_ids || []);
     const batchReady = job.clips?.filter(c => batchIds.has(c.id) && c.appearance_current).length || 0;
     const batchSummary = batchIds.size ? " · Готово " + batchReady + " из " + batchIds.size : "";
-    $("progress-text").textContent = job.operation === "assemble" ? progress.message + batchPosition + batchSummary
+    $("progress-text").textContent = job.status === "loading" ? sourceProgress(progress)
+      : job.operation === "assemble" ? progress.message + batchPosition + batchSummary
       : job.automatic_mode ? (automaticLabel || progress.message) + counts
       : progress.message + counts + analysisProgress(progress);
     const bar = $("progress").querySelector("progress");
-    bar.max = Math.max(1, progress.total);
-    if (job.status === "loading" || !progress.total) bar.removeAttribute("value");
+    bar.max = Math.max(1, progress.total || 0);
+    if (job.status === "loading" && progress.total_bytes > 0 && Number.isFinite(progress.downloaded_bytes)) {
+      bar.max = progress.total_bytes;
+      bar.value = Math.min(progress.downloaded_bytes, progress.total_bytes);
+    } else if (job.status === "loading" || !progress.total) bar.removeAttribute("value");
     else bar.value = progress.done;
   }
   const note = $("state-note");
@@ -1679,9 +1732,56 @@ $("fish-credit").addEventListener("click", () => perform(async () => {
   $("fish-credit-result").textContent = "Кредит API · " + value.credit;
 }));
 let pendingFile = null;
+const pendingSourceKey = "studio-pending-source";
+const uncertainCreate = new Set(["connection", "timeout", "invalid-response", 500, 502, 503, 504]);
+
+async function createLinkedJob(payload) {
+  // A channel starts a live session. Its existing server guard owns that lifecycle.
+  const channel = /^https:\/\/(?:www\.)?twitch\.tv\/[A-Za-z0-9_]{2,25}\/?(?:[?#].*)?$/.test(payload.url.trim());
+  const fingerprint = JSON.stringify(payload);
+  const pending = JSON.parse(sessionStorage.getItem(pendingSourceKey) || "null");
+  const requestId = channel || state.sourceRequestVersion !== 1 ? null
+    : pending?.fingerprint === fingerprint ? pending.id : crypto.randomUUID();
+  if (requestId) sessionStorage.setItem(pendingSourceKey, JSON.stringify({id: requestId, fingerprint}));
+  const submit = async () => {
+    const job = await json("/jobs", {method: "POST", timeoutMs: 10000, json: {...payload, request_id: requestId}});
+    if (!job || !/^[a-f0-9]{12}$/.test(job.id) || typeof job.status !== "string")
+      throw new StudioRequestError("Локальный сервер Studio вернул некорректное состояние задачи.", "invalid-response");
+    if (requestId) sessionStorage.removeItem(pendingSourceKey);
+    return job;
+  };
+  try {
+    return await submit();
+  } catch (error) {
+    if (!uncertainCreate.has(error.code) && error.code !== "stale-token") {
+      if (requestId) sessionStorage.removeItem(pendingSourceKey);
+      throw error;
+    }
+    for (const delay of [0, 500, 1200]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      let settings;
+      try {
+        settings = await json("/status", {timeoutMs: 1500});
+      } catch {
+        continue;
+      }
+      if (!settings || typeof settings.token !== "string" || !Array.isArray(settings.jobs)) throw error;
+      state.token = settings.token;
+      state.sourceRequestVersion = settings.source_request_version;
+      state.jobs = settings.jobs;
+      renderJobs();
+      if ((requestId && settings.source_request_version === 1) || error.code === "stale-token") return submit();
+      throw error;
+    }
+    const recovery = " Локальный сервер сейчас недоступен. В приложении нажмите ⌘R, чтобы восстановить подключение.";
+    throw new StudioRequestError(error.message + recovery, error.code);
+  }
+}
+
 function newOptions() {
   return {overlay_mode: $("new-overlay").value, automatic_mode: $("new-mode").value,
-    dubbing: $("new-dub").checked, preset: $("new-preset").value, start_when_ready: true, review_before_preparation:true,
+    dubbing: $("new-dub").checked, preset: $("new-preset").value,
+    start_when_ready: $("new-auto-start").checked, review_before_preparation:true,
     budget_usd: $("new-budget").value === "" ? null : $("new-budget").valueAsNumber};
 }
 $("advanced-editor").addEventListener("toggle", () => { if (state.job) renderActions(); });
@@ -1692,7 +1792,7 @@ $("url-form").addEventListener("submit", event => {
     pendingFile = null;
     $("local-name").textContent = "MP4, MOV, MKV или WebM";
   } else if ($("url").value.trim()) {
-    perform(async () => apply(await json("/jobs", {method:"POST", json:{url:$("url").value, ...newOptions()}})));
+    perform(async () => apply(await createLinkedJob({url:$("url").value, ...newOptions()})));
   } else errorMessage("Вставьте ссылку или выберите файл.");
 });
 $("url").addEventListener("input", () => { pendingFile = null; $("local-name").textContent = "MP4, MOV, MKV или WebM"; });

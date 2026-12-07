@@ -25,7 +25,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, FiniteFloat
+from pydantic import BaseModel, Field, FiniteFloat, UUID4
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.background import BackgroundTask
 from typing import Literal
@@ -62,6 +62,7 @@ class TitleSettings(BaseModel):
 
 
 class NewJob(BaseModel):
+    request_id: UUID4 | None = None
     review_before_preparation: bool = False
     automatic_mode: Literal["stories", "highlights", "manual"] | None = None
     start_when_ready: bool = False
@@ -391,7 +392,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
 
     def authorized(request: Request):
         if not secrets.compare_digest(token, request.headers.get("x-twitch-token", "")):
-            raise HTTPException(403, "Обновите страницу, чтобы продолжить.")
+            raise HTTPException(403, "Обновите страницу, чтобы продолжить.",
+                                headers={"X-Studio-Error": "stale-token"})
 
     write = [Depends(authorized)]
 
@@ -524,6 +526,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         provider, model, ready = editor.analysis_config()
         return JSONResponse({
             "token": token, "analysis": {"provider": provider, "model": model, "ready": ready},
+            "source_request_version": 1,
             "fish": bool(os.environ.get("FISH_API_KEY")),
             "fish_price": fish_price(),
             "jobs": manager.all(),
@@ -542,17 +545,32 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if not editor.analysis_config()[2]:
                 raise media.EditError("Для анализа эфира настройте провайдера.")
             return live.start(channel, overlay_mode=options.overlay_mode, dubbing=options.dubbing)
-        job = manager.create(url, Path(options.label).name,
-                             overlay_mode=options.overlay_mode, dubbing=options.dubbing)
-        if options.automatic_mode:
-            appearance = appearance_presets().get(options.preset)
-            if not appearance:
-                raise media.EditError("Пресет оформления недоступен.")
-            job.update(automatic_mode=options.automatic_mode, appearance=appearance,
-                       start_when_ready=options.start_when_ready,
-                       review_before_preparation=options.review_before_preparation, budget_usd=options.budget_usd,
-                       analysis_mode="stories" if options.automatic_mode == "manual" else options.automatic_mode)
-        return manager.start(job, "load") if options.url.strip() else job.read()
+        with manager.lock:
+            source_options = {}
+            job_id = None
+            if options.request_id and url:
+                request_id = str(options.request_id)
+                job_id = sha256(options.request_id.bytes).hexdigest()[:12]
+                signature = editor.stable_id(options.model_dump(mode="json") | {"url": url})
+                existing = editor.read_json(manager.root / job_id / "job.json")
+                if existing:
+                    if (existing.get("source_request_id"), existing.get("source_request_signature")) != (request_id, signature):
+                        raise HTTPException(409, "Этот запрос уже связан с другой задачей.")
+                    if existing["status"] == "created":
+                        return manager.start(manager.get(job_id), "load")
+                    return existing
+                source_options.update(source_request_id=request_id, source_request_signature=signature)
+            if options.automatic_mode:
+                appearance = appearance_presets().get(options.preset)
+                if not appearance:
+                    raise media.EditError("Пресет оформления недоступен.")
+                source_options.update(automatic_mode=options.automatic_mode, appearance=appearance,
+                                      start_when_ready=options.start_when_ready,
+                                      review_before_preparation=options.review_before_preparation, budget_usd=options.budget_usd,
+                                      analysis_mode="stories" if options.automatic_mode == "manual" else options.automatic_mode)
+            job = manager.create(url, Path(options.label).name, overlay_mode=options.overlay_mode,
+                                 dubbing=options.dubbing, job_id=job_id, source_options=source_options)
+            return manager.start(job, "load") if url else job.read()
 
     @app.post("/api/jobs/{job_id}/rescan", dependencies=write)
     def rescan(job_id: str, mode: full_story.Mode | None = None, genre: narrative.Genre | None = None,

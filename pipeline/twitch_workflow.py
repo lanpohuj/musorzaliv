@@ -119,8 +119,8 @@ class Job:
         youtube = state.get("youtube_url")
         vod = state["vod"]
         if youtube or vod:
-            self.progress("Подготовка исходника YouTube…" if youtube else "Загрузка записи Twitch…", 0, 3)
-            path = media.fetch_source(self.folder, youtube=youtube or "", vod=vod)
+            path = media.fetch_source(self.folder, youtube=youtube or "", vod=vod,
+                                      progress=lambda event: self.update(progress=event))
         else:
             if not state.get("source"):
                 raise media.EditError("Выберите локальный видеофайл.")
@@ -2534,19 +2534,22 @@ class Jobs:
         job.read()
         return job
 
-    def create(self, url: str, label: str, *, overlay_mode=DEFAULT_MODE, dubbing=None) -> Job:
+    def create(self, url: str, label: str, *, overlay_mode=DEFAULT_MODE, dubbing=None,
+               job_id=None, source_options=None) -> Job:
         youtube = media.youtube_url(url)
         vod = media.twitch_id(url) if url and not youtube else ""
         if youtube and dubbing is None:
             dubbing = False
-        job_id = uuid4().hex[:12]
+        job_id = job_id or uuid4().hex[:12]
         root = self.root / job_id
-        root.mkdir(parents=True, mode=0o700)
+        root.mkdir(parents=True, mode=0o700, exist_ok=source_options is not None and
+                   not (root / "job.json").exists())
         job = Job(root, self.outputs)
         editor.write_json(job.record, {"id": job_id, "vod": vod, "label": f"Twitch {vod}" if vod else label,
                                        "status": "created", "created_at": time(), "clips": [], "progress": None, "error": None,
                                        "overlay_mode": overlay_mode, "youtube_url": youtube,
                                        "dub_style":pref.Preferences(pref.profile_path(self.root)).narration_style().model_dump(),
+                                       **(source_options or {}),
                                        **({"dubbing": dubbing} if dubbing is not None else {})})
         return job
 
