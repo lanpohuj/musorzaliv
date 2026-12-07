@@ -1852,9 +1852,13 @@ class Job:
                         def request(stage, rows, context, schema):
                             key = "evidence-grounded-dub-v2" if studio else "compact-dub-v1" if compact else (
                                 "rephrase-dub-v5" if stage == "rephrase-dub" else "pronunciation-dub-v5")
-                            return self._cloud_cache([key, stage, rows, context], schema,
-                                lambda: get_model().translation_stage(stage, rows, context, schema),
-                                trace=repair_trace)[0]
+                            try:
+                                return self._cloud_cache([key, stage, rows, context], schema,
+                                    lambda: get_model().translation_stage(stage, rows, context, schema),
+                                    trace=repair_trace)[0]
+                            except dub_recovery.RepairProviderDeferred:
+                                record("WAIT", diagnosis="PROVIDER_FAILURE", next_action=stage)
+                                raise error from None
 
                         if studio:
                             decision = dub_recovery.classify_failure(

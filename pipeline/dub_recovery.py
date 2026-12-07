@@ -59,11 +59,16 @@ def equivalent_reading(expected, observed, source=""):
     return same_unsubtitled_speech(*contextual_reading(expected, observed, source))
 
 
-def verified_entity_reading(display, phonetic, observed, canonical=None, audible_forms=()):
+def verified_entity_reading(display, phonetic, observed, canonical=None, audible_forms=(), entity_forms=()):
     """Accept an exact full sentence in either attested spelling."""
     forms = [display, phonetic, *(audible_forms or ())]
     if canonical is not None:
         forms.append(canonical)
+    for group in entity_forms or ():
+        expected = group["spoken"]
+        for value in group["variants"]:
+            pattern = rf"(?<!\w){re.escape(value)}(?!\w)"
+            observed = re.sub(pattern, lambda _: expected, observed, flags=re.I)
     return any(same_unsubtitled_speech(form, observed) or (
         critical_tokens(form) == critical_tokens(observed) and
         "".join(tokens(spoken_number_text(form))) == "".join(tokens(spoken_number_text(observed))))
@@ -92,6 +97,10 @@ class Decision:
 
 class CachedTakeUnavailable(EditError):
     pass
+
+
+class RepairProviderDeferred(EditError):
+    """The current pass can verify local evidence but cannot request new text."""
 
 
 def classify_failure(expected, readings=(), *, timing=False, alignment=False, provider=False, silent=False):

@@ -546,7 +546,10 @@ def source_label_pronunciation(turn, correction):
     """Bind an attested on-screen spelling to an already-spoken source entity."""
     observed, canonical = correction["observed"], correction["canonical"]
     label, spoken = correction["source_label"], correction["spoken"]
-    if (not canonical or not re.fullmatch(r"[A-Za-z][A-Za-z' -]{2,79}", observed)
+    numeric_alias = (correction.get("kind") == "speaker_alias"
+                     and re.fullmatch(r"\d{1,2}\s*-\s*\d{1,2}", observed)
+                     and re.search(r"\b(?:me|i am|i'm|my name is|joining me)\b", turn["english"], re.I))
+    if (not canonical or not (numeric_alias or re.fullmatch(r"[A-Za-z][A-Za-z' -]{2,79}", observed))
             or not re.fullmatch(r"[А-Яа-яЁё][А-Яа-яЁё -]{2,90}", spoken)):
         return None
     if not re.search(rf"(?<!\w){re.escape(canonical)}(?!\w)", label, re.I):
@@ -555,7 +558,9 @@ def source_label_pronunciation(turn, correction):
     source, source_count = re.subn(pattern, lambda _: canonical,
                                    turn.get("verified_english") or turn["english"], flags=re.I)
     display_form = correction.get("display_form")
-    display_pattern = rf"(?<!\w){re.escape(display_form)}(?!\w)" if display_form else pattern
+    written_alias = correction.get("written_alias") if numeric_alias else None
+    written = display_form or written_alias
+    display_pattern = rf"(?<!\w){re.escape(written)}(?!\w)" if written else pattern
     display, display_count = re.subn(display_pattern, lambda _: display_form or canonical, turn["russian"], flags=re.I)
     if source_count != 1 or display_count != 1:
         return None
@@ -575,9 +580,10 @@ def source_label_pronunciation(turn, correction):
         for previous_form in [previous_speech, *previous.get("audible_forms", [])]
         for variant in [spoken, *variants] if previous_form != previous_speech or variant != spoken
     ))[:16]
+    entity_forms = [*previous.get("entity_forms", []), dict(spoken=spoken, variants=variants)]
     return dict(turn, russian=display, verified_english=source,
                 phonetic_repair=dict(pronunciation, origin="source_frame", source_label=label,
-                                     tts_text=actual, audible_forms=readings,
+                                     tts_text=actual, audible_forms=readings, entity_forms=entity_forms,
                                      prefer_cached=(observed.casefold() == canonical.casefold()
                                                     and previous.get("prefer_cached", True)),
                                      diagnosed_mispronunciation=bool(correction.get("confirmed_wrong_sound")

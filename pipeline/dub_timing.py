@@ -262,7 +262,8 @@ def final_speech_windows(timeline):
                  expected=(t.get("phonetic_repair") or {}).get("tts_text") or t["russian"],
                  source=t.get("verified_english") or t.get("english", ""),
                  **({"display_text": t["russian"], "canonical_text": t["phonetic_repair"].get("canonical_text"),
-                     "audible_forms": t["phonetic_repair"].get("audible_forms", [])}
+                     "audible_forms": t["phonetic_repair"].get("audible_forms", []),
+                     "entity_forms": t["phonetic_repair"].get("entity_forms", [])}
                     if t.get("phonetic_repair") else {}))
             for i in sorted({0, nearest, len(turns)-1}) for t in (turns[i],)]
 
@@ -287,7 +288,7 @@ def inspect_final_speech(mp4, work, timeline, duration, recognizer):
             rows = recognizer.read(path, "ru", vad_filter=False)
             heard = " ".join(row["text"] for row in rows)
             matches = (verified_entity_reading(sample["display_text"], sample["expected"], heard, sample["canonical_text"],
-                                              sample["audible_forms"])
+                                              sample["audible_forms"], sample["entity_forms"])
                        if "display_text" in sample else equivalent_reading(sample["expected"], heard, sample["source"]))
             evidence.append(dict(**sample, heard=heard, vad_spans=[[round(lo+a, 3), round(lo+b, 3)] for a,b in activity],
                                  status="equivalent" if matches else "inconclusive"))
