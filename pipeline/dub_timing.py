@@ -231,7 +231,8 @@ def final_speech_windows(timeline):
     middle = (turns[0]["output_slot_start"] + turns[-1]["output_audio_end"])/2
     nearest = min(range(len(turns)), key=lambda i: abs(
         (turns[i]["output_slot_start"] + turns[i]["output_audio_end"])/2-middle))
-    return [dict(start=t["output_slot_start"], end=t["output_audio_end"], expected=t["russian"],
+    return [dict(start=t["output_slot_start"], end=t["output_audio_end"],
+                 expected=(t.get("phonetic_repair") or {}).get("tts_text") or t["russian"],
                  source=t.get("verified_english") or t.get("english", ""))
             for i in sorted({0, nearest, len(turns)-1}) for t in (turns[i],)]
 

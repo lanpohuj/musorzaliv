@@ -838,10 +838,17 @@ class EditingModel:
             "evidence-grounded-dub-repair": (
                 "Inspect the exact English source, its neighbors and the verified facts before editing. "
                 "The audio transcript is evidence, not a source of facts. Return one line per ID with text, "
-                "repair_type (NO_TEXT_CHANGE_REQUIRED or COMPACT_DELIVERY) and explanation. For a confirmed timing "
-                "overflow, propose the smallest natural shortening that preserves every claim, number, unit, "
-                "negation and confirmed entity. Do not reuse a rejected rendition. If a safe improvement is "
-                "unavailable, return NO_TEXT_CHANGE_REQUIRED with the original text."),
+                "repair_type and explanation. For confirmed timing overflow use COMPACT_DELIVERY. For an audio "
+                "reading mismatch, distinguish spelling and ASR errors from likely speech errors. If the same "
+                "meaning can be reliably spoken using less ambiguous words, use REPHRASE_WITH_SAME_MEANING. "
+                "For a source-attested name, preserve the exact entity and use ordinary Russian transcription "
+                "where helpful. For CORRECT_PRONUNCIATION preserve text exactly and provide canonical_name "
+                "(the exact Latin name occurring in both inputs) and spoken_form (only its Cyrillic reading). "
+                "For other actions set these fields to null. Repair missing meaning only from the verified source. Preserve every claim, "
+                "number, negation and unit. Do not reuse rejected wording. If local_audio_recheck is present, "
+                "both ordinary and filtered-audio checks have already failed. Do not ask for the same ASR "
+                "check again. Where safe, offer an equivalent phrasing or pronunciation that is easier to "
+                "verify. Use INSUFFICIENT_EVIDENCE when a safe edit cannot be supported."),
             "compact-dub": "Offer one clearly shorter, natural spoken Russian version. Preserve every source claim, "
                            "negation, name, number, gaming term and joke. Return the original if there is no safe shortening.",
             "semantic-repair": "Repair the single block, retaining its whole meaning. Check the reported issue against "
@@ -1257,6 +1264,7 @@ class DubVerificationError(EditError):
         self.readings = [recognized] if recognized else []
         self.pronunciation_readings = []
         self.synthesis_text = None
+        self.audio_recheck = None
 
 
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
@@ -1264,12 +1272,13 @@ def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, bu
     from .speech_integrity import spoken_number_text
 
     written = turn["russian"]
+    verification_text = (turn.get("phonetic_repair") or {}).get("tts_text") or written
     actual = [word for segment in heard for word in segment.get("words", []) if tokens(word["word"])]
     recognized = " ".join(w["word"].strip() for w in actual)
-    expected = tokens(spoken_number_text(written))
+    expected = tokens(spoken_number_text(verification_text))
     observed = tokens(spoken_number_text(recognized))
     source = turn.get("verified_english") or turn.get("english", "")
-    matches = same_spoken_tokens(expected, observed) or equivalent_reading(written, recognized, source)
+    matches = same_spoken_tokens(expected, observed) or equivalent_reading(verification_text, recognized, source)
     if not actual or not matches:
         raise DubVerificationError("Распознанная русская озвучка расходится с текстом. Проверьте реплику или повторите синтез.",
                                    recognized=recognized)
@@ -1339,7 +1348,8 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
 
     strict = assemble_dub_verification.get()
     source = turn.get("verified_english") or turn.get("english", "")
-    expected = turn["russian"]
+    phonetic = turn.get("phonetic_repair")
+    expected = (phonetic or {}).get("tts_text") or turn["russian"]
 
     def validate(heard, provenance):
         if not build_captions or strict:
@@ -1357,8 +1367,8 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
         validated = validate(primary, None)
     except DubVerificationError as error:
         first_error = error
-    requires_context = strict and not same_unsubtitled_speech(expected, first_text) and (
-        contextual_reading(expected, first_text, source) != (expected, first_text))
+    requires_context = bool(phonetic) or (strict and not same_unsubtitled_speech(expected, first_text) and (
+        contextual_reading(expected, first_text, source) != (expected, first_text)))
     if validated and not requires_context:
         return validated
     path = dub_verifier_path() or (cached_dub_verifier() if strict else None)
@@ -1370,6 +1380,13 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
     verifier = _dub_verifier(path)
     alternative, _, _ = verifier.transcribe(str(target), vad_filter=False)
     second_text = reading(alternative)
+    if phonetic and (not validated or not same_unsubtitled_speech(expected, first_text)
+                    or not same_unsubtitled_speech(expected, second_text)
+                    or speech.provenance("ru", False).get("model") == verifier.provenance("ru", False).get("model")):
+        error = DubVerificationError("Фонетическую форму не подтвердили два независимых распознавателя.",
+                                     recognized=second_text)
+        error.readings = [first_text, second_text]
+        raise error
     try:
         checked = validate(alternative, verifier.provenance("ru", False))
     except DubVerificationError as error:
@@ -1394,6 +1411,7 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
     if strict:
         turn["tts_recovery_evidence"] = dict(primary=first_text, alternative=second_text,
                                               dictionary_version=ENTITY_READING_VERSION,
+                                              recovered_primary_failure=not validated,
                                               alternative_asr=checked[2])
     return checked
 
@@ -1402,7 +1420,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
              speech: LocalSpeech, *, available_end: float | None = None, build_captions=True,
              raw_root: Path | None = None, russian_pronunciation: bool = False,
              alternate_take: bool = False, narration_style=None, nearby=(),
-             verified_english=None, cache_only=False, pronunciation_text=None) -> tuple[Path, dict, list[dict]]:
+             verified_english=None, cache_only=False, pronunciation_text=None,
+             recheck_audio=False) -> tuple[Path, dict, list[dict]]:
     from . import narration
     from .speech_integrity import FISH_GLOSSARY_VERSION, russian_fish_text
     original = turn["russian"]
@@ -1457,20 +1476,25 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     trimmed = work / f"{identity}.trimmed.wav"
     tmp = work / f"{identity}.partial.wav"
     failure_file = work / f"{identity}.qa.json"
+    verification_audio = work / f"{identity}.verification.wav"
     failure_key = None
+    earlier_readings = []
     if assemble_dub_verification.get():
         from .dub_recovery import ENTITY_READING_VERSION
         failure_key = [ENTITY_READING_VERSION, "dub-proof-v2", verified_english,
                        str(dub_verifier_path() or cached_dub_verifier() or "")]
         failed = read_json(failure_file)
         if failed and raw.is_file() and failed["key"] == failure_key and failed["raw_sha256"] == source_hash(raw):
-            error = DubVerificationError(failed["message"], recognized=failed["recognized"],
-                                         timing_status=failed["timing_status"], alignment=failed["alignment"],
-                                         silent=failed["silent"])
-            error.readings = failed["readings"]
-            error.pronunciation_readings = failed.get("pronunciation_readings", [])
-            error.synthesis_text = text
-            raise error
+            if not recheck_audio or failed.get("audio_recheck") == "band_limited_v1":
+                error = DubVerificationError(failed["message"], recognized=failed["recognized"],
+                                             timing_status=failed["timing_status"], alignment=failed["alignment"],
+                                             silent=failed["silent"])
+                error.readings = failed["readings"]
+                error.pronunciation_readings = failed.get("pronunciation_readings", [])
+                error.synthesis_text = text
+                error.audio_recheck = failed.get("audio_recheck")
+                raise error
+            earlier_readings = failed.get("readings", [])
     try:
         if not raw.is_file():
             if cache_only:
@@ -1536,7 +1560,13 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
         if not 0 < actual <= limit:
             raise DubVerificationError("Проверенная звуковая фраза не помещается целиком. Расширьте интервал.",
                                        timing_status=dub_timing.TIMING_REVIEW)
-        heard, cues, alternate_asr = verified_dub_words(tmp, result, actual, speech, build_captions)
+        if recheck_audio:
+            ffmpeg("-i", str(tmp), "-af", "highpass=f=85,lowpass=f=7600,acompressor=threshold=0.18:ratio=2",
+                   "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(verification_audio))
+        heard, cues, alternate_asr = verified_dub_words(
+            verification_audio if recheck_audio else tmp, result, actual, speech, build_captions)
+        if recheck_audio:
+            result["audio_recheck"] = "band_limited_v1"
         if alternate_asr:
             result["tts_verification_asr"] = alternate_asr
         if any(w.get("shared_boundary") for row in heard for w in row["words"]):
@@ -1556,13 +1586,18 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
         return target, result, cues
     except DubVerificationError as error:
         error.synthesis_text = text
+        if recheck_audio:
+            error.readings = list(dict.fromkeys([*earlier_readings, *error.readings]))
+            error.audio_recheck = "band_limited_v1"
         if failure_key and raw.is_file():
             write_json(failure_file, dict(key=failure_key, raw_sha256=source_hash(raw),
                                           message=str(error), recognized=error.recognized, readings=error.readings,
                                           pronunciation_readings=error.pronunciation_readings,
                                           timing_status=error.timing_status, alignment=error.alignment,
-                                          silent=error.silent))
+                                          silent=error.silent,
+                                          audio_recheck=error.audio_recheck))
         raise
     finally:
         trimmed.unlink(missing_ok=True)
         tmp.unlink(missing_ok=True)
+        verification_audio.unlink(missing_ok=True)

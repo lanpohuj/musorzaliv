@@ -183,7 +183,7 @@ def spoken_numbers(source, russian):
         for value in (match["lower"], match["upper"]):
             if value is not None:
                 digits.add(str(int(value) * RUSSIAN_SCALES[match["scale"]]))
-    ordinal_suffixes = r"(?:ый|ой|ий|ая|яя|ое|ее|е|ую|юю|ые|ие|ого|его|ому|ему|ым|им|ом|ем|ых|их)"
+    ordinal_suffixes = r"(?:ый|ой|ий|ая|яя|ое|ее|е|ую|юю|ые|ие|ого|его|ому|ему|ым|им|ом|ем|ых|их|ей)"
     for match in SOURCE_NUMBER.finditer(source):
         number = match["number"]
         if number in digits:
@@ -412,8 +412,12 @@ def compact_dub(block, call, *, available_seconds):
 class EvidenceRepairLine(BaseModel):
     id: str
     text: str
-    repair_type: Literal["NO_TEXT_CHANGE_REQUIRED", "COMPACT_DELIVERY"]
+    repair_type: Literal["NO_TEXT_CHANGE_REQUIRED", "VERIFY_ASR_AGAIN", "RESOLVE_ENTITY",
+                         "CORRECT_PRONUNCIATION", "REPHRASE_WITH_SAME_MEANING", "REPAIR_TRANSLATION",
+                         "COMPACT_DELIVERY", "MERGE_SPEECH_BLOCKS", "SPLIT_SPEECH_BLOCK", "INSUFFICIENT_EVIDENCE"]
     explanation: str
+    canonical_name: str | None = None
+    spoken_form: str | None = None
 
 
 class EvidenceRepairBatch(BaseModel):
@@ -421,19 +425,44 @@ class EvidenceRepairBatch(BaseModel):
 
 
 def evidence_grounded_compact(block, call, *, available_seconds, previous, following, readings):
+    return evidence_grounded_repair(block, call, issue="TIMING_OVERFLOW", available_seconds=available_seconds,
+                                    previous=previous, following=following, readings=readings)
+
+
+def evidence_grounded_repair(block, call, *, issue, available_seconds, previous, following, readings,
+                              rejected=(), synthesis_text=None, known_entities=(), audio_recheck=None):
     if block.get("manual_text"):
         return None
     row = dict(id=block["id"], source=block.get("verified_source_text") or block["source_text"],
                russian=block["adapted_text"], full=block["translated_text"])
-    context = dict(available_seconds=round(available_seconds, 2), issue="TIMING_OVERFLOW",
-                   previous=previous, following=following, recognized=readings)
+    context = dict(available_seconds=round(available_seconds, 2), issue=issue,
+                   previous=previous, following=following, recognized=readings,
+                   **({"rejected": list(rejected)} if rejected else {}),
+                   **({"local_audio_recheck": audio_recheck} if audio_recheck else {}),
+                   **({"synthesis_text": synthesis_text} if synthesis_text else {}))
+    for entity in known_entities:
+        candidate = phonetic_candidate(row, entity.get("canonical_name"), entity.get("spoken_form"))
+        if candidate and candidate["tts_text"] not in rejected and issue != "TIMING_OVERFLOW":
+            return candidate
     proposals = unique_lines(call("evidence-grounded-dub-repair", [row], context,
-                                 EvidenceRepairBatch).lines, {row["id"]})
+                                  EvidenceRepairBatch).lines, {row["id"]})
     item = proposals.get(row["id"])
-    if not item or item.repair_type != "COMPACT_DELIVERY" or not usable_text(item.text):
+    allowed = {"COMPACT_DELIVERY"} if issue == "TIMING_OVERFLOW" else {
+        "RESOLVE_ENTITY", "CORRECT_PRONUNCIATION", "REPHRASE_WITH_SAME_MEANING", "REPAIR_TRANSLATION"}
+    if not item or item.repair_type not in allowed:
+        return None
+    if item.repair_type == "CORRECT_PRONUNCIATION":
+        candidate = phonetic_candidate(row, item.canonical_name, item.spoken_form)
+        if not candidate or candidate["tts_text"] in rejected or item.text.strip() != row["russian"]:
+            return None
+        audits = unique_lines(call("audit-evidence-grounded-dub-repair", [
+            dict(row, russian=candidate["tts_text"])], context, AuditBatch).lines, {row["id"]})
+        return candidate if audits.get(row["id"]) and audits[row["id"]].status == "equivalent" else None
+    if not usable_text(item.text):
         return None
     revised = item.text.strip()
-    if len(revised) >= len(row["russian"]) or tokens(revised) == tokens(row["russian"]):
+    if (tokens(revised) == tokens(row["russian"]) or revised in rejected
+            or issue == "TIMING_OVERFLOW" and len(revised) >= len(row["russian"])):
         return None
     from .dub_recovery import critical_tokens
     if critical_tokens(revised) != critical_tokens(row["russian"]):
@@ -444,6 +473,24 @@ def evidence_grounded_compact(block, call, *, available_seconds, previous, follo
                 audits.get(row["id"]))["coverage_status"] == "equivalent":
         return revised
     return None
+
+
+def phonetic_candidate(row, canonical, spoken):
+    """Allow one explicitly anchored foreign phrase and keep the approved display text."""
+    if (not canonical or not spoken
+            or not re.fullmatch(r"[A-Za-z][A-Za-z' -]{2,79}", canonical)
+            or not re.fullmatch(r"[А-Яа-яЁё][А-Яа-яЁё -]{2,79}", spoken)
+            or not 1 <= len(canonical.split()) <= 5 or not 1 <= len(spoken.split()) <= 5):
+        return None
+    pattern = rf"(?<!\w){re.escape(canonical)}(?!\w)"
+    if not re.search(pattern, row["source"], re.I):
+        return None
+    text, count = re.subn(pattern, lambda _match: spoken, row["russian"], flags=re.I)
+    from .dub_recovery import critical_tokens
+    if count != 1 or critical_tokens(text) != critical_tokens(row["russian"]):
+        return None
+    return dict(canonical_name=canonical, source_evidence=row["source"], display_text=row["russian"],
+                spoken_form=spoken, pronunciation_candidates=[spoken], tts_text=text)
 
 
 def pronunciation_candidates(block, call, recognized):

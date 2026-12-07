@@ -1046,12 +1046,13 @@ class Job:
                                                     fingerprint=fingerprint)
                     alternate = self._reviewed_speech(verifier, folder, True, before, after, "en", False,
                                                       fingerprint=fingerprint)
-                    if asr_review.confirmed_next_section_cut(transcript, primary, alternate, clip["start"],
-                                                            before, lo, hi):
+                    if (asr_review.confirmed_sentence_boundary(transcript, primary, alternate, before, lo, hi)
+                            or asr_review.confirmed_next_section_cut(transcript, primary, alternate, clip["start"],
+                                                                      before, lo, hi)):
                         remaining = [row for row in transcript.review["intervals"] if row is not issue]
                         merged = asr_review.SpeechRows(transcript, dict(transcript.review, intervals=remaining,
-                                                                       status="uncertain" if remaining else "success"))
-                        method = "independent_partial_next_section_cut"
+                                                             status="uncertain" if remaining else "success"))
+                        method = "independent_sentence_boundary"
                         evidence = dict(context_bounds=[before,after], context_cache=[primary.cache_name,
                                                                                        alternate.cache_name])
             if merged is not None:
@@ -1144,6 +1145,12 @@ class Job:
         if review["intervals"] and not same_evidence:
             clip["speech_reviewed"] = False
         clip["asr_review"] = review
+        if review.get("automatic_retries"):
+            clip["source_machine_verification"] = dict(
+                status="unresolved" if review["intervals"] else "verified",
+                bounds=review["bounds"], evidence=review["automatic_retries"], cache_name=review["cache_name"])
+        else:
+            clip.pop("source_machine_verification", None)
 
     def manual_asr(self):
         data = self.read()
@@ -1721,7 +1728,8 @@ class Job:
                     if ("getaway driver" in verified_english.casefold()
                             and any("felipe" in row["english"].casefold() for row in adjacent)):
                         verified_english += " (Felipe)"
-                def synthesize_turn(line, *, alternate_take=False, cache_only=False, pronunciation_text=None):
+                def synthesize_turn(line, *, alternate_take=False, cache_only=False, pronunciation_text=None,
+                                    recheck_audio=False):
                     nearby = [item["english"] for item in delivery[max(0,i-1):i+2] if item is not turn]
                     return editor.dub_turn(
                         line, data["voices"][role], work, fish, None, speech,
@@ -1733,6 +1741,7 @@ class Job:
                         **({"verified_english": verified_english} if studio and verified_english else {}),
                         **({"cache_only": True} if cache_only else {}),
                         **({"pronunciation_text": pronunciation_text} if pronunciation_text else {}),
+                        **({"recheck_audio": True} if recheck_audio else {}),
                         **({} if captions_enabled else {"build_captions": False}),
                     )
 
@@ -1774,17 +1783,16 @@ class Job:
                             path, spoken, captions = dub_recovery.recover_take(
                                 turn, verified_english or turn["english"], synthesize_turn,
                                 checkpoint, checkpoint_attempt,
-                                cache_only=bool(data.get("reuse_translations_only")))
+                                cache_only=bool(data.get("reuse_translations_only")),
+                                recheck=lambda: synthesize_turn(turn, cache_only=True, recheck_audio=True))
                         else:
                             path, spoken, captions = synthesize_turn(turn)
                     except editor.DubVerificationError as error:
                         if repair_block is None or repair_block.get("manual_text") or data.get("reuse_translations_only"):
                             raise
                         compact = error.timing_status == dub_timing.TIMING_REVIEW
-                        if studio and not compact:
-                            raise
                         repair_flag = "compact_dub_repaired" if compact else "pronunciation_dub_repaired"
-                        if repair_block.get(repair_flag) or (not compact and not error.recognized):
+                        if (not studio and repair_block.get(repair_flag)) or (not compact and not error.recognized):
                             raise
                         if repair_trace is None:
                             repair_trace = SelectionTrace(self.folder, fingerprint, data["source_info"]["duration"],
@@ -1792,18 +1800,36 @@ class Job:
                             self.update(dub_repair_trace=repair_trace.path.name)
 
                         def request(stage, rows, context, schema):
-                            key = "evidence-grounded-dub-v1" if studio else "compact-dub-v1" if compact else (
+                            key = "evidence-grounded-dub-v2" if studio else "compact-dub-v1" if compact else (
                                 "rephrase-dub-v5" if stage == "rephrase-dub" else "pronunciation-dub-v5")
                             return self._cloud_cache([key, stage, rows, context], schema,
                                 lambda: get_model().translation_stage(stage, rows, context, schema),
                                 trace=repair_trace)[0]
 
                         if studio:
-                            candidate = coverage.evidence_grounded_compact(
-                                repair_block, request, available_seconds=available_end-turn["start"],
+                            decision = dub_recovery.classify_failure(
+                                turn["russian"], error.readings, timing=compact, alignment=error.alignment,
+                                silent=error.silent)
+                            record("CLASSIFY", **decision.record())
+                            from .river_analysis_state import positive_env
+                            limit = min(2, int(positive_env("TWITCH_DUB_RECOVERY_ATTEMPTS", 2)))
+                            journal = recovery[recovery_key]
+                            rejected = journal.setdefault("candidate_texts", [])
+                            dictionary_file = self.folder / "pronunciation-entities-v1.json"
+                            dictionary = editor.read_json(dictionary_file) or {}
+                            known_entities = [row for row in dictionary.values()
+                                              if row["source_sha256"] == fingerprint
+                                              and row["verification_status"] == "verified"]
+                            spent = len(journal.get("revisions", [])) + bool(journal.get("pronunciation_attempt"))
+                            if spent >= limit or len(rejected) >= limit:
+                                record("TERMINAL_FAILURE", reason="recovery_limit", cause=decision.cause)
+                                raise
+                            candidate = coverage.evidence_grounded_repair(
+                                repair_block, request, issue=decision.cause, available_seconds=available_end-turn["start"],
                                 previous=delivery[i-1]["english"] if i else "",
                                 following=delivery[i+1]["english"] if i+1 < len(delivery) else "",
-                                readings=error.readings)
+                                readings=error.readings, rejected=rejected, synthesis_text=error.synthesis_text,
+                                known_entities=known_entities, audio_recheck=error.audio_recheck)
                             candidates = (candidate,)
                         elif compact:
                             candidates = (coverage.compact_dub(repair_block, request,
@@ -1811,27 +1837,41 @@ class Job:
                         else:
                             candidates = coverage.pronunciation_candidates(repair_block, request, error.recognized)
                         failure = error
-                        for text in candidates:
-                            if not text:
+                        phonetic = None
+                        for candidate in candidates:
+                            if not candidate:
                                 continue
+                            phonetic = candidate if isinstance(candidate, dict) else None
+                            text = turn["russian"] if phonetic else candidate
                             revised = dict(turn, russian=text)
+                            if phonetic:
+                                revised["phonetic_repair"] = phonetic
+                                try:
+                                    path, spoken, captions = synthesize_turn(revised, cache_only=True)
+                                except (dub_recovery.CachedTakeUnavailable, editor.DubVerificationError):
+                                    pass
+                                else:
+                                    record("REPAIR", action="corroborate_pronunciation_on_cached_audio")
+                                    record("CLASSIFY", cause="ASR_FALSE_NEGATIVE", status="RECOVERABLE",
+                                           action="preserve_verified_wav",
+                                           evidence=spoken.get("tts_recovery_evidence"))
+                                    break
                             if studio:
-                                from .river_analysis_state import positive_env
-                                limit = max(0, min(2, int(positive_env("TWITCH_DUB_RECOVERY_ATTEMPTS", 2))))
-                                attempts = recovery[recovery_key].setdefault("revisions", [])
-                                revision = editor.stable_id([text, data["voices"][role], fish.model])
+                                attempts = journal.setdefault("revisions", [])
+                                tts_text = phonetic["tts_text"] if phonetic else text
+                                revision = editor.stable_id([tts_text, data["voices"][role], fish.model])
                                 if revision not in attempts:
-                                    if len(attempts) >= limit:
-                                        raise editor.DubVerificationError(
-                                            f"Достигнут лимит исправлений дубляжа ({limit}). {error}",
-                                            recognized=error.recognized, timing_status=error.timing_status) from error
+                                    rejected.append(tts_text)
                                     attempts.append(revision)
                                     record("REPAIR", action="synthesize_revised_text", revision=revision)
                             try:
-                                path, spoken, captions = synthesize_turn(revised)
+                                if phonetic:
+                                    path, spoken, captions = synthesize_turn(revised, pronunciation_text=tts_text)
+                                else:
+                                    path, spoken, captions = synthesize_turn(revised)
                             except editor.DubVerificationError as revised_error:
                                 failure = revised_error
-                                if compact or revised_error.timing_status == dub_timing.TIMING_REVIEW:
+                                if studio or compact or revised_error.timing_status == dub_timing.TIMING_REVIEW:
                                     continue
                                 try:
                                     path, spoken, captions = synthesize_turn(revised, alternate_take=True)
@@ -1841,7 +1881,13 @@ class Job:
                             break
                         else:
                             raise failure
-                        if block:
+                        if phonetic:
+                            canonical = phonetic["canonical_name"].casefold()
+                            dictionary[canonical] = dict(
+                                phonetic, source_sha256=fingerprint, verification_status="verified",
+                                wav_sha256=source_hash(path), asr=spoken.get("tts_recovery_evidence"))
+                            editor.write_json(dictionary_file, dictionary)
+                        elif block:
                             turn["russian"] = text
                             block.update(previous_adaptation=block["adapted_text"], adapted_text=text)
                             block[repair_flag] = True
@@ -1883,8 +1929,8 @@ class Job:
                     record("CLASSIFY", **dub_recovery.classify_failure(turn["russian"], provider=True).record())
                     record("VERIFY", result="blocked", reason=str(error))
                     raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
-                if spoken.get("tts_recovery_evidence"):
-                    evidence = spoken["tts_recovery_evidence"]
+                evidence = spoken.get("tts_recovery_evidence") or {}
+                if evidence.get("recovered_primary_failure") or spoken.get("audio_recheck"):
                     record("CLASSIFY", cause="ASR_FALSE_NEGATIVE", status="RECOVERABLE",
                            action="preserve_verified_wav", evidence=evidence)
                 record("VERIFY", wav=path.name, sha256=source_hash(path),

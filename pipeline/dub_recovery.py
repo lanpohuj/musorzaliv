@@ -135,14 +135,15 @@ def corrected_pronunciation(expected, source, readings):
     return None
 
 
-def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False):
+def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None):
     """Try the original and saved alternate before one distinct repair input."""
     from .twitch_editor import DubVerificationError
 
     try:
-        return synthesize(turn)
+        return synthesize(turn, cache_only=True) if cache_only else synthesize(turn)
     except DubVerificationError as original:
         failure = original
+        alternate_failure = None
         persist(error=original, action="check_cached_alternative")
         try:
             return synthesize(turn, alternate_take=True, cache_only=True)
@@ -150,10 +151,20 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
             pass
         except DubVerificationError as alternate:
             failure = alternate
+            alternate_failure = alternate
+        if recheck is not None and original.readings and not original.silent:
+            persist(error=original, action="recheck_cached_audio")
+            try:
+                return recheck()
+            except CachedTakeUnavailable:
+                pass
+            except DubVerificationError as checked:
+                if checked.readings:
+                    failure = checked
         proposal = corrected_pronunciation(turn["russian"], source, original.pronunciation_readings)
-        if failure is not original and proposal != corrected_pronunciation(
-                turn["russian"], source, failure.pronunciation_readings):
-            raise failure
+        for other in (alternate_failure, failure if failure is not original and failure.pronunciation_readings else None):
+            if other and proposal != corrected_pronunciation(turn["russian"], source, other.pronunciation_readings):
+                raise failure
         if not proposal or proposal == original.synthesis_text:
             raise failure
         attempt = checkpoint.get("pronunciation_attempt")

@@ -277,6 +277,44 @@ def confirmed_next_section_cut(original, primary, alternate, clip_start, window_
     return True
 
 
+def confirmed_sentence_boundary(original, primary, alternate, window_start, gap_start, clip_end):
+    """Independent reads place the next sentence on the other side of a short cut."""
+    if not 0 < clip_end - gap_start <= .7:
+        return False
+
+    def words(rows):
+        return [word for row in rows for word in row.get("words", []) if tokens(word["word"])]
+
+    previous = words(original)[-2:]
+    if len(previous) != 2:
+        return False
+    expected = [tokens(word["word"]) for word in previous]
+    next_words = []
+    for rows in (primary, alternate):
+        if any(row["source_start"] < clip_end and row["source_end"] > gap_start
+               for row in rows.review["intervals"]):
+            return False
+        found = []
+        evidence = words(rows)
+        for index in range(2, len(evidence) - 1):
+            left, last, first, following = evidence[index-2:index+2]
+            last_end = last["end"] + window_start
+            onset, finish = first["start"] + window_start, first["end"] + window_start
+            if ([tokens(left["word"]), tokens(last["word"])] == expected
+                    and last["word"].rstrip().endswith((".", "!", "?"))
+                    and abs(last_end - gap_start) <= .25
+                    and onset - last_end >= .199
+                    and clip_end - .18 <= onset <= clip_end + .12
+                    and finish >= clip_end + .07
+                    and following["start"] + window_start >= clip_end
+                    and min(w.get("probability", 0) for w in (left, last, first, following)) >= .8):
+                found.append((tokens(first["word"]), tokens(following["word"])))
+        if len(found) != 1:
+            return False
+        next_words.append(found[0])
+    return next_words[0] == next_words[1]
+
+
 def merge_verified_retry(original, retry, offset, start, end, *, retry_start=None):
     """Keep accepted lines; a retry can fill a gap but cannot erase or overwrite a line."""
     if end-start > MAX_RETRY_SECONDS:
