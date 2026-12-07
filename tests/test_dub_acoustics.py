@@ -1,0 +1,114 @@
+import unittest
+
+import numpy as np
+
+from pipeline.dub_acoustics import align, assess
+
+
+class DubAcousticTests(unittest.TestCase):
+    vocab = {"<pad>": 0, "а": 1, "б": 2, "в": 3, "г": 4, "д": 5, "|": 6}
+
+    def emissions(self, path):
+        result = np.full((len(path), len(self.vocab)), -9.0)
+        result[np.arange(len(path)), path] = 0
+        return result
+
+    def test_complete_phrase_gets_measured_word_bounds(self):
+        logits = self.emissions([0, 1, 1, 2, 0, 6, 0, 3, 4, 4, 0])
+        proof = assess(logits, self.vocab, "аб вг", .22)
+        self.assertTrue(proof["verified"])
+        self.assertEqual([item["word"] for item in proof["words"]], ["аб", "вг"])
+        self.assertLessEqual(proof["words"][0]["end"], proof["words"][1]["start"])
+
+    def test_forced_fit_cannot_hide_substitution_omission_truncated_ending_or_silence(self):
+        for actual in ([0, 1, 2, 6, 3, 5, 0], [0, 1, 2, 0, 0, 0, 0],
+                       [0, 1, 2, 6, 3, 0, 0], [0] * 12):
+            with self.subTest(actual=actual):
+                logits = self.emissions(actual)
+                self.assertIsNotNone(align(logits, self.vocab, "аб вг"))
+                self.assertFalse(assess(logits, self.vocab, "аб вг", len(actual)*.02)["verified"])
+
+    def test_word_breaks_and_hyphens_do_not_change_words_spoken(self):
+        logits = self.emissions([0, 1, 2, 0, 3, 4, 0])
+        self.assertTrue(assess(logits, self.vocab, "аб-вг", .14)["verified"])
+
+    def test_stretch_requires_complete_bound_turn_and_stays_inside_ad_boundary(self):
+        from pipeline.dub_timing import plan_tail_stretch
+
+        turn = dict(start=0., end=4., tts_seconds=4., coverage_status="equivalent",
+                    heard_words=[dict(word="проверено", start=.1, end=4.)],
+                    source_span=dict(first_token=0, start=10., end=15.85))
+        spans = [[0., 5.85]]
+        (index, speed), = plan_tail_stretch(spans, [turn], 10., 7.)
+        self.assertEqual(index, 0)
+        self.assertGreaterEqual(speed, .86)
+        self.assertEqual(list(plan_tail_stretch(spans, [turn], 10., 7., ad_at=4.25)), [])
+        self.assertEqual(list(plan_tail_stretch(spans, [dict(turn, coverage_status="suspected")], 10., 7.)), [])
+
+
+class DubAcousticMediaTests(unittest.TestCase):
+    def test_unfamiliar_entity_wrong_take_corrected_and_rendered(self):
+        import shutil
+        import subprocess
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+
+        from pipeline import dub_acoustics, twitch_editor as editor, twitch_media as media
+        from pipeline.translation_coverage import evidence_grounded_repair
+
+        if not dub_acoustics.model_path() or not editor.cached_dub_verifier() or not shutil.which("say"):
+            self.skipTest("Local Russian acoustic models and macOS speech fixtures are unavailable")
+        voices = subprocess.check_output(["say", "-v", "?"], text=True)
+        if not any(line.startswith("Milena ") for line in voices.splitlines()):
+            self.skipTest("Russian macOS fixture voice is unavailable")
+        with TemporaryDirectory() as folder:
+            work = Path(folder)
+            full = "У ворот нас встретит Ratmir Zorin."
+            source_text = "Ratmir Zorin will meet us at the gate."
+            expected = dict(start=0., end=4., russian=full, english=source_text, emotion="neutral")
+
+            def waveform(stem, text):
+                audio = work / f"{stem}.aiff"
+                subprocess.run(["say", "-v", "Milena", "-o", str(audio), text], check=True)
+                return audio.read_bytes()
+
+            def audited_repair(stage, rows, _context, schema):
+                if stage.startswith("audit-"):
+                    return schema(lines=[dict(id=r["id"], status="equivalent", source_quote="", reason="")
+                                         for r in rows])
+                return schema(lines=[dict(id="line", text=full, repair_type="CORRECT_PRONUNCIATION",
+                                          canonical_name="Ratmir Zorin", spoken_form="Ратмир Зорин",
+                                          explanation="Use a grounded Russian pronunciation.")])
+
+            fish = Mock(model="s3-pro")
+            fish.synthesize.side_effect = [
+                waveform("wrong", "У ворот нас встретит Виктор Зорин."),
+                waveform("correct", "У ворот нас встретит Ратмир Зорин."),
+            ]
+            speech = editor.LocalSpeech()
+            token = editor.assemble_dub_verification.set(True)
+            try:
+                with self.assertRaises(editor.DubVerificationError):
+                    editor.dub_turn(expected, "fixture", work, fish, None, speech)
+                proposal = evidence_grounded_repair(
+                    dict(id="line", source_text=source_text, translated_text=full, adapted_text=full),
+                    audited_repair, issue="ENTITY_MISMATCH", available_seconds=4., previous="", following="",
+                    readings=["У ворот нас встретит Виктор Зорин."], strategy="pronunciation")
+                revised = dict(expected, phonetic_repair=proposal)
+                wav, turn, cues = editor.dub_turn(revised, "fixture", work, fish, None, speech,
+                                                  pronunciation_text=proposal["tts_text"])
+            finally:
+                editor.assemble_dub_verification.reset(token)
+            self.assertEqual(fish.synthesize.call_count, 2)
+            self.assertIn("Ratmir Zorin", " ".join(row["text"] for row in cues))
+            source = work / "fixture.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=256x144:rate=30:duration=4",
+                         "-c:v", "libx264", str(source))
+            track = work / "voice.wav"
+            media.voice_track([dict(start=0., end=turn["end"], path=wav)], 4., track)
+            output = work / "export.mp4"
+            media.render(source, dict(start=0., end=4., camera_mode="off", title="У ворот"), False,
+                         work, output, voice=track, cues=cues, title="У ворот")
+            self.assertTrue(media.probe(output).audio)
+            media.ffmpeg("-xerror", "-i", str(output), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-")

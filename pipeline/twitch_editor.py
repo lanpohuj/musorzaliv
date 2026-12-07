@@ -853,7 +853,15 @@ class EditingModel:
                 "number, negation and unit. Do not reuse rejected wording. If local_audio_recheck is present, "
                 "both ordinary and filtered-audio checks have already failed. Do not ask for the same ASR "
                 "check again. Where safe, offer an equivalent phrasing or pronunciation that is easier to "
-                "verify. Use INSUFFICIENT_EVIDENCE when a safe edit cannot be supported."),
+                "verify. When recovery_strategy is pronunciation, give only a grounded spelling/pronunciation repair "
+                "or INSUFFICIENT_EVIDENCE. When recovery_strategy is rephrase, give one natural, clearly speakable "
+                "Russian rephrasing, using contextually inflected Cyrillic renderings of foreign names while keeping "
+                "their exact identities. Use source_frame_labels only for names already mentioned in the speech; "
+                "the presence of a label does not establish that it was spoken. When recovery_strategy is "
+                "spoken_name_rephrase, use only Cyrillic words "
+                "in the spoken text, including faithful phonetic transcriptions of all source names. Never drop "
+                "a fact to avoid a difficult sound. Avoid previously rejected "
+                "spellings and wording. Use INSUFFICIENT_EVIDENCE when a safe edit cannot be supported."),
             "compact-dub": "Offer one clearly shorter, natural spoken Russian version. Preserve every source claim, "
                            "negation, name, number, gaming term and joke. Return the original if there is no safe shortening.",
             "semantic-repair": "Repair the single block, retaining its whole meaning. Check the reported issue against "
@@ -1271,6 +1279,8 @@ class DubVerificationError(EditError):
         self.synthesis_text = None
         self.audio_recheck = None
         self.timing_evidence = None
+        self.acoustic_evidence = None
+        self.word_evidence = None
 
 
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
@@ -1352,7 +1362,9 @@ def cached_dub_verifier():
 
 
 def verified_dub_words(target, turn, duration, speech, build_captions):
-    from .dub_recovery import contextual_reading, ENTITY_READING_VERSION, verified_entity_reading
+    from . import dub_acoustics
+    from .dub_recovery import (CaptionAlignmentError, caption_anchors, contextual_reading, ENTITY_READING_VERSION,
+                               verified_entity_reading)
 
     strict = assemble_dub_verification.get()
     source = turn.get("verified_english") or turn.get("english", "")
@@ -1388,6 +1400,49 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
     verifier = _dub_verifier(path)
     alternative, _, _ = verifier.transcribe(str(target), vad_filter=False)
     second_text = reading(alternative)
+    primary_model = speech.provenance("ru", False).get("model")
+    alternate_model = verifier.provenance("ru", False).get("model")
+    independent = primary_model and alternate_model and primary_model != alternate_model
+
+    def acoustic_fallback(error):
+        errors = [first_text, second_text]
+        error.readings = errors
+        error.word_evidence = [
+            dict(model=model, words=[{key: word.get(key) for key in ("word", "start", "end", "probability")}
+                                     for row in rows for word in row.get("words", [])])
+            for model, rows in ((primary_model, primary), (alternate_model, alternative))]
+        if not strict or not independent or not dub_acoustics.model_path():
+            raise error
+        measured = dub_acoustics.emissions(target)
+        if measured is None:
+            raise error
+        ctc, vocab = measured
+        provenance = dub_acoustics.provenance()
+        third = dub_acoustics.independent_reading(target, provenance)
+        for reference in dub_acoustics.reference_variants(turn["russian"], expected, source):
+            proof = dub_acoustics.assess(ctc, vocab, reference, duration,
+                                         independent_readings=[*errors, third] if third else errors)
+            if proof["verified"]:
+                break
+        error.acoustic_evidence = dict(method=provenance, independent_reading=third, **proof)
+        if not proof["verified"]:
+            raise error
+        measured_words = proof["words"]
+        try:
+            anchors = caption_anchors(turn["russian"], measured_words, duration, source)
+        except CaptionAlignmentError:
+            bad_alignment = DubVerificationError("Надёжные границы слов для субтитров не найдены.",
+                                                 recognized=first_text, alignment=True)
+            bad_alignment.readings = errors
+            bad_alignment.acoustic_evidence = error.acoustic_evidence
+            bad_alignment.word_evidence = error.word_evidence
+            raise bad_alignment from None
+        heard = [{"words": [dict(word=word["text"], start=word["start"], end=word["end"])
+                            for word in anchors]}]
+        turn["tts_recovery_evidence"] = dict(primary=first_text, alternative=second_text,
+                                              recovered_primary_failure=True, acoustics=error.acoustic_evidence)
+        return validate(heard, provenance)
+
     if phonetic and (not validated or not verified_entity_reading(
                         turn["russian"], expected, first_text, phonetic.get("canonical_text"))
                     or not verified_entity_reading(
@@ -1395,8 +1450,7 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
                     or speech.provenance("ru", False).get("model") == verifier.provenance("ru", False).get("model")):
         error = DubVerificationError("Фонетическую форму не подтвердили два независимых распознавателя.",
                                      recognized=second_text)
-        error.readings = [first_text, second_text]
-        raise error
+        return acoustic_fallback(error)
     try:
         checked = validate(alternative, verifier.provenance("ru", False))
     except DubVerificationError as error:
@@ -1410,14 +1464,13 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
             if (primary_model and alternate_model and primary_model != alternate_model
                     and confident(primary) and confident(alternative)):
                 error.pronunciation_readings = error.readings
-        raise
+        return acoustic_fallback(error)
     # A contextual spelling repair needs corroboration. A full ordinary reading
     # of the take can still resolve an omission by the primary recognizer.
     if strict and not validated and not same_unsubtitled_speech(expected, second_text):
         error = DubVerificationError("Локальные распознаватели расходятся в подтверждении названия.",
                                      recognized=second_text)
-        error.readings = [first_text, second_text]
-        raise error
+        return acoustic_fallback(error)
     if strict:
         turn["tts_recovery_evidence"] = dict(primary=first_text, alternative=second_text,
                                               dictionary_version=ENTITY_READING_VERSION,
@@ -1490,10 +1543,14 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     failure_key = None
     earlier_readings = []
     if assemble_dub_verification.get():
+        from . import dub_acoustics
         from .dub_recovery import ENTITY_READING_VERSION
         proof_version = "phonetic-proof-v2" if turn.get("phonetic_repair") else "dub-proof-v2"
         failure_key = [ENTITY_READING_VERSION, proof_version, verified_english,
                        str(dub_verifier_path() or cached_dub_verifier() or "")]
+        acoustic_model = dub_acoustics.provenance()
+        if acoustic_model:
+            failure_key.append(acoustic_model)
         failed = read_json(failure_file)
         if failed and raw.is_file() and failed["key"] == failure_key and failed["raw_sha256"] == source_hash(raw):
             stale_timing_measurement = (
@@ -1507,6 +1564,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 error.synthesis_text = text
                 error.audio_recheck = failed.get("audio_recheck")
                 error.timing_evidence = failed.get("timing_evidence")
+                error.acoustic_evidence = failed.get("acoustic_evidence")
+                error.word_evidence = failed.get("word_evidence")
                 raise error
             earlier_readings = failed.get("readings", [])
     try:
@@ -1614,7 +1673,9 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                                           timing_status=error.timing_status, alignment=error.alignment,
                                           silent=error.silent,
                                           audio_recheck=error.audio_recheck,
-                                          timing_evidence=error.timing_evidence))
+                                          timing_evidence=error.timing_evidence,
+                                          acoustic_evidence=error.acoustic_evidence,
+                                          word_evidence=error.word_evidence))
         raise
     finally:
         trimmed.unlink(missing_ok=True)

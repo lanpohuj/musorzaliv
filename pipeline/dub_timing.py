@@ -190,6 +190,33 @@ def uncovered_speech(spans, timeline, minimum=SPEECH_GAP_SECONDS):
     return gaps
 
 
+def plan_tail_stretch(source_speech, timeline, clip_start, clip_duration, ad_at=None):
+    """Find verified lines that can cover a source tail by modest local slowdown."""
+    gaps = uncovered_speech(source_speech, timeline)
+    for index, turn in enumerate(timeline):
+        words = turn.get("heard_words") or []
+        span = turn.get("source_span") or {}
+        if (not words or span.get("first_token") is None or not turn.get("tts_seconds")
+                or turn.get("coverage_status") not in {"equivalent", "human_verified"}):
+            continue
+        onset = turn["start"]
+        speech_end = onset + words[-1]["end"]
+        source_end = span["end"] - clip_start
+        following = timeline[index+1]["start"] if index+1 < len(timeline) else clip_duration
+        if ad_at is not None and onset < ad_at:
+            following = min(following, ad_at)
+        gap = next(((lo, hi) for lo, hi in gaps if abs(lo - speech_end) <= .003
+                    and hi <= source_end + .003), None)
+        if not gap or source_end <= onset:
+            continue
+        required_speech_end = gap[1] - (SPEECH_GAP_SECONDS - .16)
+        factor = (required_speech_end - onset) / words[-1]["end"]
+        if not 1. < factor <= 1.17 or turn.get("tempo", 1.) / factor < .86:
+            continue
+        if onset + turn["tts_seconds"] * factor + .055 <= min(source_end + .15, following):
+            yield index, 1./factor
+
+
 def verified_source_tails(gaps, timeline, clip_start, blocks=()):
     """Allow short timing tails only for an exact, independently approved line."""
     from .dub_recovery import equivalent_reading
