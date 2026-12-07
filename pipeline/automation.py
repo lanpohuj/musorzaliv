@@ -157,7 +157,7 @@ def publish_ready(worker):
 def current_batch_export(worker, state, clip, entry):
     return (entry and entry.get("file") and entry.get("qa_status") == "passed"
             and (worker.output / entry["file"]).is_file()
-            and entry.get("render_identity") == worker.preview_identity(state,clip))
+            and worker.matches_preview_identity(state, clip, entry.get("render_identity")))
 
 
 def run(job):
@@ -201,7 +201,7 @@ def run(job):
                         def title_model():
                             nonlocal model
                             if model is None and editor.analysis_config()[2]:
-                                model = editor.create_editor()
+                                model = job.create_editor()
                             return model
                         clip["overlay_title"] = worker.prepare_public_title(clip,title_model,used)
                         used.add(clip["overlay_title"]["text"].casefold())

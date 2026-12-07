@@ -119,7 +119,7 @@ def _visual(job, state, signature, story_map, evidence, trace, progress):
     if not (provider == "River" and ready and model_name in RIVER_RATES):
         raise media.EditError("Для визуальной проверки настройте River с известным тарифом или выберите локальный анализ.")
     budget = full_story.review_limit(story_map["duration"], state.get("analysis_quality", analysis_plan.DEFAULT_QUALITY))
-    remote = editor.create_editor()
+    remote = job.create_editor()
     remote.limit_analysis_requests = True
     automatic = state.get("auto_stage") == "analysis"
     duration = story_map["duration"]

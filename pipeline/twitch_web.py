@@ -495,7 +495,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             previous = data.get("editorial_titles", {}).get(episode_id)
         if not editor.analysis_config()[2]:
             raise media.EditError("Для нового заголовка настройте провайдера анализа.")
-        model = editor.create_editor()
+        model = job.create_editor()
         try:
             with TemporaryDirectory(prefix="editorial-title-", dir=job.folder) as directory:
                 reply = job._overlay_title({**item, "id": episode_id, "regenerate_title": True,
@@ -525,8 +525,11 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     @app.get("/api/status")
     def status():
         provider, model, ready = editor.analysis_config()
+        from .twitch_river import configuration_error
+        error = configuration_error() if provider == "River" else None
         return JSONResponse({
-            "token": token, "analysis": {"provider": provider, "model": model, "ready": ready},
+            "token": token, "analysis": {"provider": provider, "model": model, "ready": ready,
+                                         **({"error": error} if error else {})},
             "source_request_version": 1,
             "fish": bool(os.environ.get("FISH_API_KEY")),
             "fish_price": fish_price(),
@@ -623,9 +626,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 prepared = bool(job.prepared_media(state, clip))
                 clip["restyle_ready"] = prepared and not clip.get("dub_gaps")
                 clip["can_prepare"] = not prepared and not clip.get("dub_gaps") and clip["id"] not in current
-                identity = job.preview_identity(state, clip)
-                clip["preview_current"] = clip.get("preview_key") == identity
-                clip["appearance_current"] = current.get(clip["id"]) == identity
+                clip["preview_current"] = job.matches_preview_identity(state, clip, clip.get("preview_key"))
+                clip["appearance_current"] = job.matches_preview_identity(state, clip, current.get(clip["id"]))
                 clip["audio_ready"] = clip["restyle_ready"]
                 clip["video_ready"] = clip["preview_current"]
                 clip["export_ready"] = clip["appearance_current"]
@@ -1365,7 +1367,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 for row in state["clips"] if row["id"] != clip_id}
         accrued = sum(row["usd"] for row in Budget(job.folder,None).entries().values())
         cap = accrued + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD",.30)
-        model = editor.create_editor()
+        model = job.create_editor()
         scope = active_budget.set(Budget(job.folder,min(cap,state["budget_usd"])
                                          if state.get("budget_usd") is not None else cap))
         try:
@@ -1707,7 +1709,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         if kind == "preview" and ((state["status"] not in {"preview", "done", "review"} and
                                    not (state.get("manual_mode") and state["status"] in {"scripted", "failed"}))
                                   or (state.get("dubbing", True) and clip.get("translation_status") == coverage.NEEDS_REVIEW)
-                                  or clip.get("preview_key") != job.preview_identity(state, clip)
+                                  or not job.matches_preview_identity(state, clip, clip.get("preview_key"))
                                   or (v is not None and v != clip.get("preview_key"))):
             raise HTTPException(404)
         return FileResponse(path, media_type=mime, headers={"Cache-Control": "no-cache"})

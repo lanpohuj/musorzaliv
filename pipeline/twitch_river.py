@@ -4,28 +4,33 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fcntl
 from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import gettempdir
 from time import monotonic, sleep
+from uuid import uuid4
 
 import httpx
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ValidationError
 
 from .highlight_trace import record_remote
-from .twitch_editor import CameraReview, EditingModel, SCAN_FPS, DENSE_FPS, remote_call, river_request_id
-from .river_analysis_state import positive_env
+from .twitch_editor import CameraReview, EditingModel, SCAN_FPS, DENSE_FPS, remote_call, river_request_id, write_json
+from .river_analysis_state import RiverAnalysisStop, positive_env
 from .twitch_media import EditError, executable, probe
 
 RIVER_URL = "https://api.river.ai/v1"
-RIVER_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
-RIVER_RATES = {RIVER_MODEL: (0.07, 0.37), "Qwen/Qwen3.8-27B-FP8": (0.10, 2.00)}
+RIVER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+RIVER_RATES = {RIVER_MODEL: (0.12, 0.48)}  # Input and output per million tokens.
+RIVER_CACHED_INPUT_RATE = 0.0024
+RIVER_DATA = Path(os.environ.get("TWITCH_RIVER_AUDIT_DIR") or Path(__file__).resolve().parents[1] / ".local-data")
 RIVER_DENSE_FPS = 3
 RIVER_TIMEOUT_SECONDS = {"TEXT": 45., "SCAN": 120., "REVIEW": 90.}
 BOARD_COLUMNS = 3
@@ -58,8 +63,61 @@ def generation_slot(timeout, checkpoint):
         sleep(min(.15, remaining))
 
 
+def configuration_error() -> str | None:
+    if os.environ.get("TWITCH_RIVER_MODEL", "").strip() not in {"", RIVER_MODEL}:
+        return f"River: укажите TWITCH_RIVER_MODEL={RIVER_MODEL} в окружении Studio."
+    if (RIVER_DATA / "river-model-mismatch.json").exists():
+        return "River вернул другую модель. Платные запросы приостановлены. Проверьте журнал River."
+    return None
+
+
 def model_name() -> str:
-    return os.environ.get("TWITCH_RIVER_MODEL", "").strip() or RIVER_MODEL
+    if error := configuration_error():
+        raise RiverAnalysisStop(error)
+    return RIVER_MODEL
+
+
+def river_cost(usage: dict) -> float:
+    input_rate, output_rate = RIVER_RATES[RIVER_MODEL]
+    prompt = usage["input_tokens"]
+    cached = min(prompt, max(0, usage.get("cached_tokens", 0)))
+    return ((prompt - cached) * input_rate + cached * RIVER_CACHED_INPUT_RATE
+            + usage["output_tokens"] * output_rate) / 1_000_000
+
+
+def _response_json(response) -> dict:
+    try:
+        data = response.json()
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _usage(data: dict) -> dict:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    prompt, output = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    if any(type(value) is not int or value < 0 for value in (prompt, output)):
+        return {}
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
+    return dict(input_tokens=prompt, output_tokens=output,
+                cached_tokens=min(prompt, max(0, cached)) if type(cached) is int else 0)
+
+
+def _audit(event, *, attempt_id, job_id, operation, **metrics):
+    RIVER_DATA.mkdir(mode=0o700, exist_ok=True)
+    row = dict(timestamp=datetime.now(timezone.utc).isoformat(), event=event,
+               attempt_id=attempt_id, job_id=job_id, operation=operation, requested_model=RIVER_MODEL,
+               returned_model=None, request_id=None, input_tokens=None, cached_tokens=None,
+               output_tokens=None, estimated_cost=None)
+    row.update(metrics)
+    fd = os.open(RIVER_DATA / "river-requests.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, (json.dumps(row, ensure_ascii=False) + "\n").encode())
+    finally:
+        os.close(fd)
 
 
 def _decode(video: Path, *args: str, seek: float | None = None) -> bytes:
@@ -204,12 +262,13 @@ class RiverEditor(EditingModel):
     provider = "River"
     requires_scan_transcript = True
     supports_dense_focus = True
+    job_id = None
 
     def __init__(self):
+        self.model = model_name()
         key = os.environ.get("RIVER_API_KEY", "").strip()
         if not key:
             raise EditError("Задайте RIVER_API_KEY, чтобы запустить анализ Twitch через River.")
-        self.model = model_name()
         self.client = httpx.Client(base_url=RIVER_URL + "/",
                                    headers={"Authorization": f"Bearer {key}"})
 
@@ -256,10 +315,7 @@ class RiverEditor(EditingModel):
                 "name": schema.__name__, "strict": True, "schema": strict_schema(schema),
             }},
         }
-        if self.model == RIVER_MODEL:
-            payload["reasoning_effort"] = "medium" if video else "none"
-        elif self.model == "Qwen/Qwen3.8-27B-FP8":
-            payload["reasoning_effort"] = "low" if video else "none"
+        payload["reasoning_effort"] = "low" if video else "none"
 
         kind = "TEXT" if video is None else "SCAN" if schema.__name__ == "Scan" and fps == SCAN_FPS else "REVIEW"
         timeout = httpx.Timeout(
@@ -269,23 +325,24 @@ class RiverEditor(EditingModel):
             pool=positive_env("TWITCH_RIVER_POOL_TIMEOUT", 15.),
         )
         image_count = sum(part["type"] == "image_url" for part in content)
-        rates = RIVER_RATES.get(self.model)
 
         def request():
-            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
             with generation_slot(timeout.pool, self.analysis_checkpoint):
+                if payload.get("model") != model_name():
+                    raise RiverAnalysisStop(f"Запрос River заблокирован. Разрешена только {RIVER_MODEL}.")
+                body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
                 # Approximate charge reservation from the measured sheet size and output cap.
-                estimate = None
-                if rates:
-                    text_bytes = sum(len(part["text"].encode()) for part in content if part["type"] == "text")
-                    estimate = ((image_count * 1600 + text_bytes + 1500) * rates[0]
-                                + payload["max_completion_tokens"] * rates[1]) / 1_000_000
+                text_bytes = sum(len(part["text"].encode()) for part in content if part["type"] == "text")
+                estimate = river_cost(dict(input_tokens=image_count * 1600 + text_bytes + 1500,
+                                           output_tokens=payload["max_completion_tokens"]))
                 from .automation import active_budget
                 budget = active_budget.get()
                 reservation = budget.reserve("River", estimate) if budget else None
+                audit = dict(attempt_id=uuid4().hex, job_id=self.job_id, operation=schema.__name__)
                 try:
+                    _audit("dispatch", **audit, estimated_cost=estimate)
                     record_remote("ai_dispatch", "started", method="POST", payload_bytes=len(body),
-                                  input_images=image_count, input_frames=sum(counts), projected_usd=estimate or 0.,
+                                  input_images=image_count, input_frames=sum(counts), projected_usd=estimate,
                                   read_timeout=timeout.read)
                 except Exception:
                     if budget:
@@ -294,28 +351,44 @@ class RiverEditor(EditingModel):
                 try:
                     response = self.client.post("chat/completions", content=body, timeout=timeout,
                                                 headers={"Content-Type": "application/json"})
-                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-                    if budget:
+                except httpx.TransportError as error:
+                    if budget and isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
                         budget.release(reservation)
+                    _audit("transport_error", **audit, error_type=type(error).__name__)
                     raise
-            if budget:
-                usage = reported_usage(response)
-                if usage:
-                    budget.settle(reservation, (usage["input_tokens"] * rates[0] + usage["output_tokens"] * rates[1]) / 1_000_000)
-                elif response.status_code == 402 or (
-                    response.status_code in {400, 401, 403, 404, 413, 422, 429} and not river_request_id(response)
-                ):
-                    budget.release(reservation)
+                data = _response_json(response)
+                returned = data.get("model")
+                mismatch = returned is not None and returned != RIVER_MODEL
+                request_id = river_request_id(response)
+                usage = _usage(data)
+                cost = river_cost(usage) if usage and not mismatch else None
+                if budget:
+                    if cost is not None:
+                        budget.settle(reservation, cost)
+                    elif not mismatch and (response.status_code == 402 or (
+                        response.status_code in {400, 401, 403, 404, 413, 422, 429} and not request_id
+                    )):
+                        budget.release(reservation)
+                safe_model = returned if isinstance(returned, str) and re.fullmatch(
+                    r"[A-Za-z0-9_.-]{1,80}/[A-Za-z0-9_.:-]{1,120}", returned) else None
+                if mismatch:
+                    write_json(RIVER_DATA / "river-model-mismatch.json",
+                               dict(request_id=request_id, requested_model=RIVER_MODEL, returned_model=safe_model))
+                _audit("model_mismatch" if mismatch else "response", **audit, **usage,
+                       request_id=request_id, returned_model=safe_model, estimated_cost=cost,
+                       http_status=response.status_code)
+                if mismatch:
+                    return response
             if response.is_error:
                 response.raise_for_status()
             return response
 
         def reported_usage(response):
-            try:
-                usage = response.json().get("usage") or {}
-                return {"input_tokens": int(usage["prompt_tokens"]), "output_tokens": int(usage["completion_tokens"])}
-            except (ValueError, TypeError, KeyError, AttributeError):
-                return {}
+            data = _response_json(response)
+            usage = _usage(data)
+            if usage and data.get("model") not in (None, RIVER_MODEL):
+                usage["model_mismatch"] = True
+            return usage
 
         record_remote("ai_payload", "ready", input_images=image_count, input_frames=sum(counts),
                       requested_fps=fps, focus=focus, focus_fps=focus_fps, read_timeout=timeout.read)
@@ -324,11 +397,18 @@ class RiverEditor(EditingModel):
             response = remote_call(self.provider, request, usage_from_response=reported_usage,
                                    endpoint="chat_completions", max_attempts=2, river_post=True,
                                    before_attempt=self.analysis_checkpoint)
+            returned = _response_json(response).get("model")
+            if returned is not None and returned != RIVER_MODEL:
+                request_id = river_request_id(response)
+                detail = f" Идентификатор River: {request_id}." if request_id else ""
+                raise RiverAnalysisStop("River вернул другую модель. Платные запросы приостановлены." + detail)
             try:
                 data = response.json()
-                tokens = data.get("usage") or {}
-                usage["input"] += int(tokens.get("prompt_tokens") or 0)
-                usage["output"] += int(tokens.get("completion_tokens") or 0)
+                tokens = _usage(data)
+                usage["input"] += tokens.get("input_tokens", 0)
+                usage["output"] += tokens.get("output_tokens", 0)
+                if tokens.get("cached_tokens"):
+                    usage["cached"] = usage.get("cached", 0) + tokens["cached_tokens"]
                 choice = data["choices"][0]
                 if choice.get("finish_reason") == "length":
                     raise ValueError("truncated")

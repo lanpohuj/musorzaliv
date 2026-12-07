@@ -130,10 +130,11 @@ async function catalogStatus() {
   state.jobs = settings.jobs;
   const analysis = settings.analysis;
   $("services").replaceChildren(...[
-    [analysis.provider, analysis.ready], ["Fish Audio", settings.fish],
-  ].map(([name, ok]) => element("span", {
+    [analysis.provider === "River" ? "River · DeepSeek V4.1 Flash 1017" : analysis.provider,
+      analysis.ready, analysis.error || ""], ["Fish Audio", settings.fish, ""],
+  ].map(([name, ok, error]) => element("span", {
     className: "status-pill" + (ok ? " ready" : ""),
-    textContent: name + (ok ? " · ключ задан" : " · нужен ключ"),
+    textContent: name + (error ? " · " + error : ok ? " · ключ задан" : " · нужен ключ"),
   })));
   const presets = await json("/appearance/presets");
   $("new-preset").replaceChildren(...Object.keys(presets).map(name => new Option(name, name)));

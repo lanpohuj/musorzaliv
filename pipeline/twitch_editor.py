@@ -201,13 +201,13 @@ def gemini_model() -> str:
 
 
 def analysis_config() -> tuple[str, str, bool]:
-    from .twitch_river import model_name
+    from .twitch_river import RIVER_MODEL, configuration_error
 
     requested = os.environ.get("TWITCH_ANALYSIS_PROVIDER", "").strip().lower()
     if requested not in {"", "river", "gemini"}:
         raise EditError("TWITCH_ANALYSIS_PROVIDER должен быть river или gemini.")
-    if requested == "river" or not requested and os.environ.get("RIVER_API_KEY", "").strip():
-        return "River", model_name(), bool(os.environ.get("RIVER_API_KEY", "").strip())
+    if requested != "gemini":
+        return "River", RIVER_MODEL, bool(os.environ.get("RIVER_API_KEY", "").strip()) and not configuration_error()
     return "Gemini", gemini_model(), bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
 
 
@@ -227,8 +227,7 @@ def estimate(duration: float, *, twitch_vod: bool = False) -> dict:
     output_tokens = len(windows) * 1150
     if provider == "River":
         from .twitch_river import RIVER_RATES
-        # Approximate image and transcript tokens based on the timestamp sheets. Actual image
-        # tiling and reasoning usage depend on the selected model and the source material.
+        # Estimate image and transcript tokens at the uncached rate before provider usage is known.
         rates = RIVER_RATES.get(model)
         input_tokens = (media_seconds * SCAN_FPS * 130
                         + len(windows) * 1200)

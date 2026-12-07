@@ -8,7 +8,7 @@
 
 Студия для YouTube, Twitch VOD и локальных файлов с автоматическим монтажом и русским дубляжом. Для запуска нужны Python 3.12 и FFmpeg с фильтром `ass`. На macOS можно использовать Homebrew или указать установленный Python через `TWITCH_PYTHON`.
 
-Скопируйте `.env.example` в `.env` и укажите `RIVER_API_KEY` и `FISH_API_KEY`. Студия автоматически выбирает River, если задан ключ River. Модель по умолчанию — NVIDIA Nemotron 3.5 Super VL. Её можно изменить через `TWITCH_RIVER_MODEL`. Для нативного видеоанализа через Google задайте `TWITCH_ANALYSIS_PROVIDER=gemini` и `GEMINI_API_KEY`. [River Inference](https://docs.river.ai/guides/inference/) · [Ключ Fish Audio](https://fish.audio/app/api-keys)
+Скопируйте `.env.example` в `.env` и укажите `RIVER_API_KEY` и `FISH_API_KEY`. Studio по умолчанию использует River с `deepseek-ai/DeepSeek-V4.1-Flash-1017`. Если `TWITCH_RIVER_MODEL` задана, она должна содержать этот точный идентификатор. Диагностика запросов River сохраняется в `.local-data/river-requests.jsonl`. Для явного выбора отдельного провайдера Google замените `TWITCH_ANALYSIS_PROVIDER=river` на `TWITCH_ANALYSIS_PROVIDER=gemini` и задайте `GEMINI_API_KEY`. [River Inference](https://docs.river.ai/guides/inference/) · [Ключ Fish Audio](https://fish.audio/app/api-keys)
 
 ```bash
 ./run.sh --twitch --open

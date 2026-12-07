@@ -35,6 +35,15 @@ JOB_ROOT = ROOT / "temp" / "twitch"
 OUTPUT_ROOT = ROOT / "output_clips"
 JOB_ID = re.compile(r"[a-f0-9]{12}")
 CLIP_ID = re.compile(r"[a-f0-9]{20}")
+# Only for matching existing artifacts. River transport never reads this value.
+LEGACY_RIVER_ARTIFACT = ("River", "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4")
+
+
+def artifact_analysis_models():
+    from .twitch_river import RIVER_MODEL
+
+    current = editor.analysis_config()[:2]
+    return (current, LEGACY_RIVER_ARTIFACT) if current == ("River", RIVER_MODEL) else (current,)
 
 BUSY = {
     "automatic": "automating",
@@ -138,6 +147,12 @@ class Job:
         self.update(source=path.name, source_info=asdict(info), estimate=editor.estimate(info.duration, twitch_vod=bool(state["vod"])),
                     status="source_ready", progress=None)
 
+    def create_editor(self):
+        model = editor.create_editor()
+        if getattr(model, "provider", None) == "River":
+            model.job_id = self.id
+        return model
+
     def _cloud_cache(self, key: list, result_type, create, *, trace=None) -> tuple:
         provider, model, _ = editor.analysis_config()
         cache_id = editor.stable_id([editor.EDITOR_VERSION, (provider, model), key])
@@ -176,8 +191,7 @@ class Job:
         if trace is None:
             result, usage = create()
         else:
-            from .twitch_river import RIVER_RATES
-            rates = RIVER_RATES.get(model) if provider == "River" else None
+            from .twitch_river import RIVER_MODEL, river_cost
 
             dispatched = False
             responded = False
@@ -185,9 +199,9 @@ class Job:
 
             def observe(stage, decision, **metrics):
                 nonlocal dispatched, responded, uncertain_error
-                if rates and "input_tokens" in metrics and "output_tokens" in metrics:
-                    metrics["estimated_usd"] = round(
-                        (metrics["input_tokens"] * rates[0] + metrics["output_tokens"] * rates[1]) / 1_000_000, 8)
+                if (provider == "River" and model == RIVER_MODEL and not metrics.get("model_mismatch")
+                        and "input_tokens" in metrics and "output_tokens" in metrics):
+                    metrics["estimated_usd"] = round(river_cost(metrics), 8)
                 if paid_analysis:
                     if stage == "ai_dispatch":
                         self.river_state.event(cache_id, stage, decision, dict(details, operation=operation), metrics)
@@ -209,7 +223,7 @@ class Job:
             try:
                 result, usage = create()
                 observe("ai_operation", "complete", elapsed_seconds=round(monotonic()-started, 4),
-                        input_tokens=usage["input"], output_tokens=usage["output"])
+                        input_tokens=usage["input"], output_tokens=usage["output"], cached_tokens=usage.get("cached", 0))
             except Exception as error:
                 observe("ai_operation", "failed", elapsed_seconds=round(monotonic()-started, 4),
                         error_type=type(error).__name__)
@@ -223,7 +237,7 @@ class Job:
                 raise
             finally:
                 remote_observer.reset(scope)
-        editor.write_json(path, {"data": result.model_dump(), "usage": usage})
+        editor.write_json(path, {"data": result.model_dump(), "usage": usage, "provider": provider, "model": model})
         if paid_analysis:
             self.river_state.complete(cache_id)
         return result, usage
@@ -300,7 +314,7 @@ class Job:
             self.river_state.recover_legacy(state, self.folder)
         trace = SelectionTrace(self.folder, signature[0], length, "live" if realtime else "studio", state.get("live_origin", 0))
         self.update(highlight_trace=trace.path.name)
-        model = editor.create_editor()
+        model = self.create_editor()
         stories = not realtime and all(callable(getattr(model, method, None)) for method in ("edit_story", "verify_story"))
         self.update(editorial_source=signature[0],
                     editorial_algorithm=f"studio-{editor.EDITOR_VERSION}-{'story-v5' if stories else 'opening'}")
@@ -956,17 +970,15 @@ class Job:
         start, end = clip["start"], clip["end"]
         provenance = speech.provenance(None, False) if has_audio else None
         fingerprint = source_hash(self.source)
-        identity = editor.stable_id([editor.EDITOR_VERSION, asr_review.cache_identity(provenance, fingerprint, start, end),
-                                     editor.analysis_config()[:2]])
-        transcript_path = folder / f"speech-{identity}.json"
+        inputs = asr_review.cache_identity(provenance, fingerprint, start, end)
+        identities = [editor.stable_id([editor.EDITOR_VERSION, inputs, model]) for model in artifact_analysis_models()]
         transcript = self._reviewed_speech(speech, folder, has_audio, start, end, None, False,
                                            fingerprint=fingerprint, provenance=provenance)
         automatic = self.read().get("status") == "automating"
         if automatic and has_audio and transcript.review["intervals"]:
             repaired = self._retry_clip_speech(clip, speech, transcript, fingerprint)
             if repaired is not transcript:
-                identity = editor.stable_id([identity, repaired])
-                transcript_path = folder / f"speech-{identity}.json"
+                identities = [editor.stable_id([key, repaired]) for key in identities]
                 transcript = repaired
         if automatic and has_audio and transcript and not transcript.review["intervals"]:
             from . import speaker_diarization
@@ -980,13 +992,15 @@ class Job:
                 labeled = asr_review.SpeechRows(assigned, dict(transcript.review, speaker_map=speaker_map["id"]))
                 labeled.cache_name = transcript.cache_name
                 transcript = labeled
-                identity = editor.stable_id([identity, speaker_map["id"], assigned])
-                transcript_path = folder / f"speech-{identity}.json"
+                identities = [editor.stable_id([key, speaker_map["id"], assigned]) for key in identities]
         russian_only = bool(transcript) and all(
             not tokens(row["text"]) or sum("а" <= ch <= "я" or ch == "ё" for ch in row["text"].casefold())
             >= sum("a" <= ch <= "z" for ch in row["text"].casefold()) for row in transcript)
         detected = "ru" if transcript.review["language"] == "ru" and russian_only else "other"
         self._record_clip_speech(clip, transcript)
+        saved = clip.get("script_key") if clip.get("scripted") else None
+        identity = saved if saved in identities else identities[0]
+        transcript_path = folder / f"speech-{identity}.json"
         if editor.read_json(transcript_path) != transcript:
             editor.write_json(transcript_path, transcript)
         return identity, fingerprint, provenance, transcript_path, transcript, detected
@@ -1348,7 +1362,7 @@ class Job:
         def get_model():
             nonlocal model
             if model is None:
-                model = editor.create_editor()
+                model = self.create_editor()
             return model
 
         trace = (SelectionTrace(self.folder, source_hash(self.source), data["source_info"]["duration"], "manual-script")
@@ -1557,7 +1571,7 @@ class Job:
         def get_model():
             nonlocal model
             if model is None:
-                model = editor.create_editor()
+                model = self.create_editor()
             return model
 
         def render_one(clip):
@@ -1605,7 +1619,7 @@ class Job:
             if (not original_manual and not data.get("studio_finalize") and not data.get("reuse_translations_only")
                     and mode != "title_only" and clip.get("camera_mode") == "auto"):
                 if model is None:
-                    model = editor.create_editor()
+                    model = self.create_editor()
                 self._review_camera(clip, model, work)
             synthesize = dubbing and not clip.get("dub_original")
             if dubbing and (clip.get("source_sha256") != source_hash(self.source) or not clip.get("script_key") or (data["source_info"]["audio"] and
@@ -1652,7 +1666,7 @@ class Job:
                 if trace and not original_manual and not clip.get("manual_content"):
                     self._manual_content(clip, speech, data["source_info"]["audio"], get_model, trace)
                 if not original_manual and not data.get("studio_finalize") and needs_title and model is None and editor.analysis_config()[2]:
-                    model = editor.create_editor()
+                    model = self.create_editor()
                 clip["overlay_title"] = self._overlay_title(clip, model, transcript, work, used_titles, trace=trace,
                                                            allow_remote=not original_manual and not data.get("studio_finalize"))
                 used_titles.add(clip["overlay_title"]["text"].casefold())
@@ -1993,23 +2007,24 @@ class Job:
                     **({"manual_failures": failures, "manual_usage": trace.request_totals()} if trace else {}))
 
     @staticmethod
-    def media_parameters(data, clip):
+    def media_parameters(data, clip, *, analysis=None):
         fields = ("preview_source_sha256", "original_asr", "source_sha256", "asr", "script_key", "dub_original", "start", "end", "turns", "camera_mode", "camera_box", "cameras", "ad_at", "ad_enabled")
         clip_params = {field: clip.get(field) for field in fields}
         if data.get("auto_stage") and data.get("dubbing", True):
             clip_params["automatic_alignment_version"] = dub_timing.QA_VERSION
-        return [editor.analysis_config()[:2], data.get("voices"), data.get("ad"), editor.asr_settings(),
+        return [analysis or editor.analysis_config()[:2], data.get("voices"), data.get("ad"), editor.asr_settings(),
                 data.get("dubbing", True), data.get("overlay_mode", "subtitles_only"),
                 os.environ.get("TWITCH_FISH_MODEL", editor.FISH_MODEL), clip_params]
 
     @classmethod
-    def media_identity(cls, data, clip):
+    def media_identity(cls, data, clip, *, analysis=None):
         revision = [clip["narration_revision"]] if clip.get("narration_revision") else []
-        return editor.stable_id([editor.EDITOR_VERSION, editor.DUB_VERSION, cls.media_parameters(data, clip),*revision])
+        return editor.stable_id([editor.EDITOR_VERSION, editor.DUB_VERSION,
+                                 cls.media_parameters(data, clip, analysis=analysis), *revision])
 
     @classmethod
-    def preview_identity(cls, data, clip, *, version=media.LAYOUT_VERSION, caption_display=True):
-        params = cls.media_parameters(data, clip)
+    def preview_identity(cls, data, clip, *, version=media.LAYOUT_VERSION, caption_display=True, analysis=None):
+        params = cls.media_parameters(data, clip, analysis=analysis)
         mode = render_mode(data, clip) if version >= 7 else params[5]
         key = [editor.EDITOR_VERSION, editor.DUB_VERSION, version, media.LOCAL_CAPTION_FONT.is_file(),
                *params[:6], data.get("title_settings"),
@@ -2030,6 +2045,14 @@ class Job:
         if clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
             key.append(["visible-opening-frame", clip["visual_lead_frames"]])
         return editor.stable_id(key)
+
+    def matches_preview_identity(self, data, clip, key):
+        if not key:
+            return False
+        if key == self.preview_identity(data, clip):
+            return True
+        return (LEGACY_RIVER_ARTIFACT in artifact_analysis_models()
+                and key == self.preview_identity(data, clip, analysis=LEGACY_RIVER_ARTIFACT))
 
     @staticmethod
     def caption_words(timeline, transcript=()):
@@ -2072,16 +2095,21 @@ class Job:
         prepared = editor.read_json(file)
         if not prepared or prepared["source_sha256"] != source_hash(self.source):
             return None
-        key = self.media_identity(data, clip)
-        if prepared.get("media_key") is None and any(
-                prepared["key"] == self.preview_identity(data, clip, version=v, caption_display=display)
-                for v, display in ((5, False), (6, False), (media.LAYOUT_VERSION, False), (media.LAYOUT_VERSION, True))):
-            prepared["media_key"] = key
-            if migrate:
-                editor.write_json(file, prepared)
-        alternatives = (self.media_identity(dict(data,overlay_mode=mode),clip)
-                        for mode in ("title_only","subtitles_only","subtitles_and_title"))
-        if prepared.get("media_key") != key and not (prepared.get("voice") and prepared.get("media_key") in alternatives):
+        models = artifact_analysis_models()
+        if prepared.get("media_key") is None:
+            versions = ((5, False), (6, False), (media.LAYOUT_VERSION, False), (media.LAYOUT_VERSION, True))
+            for model in models:
+                if any(prepared["key"] == self.preview_identity(data, clip, version=version,
+                                                               caption_display=display, analysis=model)
+                       for version, display in versions):
+                    prepared["media_key"] = self.media_identity(data, clip, analysis=model)
+                    if migrate:
+                        editor.write_json(file, prepared)
+                    break
+        modes = ((data.get("overlay_mode", "subtitles_only"),) if not prepared.get("voice")
+                 else ("title_only", "subtitles_only", "subtitles_and_title"))
+        if not any(prepared.get("media_key") == self.media_identity(dict(data, overlay_mode=mode), clip, analysis=model)
+                   for mode in modes for model in models):
             return None
         voice = self.prepared_voice(work, prepared) if prepared["voice"] else None
         if not self.valid_voice_evidence(data, clip, prepared, voice):
@@ -2152,7 +2180,8 @@ class Job:
         work = self.folder / clip["id"]
         target = work / "preview.mp4"
         key = self.preview_identity(data, clip)
-        if prepared["key"] == key and clip.get("preview_key") == key and target.is_file():
+        if (prepared["key"] == clip.get("preview_key") and target.is_file()
+                and self.matches_preview_identity(data, clip, prepared["key"])):
             clip.pop("manual_error", None)
             return True
         ad, info = self._ad(data, clip)
@@ -2218,7 +2247,7 @@ class Job:
         return not voice or (voice.is_file() and prepared.get("voice_sha256") == source_hash(voice))
 
     def exportable_preview(self, data, clip):
-        return bool(clip.get("preview_key") and clip["preview_key"] == self.preview_identity(data, clip)
+        return bool(self.matches_preview_identity(data, clip, clip.get("preview_key"))
                     and self.prepared_media(data, clip))
 
     def ready_to_export(self, data: dict) -> bool:
@@ -2276,7 +2305,7 @@ class Job:
             work = self.folder / clip["id"]
             prepared = editor.read_json(work / "prepared.json")
             if (not prepared or prepared.get("source_sha256") != source_hash(self.source)
-                    or prepared["key"] != self.preview_identity(data, clip)):
+                    or not self.matches_preview_identity(data, clip, prepared["key"])):
                 raise media.EditError("Предпросмотр устарел. Соберите его повторно перед экспортом.")
             ad, ad_info = self._ad(data, clip)
             target = staging / filename
@@ -2390,7 +2419,7 @@ class Job:
                 old_path = self.output / filename
                 if old_path.is_file():
                     old_report = editor.read_json(old_path.with_suffix(".sync.json")) or {}
-                    if (old_report.get("key") != self.preview_identity(data, clip)
+                    if (not self.matches_preview_identity(data, clip, old_report.get("key"))
                             or old_report.get("mp4_sha256") != source_hash(old_path)
                             or focus is not None and old_report.get("overlay_qa") is None):
                         version = previous.get("version", 1) + 1 if previous else 2

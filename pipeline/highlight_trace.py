@@ -32,6 +32,7 @@ class SelectionTrace:
                 if "input_tokens" in details:
                     self.metrics["reported_token_responses"] += 1
                     self.metrics["input_tokens"] += details["input_tokens"]
+                    self.metrics["cached_tokens"] += details.get("cached_tokens", 0)
                     self.metrics["output_tokens"] += details["output_tokens"]
                 if "estimated_usd" in details:
                     self.metrics["priced_responses"] += 1
