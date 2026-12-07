@@ -560,8 +560,16 @@ def source_label_pronunciation(turn, correction):
     pronunciation = phonetic_candidate(row, canonical, spoken)
     if not pronunciation:
         return None
+    readings = []
+    for variant in correction.get("audible_forms", [])[:3]:
+        alternative = phonetic_candidate(row, canonical, variant)
+        if alternative:
+            readings.append(alternative["tts_text"])
     return dict(turn, russian=display, verified_english=source,
-                phonetic_repair=dict(pronunciation, origin="source_frame", source_label=label))
+                phonetic_repair=dict(pronunciation, origin="source_frame", source_label=label,
+                                     audible_forms=readings,
+                                     prefer_cached=observed.casefold() == canonical.casefold(),
+                                     diagnosed_mispronunciation=bool(correction.get("confirmed_wrong_sound"))))
 
 
 def pronunciation_candidates(block, call, recognized):

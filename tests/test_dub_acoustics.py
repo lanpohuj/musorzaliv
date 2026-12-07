@@ -46,15 +46,23 @@ class DubAcousticTests(unittest.TestCase):
         self.assertEqual(list(plan_tail_stretch(spans, [dict(turn, coverage_status="suspected")], 10., 7.)), [])
 
     def test_visible_spelling_corrects_only_the_attested_source_name(self):
+        from pipeline.dub_recovery import verified_entity_reading
         from pipeline.translation_coverage import source_label_pronunciation
 
         turn = dict(english="Don't touch the Alpine Carrier BGA.", russian="Не трогай Alpine Carrier BGA.")
         evidence = dict(observed="Alpine Carrier BGA", canonical="Alpine Carrier Baya",
-                        spoken="Алпайн Кэрриер Бая", source_label="ALPINE CARRIER BAYA")
+                        spoken="Алпайн Кэрриер Бая", audible_forms=["Алпайн Кэрьер Бая"],
+                        source_label="ALPINE CARRIER BAYA")
         result = source_label_pronunciation(turn, evidence)
         self.assertEqual(result["english"], turn["english"])
         self.assertEqual(result["russian"], "Не трогай Alpine Carrier Baya.")
         self.assertEqual(result["phonetic_repair"]["tts_text"], "Не трогай Алпайн Кэрриер Бая.")
+        self.assertTrue(verified_entity_reading(result["russian"], result["phonetic_repair"]["tts_text"],
+                                              "Не трогай Алпайн Кэрьер Бая.",
+                                              audible_forms=result["phonetic_repair"]["audible_forms"]))
+        self.assertFalse(verified_entity_reading(result["russian"], result["phonetic_repair"]["tts_text"],
+                                               "Трогай Алпайн Кэрьер Бая.",
+                                               audible_forms=result["phonetic_repair"]["audible_forms"]))
         self.assertIsNone(source_label_pronunciation(turn, dict(evidence, source_label="Other model")))
         self.assertIsNone(source_label_pronunciation(dict(turn, english="Don't touch the Prism."), evidence))
 

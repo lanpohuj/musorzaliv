@@ -1750,21 +1750,23 @@ class Job:
                                     recheck_audio=False):
                     nearby = [item["english"] for item in delivery[max(0,i-1):i+2] if item is not turn]
                     label_reading = line.get("phonetic_repair") or {}
+                    kwargs = dict(available_end=available_end, russian_pronunciation=auto,
+                                  **({"raw_root": self.folder / "fish-raw"} if trace or auto else {}),
+                                  **({"narration_style":narration_style,"nearby":nearby} if narration_style else {}),
+                                  **({"alternate_take": True} if alternate_take else {}),
+                                  **({"verified_english": verified_english} if studio and verified_english else {}),
+                                  **({"recheck_audio": True} if recheck_audio else {}),
+                                  **({} if captions_enabled else {"build_captions": False}))
+                    args = (line, data["voices"][role], work, fish, None, speech)
+                    if label_reading.get("prefer_cached") and not pronunciation_text:
+                        try:
+                            return editor.dub_turn(*args, **kwargs, cache_only=True)
+                        except (dub_recovery.CachedTakeUnavailable, editor.DubVerificationError):
+                            pass
                     if label_reading.get("origin") == "source_frame":
                         pronunciation_text = label_reading["tts_text"]
-                    return editor.dub_turn(
-                        line, data["voices"][role], work, fish, None, speech,
-                        available_end=available_end,
-                        **({"raw_root": self.folder / "fish-raw"} if trace or auto else {}),
-                        russian_pronunciation=auto,
-                        **({"narration_style":narration_style,"nearby":nearby} if narration_style else {}),
-                        **({"alternate_take": True} if alternate_take else {}),
-                        **({"verified_english": verified_english} if studio and verified_english else {}),
-                        **({"cache_only": True} if cache_only else {}),
-                        **({"pronunciation_text": pronunciation_text} if pronunciation_text else {}),
-                        **({"recheck_audio": True} if recheck_audio else {}),
-                        **({} if captions_enabled else {"build_captions": False}),
-                    )
+                    return editor.dub_turn(*args, **kwargs, **({"cache_only": True} if cache_only else {}),
+                                           **({"pronunciation_text": pronunciation_text} if pronunciation_text else {}))
 
                 block = next((item for item in clip.get("translation_blocks", [])
                               if item["id"] == turn.get("translation_id")), None)
@@ -1787,8 +1789,10 @@ class Job:
                 try:
                     record("DETECT")
                     if source_correction:
-                        record("CLASSIFY", cause="ACTUAL_MISPRONUNCIATION", action="repair_source_attested_name",
-                               evidence=source_correction["phonetic_repair"])
+                        name_proof = source_correction["phonetic_repair"]
+                        cause = ("ACTUAL_MISPRONUNCIATION" if name_proof["diagnosed_mispronunciation"]
+                                 else "ASR_TRANSCRIPTION_VARIANT")
+                        record("CLASSIFY", cause=cause, action="repair_source_attested_name", evidence=name_proof)
                     try:
                         if studio:
                             checkpoint = recovery.get(recovery_key, {})
