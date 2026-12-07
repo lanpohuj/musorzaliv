@@ -29,7 +29,7 @@ class Style(BaseModel):
 
 def delivery(turn, style, model, *, nearby=()):
     emotion = turn["emotion"]
-    if model not in {"s2.1-pro", "s2.1-pro-free"}:
+    if model not in {"s3-pro", "s3-pro-free", "s2.1-pro", "s2.1-pro-free"}:
         return emotion
     source = turn.get("english", "")
     if PROTECTED.search(source) or any(PROTECTED.search(line) for line in nearby):

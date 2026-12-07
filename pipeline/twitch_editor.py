@@ -25,7 +25,7 @@ from .speech_integrity import tokens, write_json, source_hash, same_spoken_token
 from .twitch_media import EditError, RATE, camera_box, ffmpeg, probe, wav
 
 GEMINI_MODEL = "gemini-3.8-flash"
-FISH_MODEL = "s2.1-pro"
+FISH_MODEL = "s3-pro"
 SCAN_SECONDS = 150
 SCAN_STEP = 110
 SCAN_FPS = 2

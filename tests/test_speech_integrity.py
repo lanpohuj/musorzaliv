@@ -62,6 +62,45 @@ class SpeechIntegrityTests(TestCase):
         self.assertTrue(same_unsubtitled_speech("Я ехал через Бэйсайд.", "Я ехал через Бейсайт."))
         self.assertFalse(same_unsubtitled_speech("Я ехал через Бэйсайд.", "Я ехал через Вайс-Сити."))
 
+    def test_default_fish_model_reaches_sdk_http_header_and_has_known_budget(self):
+        import os
+
+        from fishaudio import FishAudio
+        import httpx
+        from pipeline import narration
+        from pipeline.automation import Budget, active_budget
+        from pipeline.twitch_web import fish_price
+
+        with patch.dict(os.environ) as env, TemporaryDirectory() as tmp:
+            env.pop("TWITCH_FISH_MODEL", None)
+            work = Path(tmp)
+            fixture = work / "speech.wav"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=d=0.2", str(fixture))
+            fish = editor.FishVoices()
+            tone = narration.delivery(
+                {"emotion": "excited"}, narration.Style(delivery="calm"), fish.model)
+            russian = "Код доступа — семьдесят пять."
+
+            def respond(request):
+                self.assertEqual(request.url.path, "/v1/tts")
+                self.assertEqual(request.headers["model"], "s3-pro")
+                return httpx.Response(200, content=fixture.read_bytes())
+
+            with httpx.Client(base_url="https://api.fish.audio", transport=httpx.MockTransport(respond)) as transport:
+                fish._client = FishAudio(api_key="test", httpx_client=transport)
+                budget = Budget(work, 0.01)
+                scope = active_budget.set(budget)
+                try:
+                    result = fish.synthesize("voice", russian, tone)
+                finally:
+                    active_budget.reset(scope)
+            fixture.write_bytes(result)
+            self.assertAlmostEqual(media.probe(fixture, require_video=False).duration, 0.2, places=2)
+            self.assertEqual(tone, "calm, conversational")
+            self.assertEqual(fish_price(), {"model": "s3-pro", "usd_per_million_utf8_bytes": 15.0})
+            (entry,) = budget.entries().values()
+            self.assertAlmostEqual(entry["usd"], len(f"[{tone}] {russian}".encode()) * 15 / 1_000_000)
+
     def test_fish_payment_response_pauses_automatic_work_and_releases_reservation(self):
         import httpx
         from pipeline.automation import Budget, BudgetExceeded, active_budget

@@ -10,7 +10,7 @@ from .twitch_editor import read_json
 
 active_budget = ContextVar("studio_job_budget", default=None)
 ledger_lock = Lock()
-FISH_RATES = {"s2.1-pro": 15., "s2.1-pro-free": 0., "s2-pro": 15.}
+FISH_RATES = {"s3-pro": 15., "s3-pro-free": 0., "s2.1-pro": 15., "s2.1-pro-free": 0., "s2-pro": 15.}
 
 
 class BudgetExceeded(RiverAnalysisStop):
