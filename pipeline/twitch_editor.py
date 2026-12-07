@@ -844,9 +844,12 @@ class EditingModel:
                 "reading mismatch, distinguish spelling and ASR errors from likely speech errors. If the same "
                 "meaning can be reliably spoken using less ambiguous words, use REPHRASE_WITH_SAME_MEANING. "
                 "For a source-attested name, preserve the exact entity and use ordinary Russian transcription "
-                "where helpful. For CORRECT_PRONUNCIATION preserve text exactly and provide canonical_name "
-                "(the exact Latin name occurring in both inputs) and spoken_form (only its Cyrillic reading). "
-                "For other actions set these fields to null. Repair missing meaning only from the verified source. Preserve every claim, "
+                "where helpful. For CORRECT_PRONUNCIATION or a spelling-only RESOLVE_ENTITY preserve text exactly "
+                "and give canonical_name (the exact Latin name from the English source), spoken_form (its "
+                "Cyrillic reading in context), and display_form (its exact existing spelling in Russian text, "
+                "if different from canonical_name). Use this for identical spoken words written in different "
+                "alphabets by the two ASR reads. For other actions set the spelling fields to null. Repair "
+                "missing meaning only from the verified source. Preserve every claim, "
                 "number, negation and unit. Do not reuse rejected wording. If local_audio_recheck is present, "
                 "both ordinary and filtered-audio checks have already failed. Do not ask for the same ASR "
                 "check again. Where safe, offer an equivalent phrasing or pronunciation that is easier to "
@@ -1275,13 +1278,14 @@ def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, bu
     from .speech_integrity import spoken_number_text
 
     written = turn["russian"]
-    verification_text = (turn.get("phonetic_repair") or {}).get("tts_text") or written
+    phonetic = turn.get("phonetic_repair") or {}
+    verification_text = phonetic.get("tts_text") or written
     actual = [word for segment in heard for word in segment.get("words", []) if tokens(word["word"])]
     recognized = " ".join(w["word"].strip() for w in actual)
     expected = tokens(spoken_number_text(verification_text))
     observed = tokens(spoken_number_text(recognized))
     source = turn.get("verified_english") or turn.get("english", "")
-    matches = (verified_entity_reading(written, verification_text, recognized) if turn.get("phonetic_repair")
+    matches = (verified_entity_reading(written, verification_text, recognized, phonetic.get("canonical_text")) if phonetic
                else same_spoken_tokens(expected, observed) or equivalent_reading(verification_text, recognized, source))
     if not actual or not matches:
         raise DubVerificationError("Распознанная русская озвучка расходится с текстом. Проверьте реплику или повторите синтез.",
@@ -1384,8 +1388,10 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
     verifier = _dub_verifier(path)
     alternative, _, _ = verifier.transcribe(str(target), vad_filter=False)
     second_text = reading(alternative)
-    if phonetic and (not validated or not verified_entity_reading(turn["russian"], expected, first_text)
-                    or not verified_entity_reading(turn["russian"], expected, second_text)
+    if phonetic and (not validated or not verified_entity_reading(
+                        turn["russian"], expected, first_text, phonetic.get("canonical_text"))
+                    or not verified_entity_reading(
+                        turn["russian"], expected, second_text, phonetic.get("canonical_text"))
                     or speech.provenance("ru", False).get("model") == verifier.provenance("ru", False).get("model")):
         error = DubVerificationError("Фонетическую форму не подтвердили два независимых распознавателя.",
                                      recognized=second_text)

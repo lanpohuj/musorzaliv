@@ -59,10 +59,11 @@ def equivalent_reading(expected, observed, source=""):
     return same_unsubtitled_speech(*contextual_reading(expected, observed, source))
 
 
-def verified_entity_reading(display, phonetic, observed):
+def verified_entity_reading(display, phonetic, observed, canonical=None):
     """Accept an exact full sentence in either attested spelling."""
     return (same_unsubtitled_speech(phonetic, observed)
-            or same_unsubtitled_speech(display, observed))
+            or same_unsubtitled_speech(display, observed)
+            or (canonical is not None and same_unsubtitled_speech(canonical, observed)))
 
 
 def critical_tokens(text):

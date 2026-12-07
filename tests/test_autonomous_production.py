@@ -112,3 +112,33 @@ class AutonomousProductionTests(TestCase):
         self.assertEqual(repair("Не тратьте 500 на Zephyr Vantara."), "Не тратьте 500 на Zephyr Vantara.")
         self.assertIsNone(repair("Не тратьте 700 на Zephyr Vantara."))
         self.assertIsNone(repair("Тратьте 500 на Zephyr Vantara."))
+
+    def test_cyrillic_display_and_canonical_asr_require_audited_equivalence(self):
+        from pipeline.twitch_editor import DubVerificationError, captions_for_turn
+
+        source = "Take the Zephyr Vantara."
+        display = "Возьми Зефир Вантара."
+        block = dict(id="b", source_text=source, adapted_text=display, translated_text=display)
+
+        def repair(canonical_is_equivalent):
+            def call(stage, rows, context, schema):
+                if stage.startswith("audit-"):
+                    return schema(lines=[dict(id=row["id"], source_quote="", reason="",
+                                               status="equivalent" if i == 0 or canonical_is_equivalent else "changed")
+                                         for i, row in enumerate(rows)])
+                return schema(lines=[dict(id="b", text=display, repair_type="RESOLVE_ENTITY", explanation="Spelling.",
+                                          canonical_name="Zephyr Vantara", spoken_form="Зефир Вантара",
+                                          display_form="Зефир Вантара")])
+            return coverage.evidence_grounded_repair(
+                block, call, issue="ASR_UNCERTAIN", available_seconds=2., previous="", following="", readings=[])
+
+        self.assertIsNone(repair(False))
+        turn = dict(start=0., russian=display, phonetic_repair=repair(True))
+        self.assertIsNotNone(turn["phonetic_repair"])
+        def heard(text):
+            return [{"words": [dict(word=word, start=i*.25, end=(i+1)*.25)
+                               for i, word in enumerate(text.split())]}]
+
+        self.assertEqual(captions_for_turn(turn, heard("Возьми Zephyr Vantara."), 1.)[0]["text"], display)
+        with self.assertRaises(DubVerificationError):
+            captions_for_turn(turn, heard("Возьми Zephyr Vortex."), 1.)
