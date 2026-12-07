@@ -478,6 +478,40 @@ class DialoguePlacementTests(unittest.TestCase):
 
 
 class AutomaticBudgetPauseTests(unittest.TestCase):
+    def test_uncertain_river_dispatch_allows_cache_only_preview_before_publish(self):
+        from unittest.mock import patch
+        from pipeline.river_analysis_state import RiverUncertain
+        from pipeline.twitch_workflow import Jobs
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manager = Jobs(root / "jobs", root / "outputs")
+            self.addCleanup(manager.close)
+            job = manager.create("", "fixture", dubbing=True)
+            job.update(status="automating", operation="assemble", auto_stage="preview", studio_finalize=True,
+                       prepare_focus_ids=["clip"],
+                       clips=[dict(id="clip", selected=True, scripted=True, title="clip")])
+            pending = {"token": "pending", "window": None}
+            passes = []
+
+            def preview(worker):
+                mode = worker.read().get("reuse_translations_only", False)
+                passes.append(mode)
+                if not mode:
+                    return RiverUncertain(pending)
+                return None
+
+            with (patch.object(automation, "preview_selected", side_effect=preview),
+                  patch.object(automation, "publish_ready", side_effect=lambda worker: (
+                      worker.read(), {"clip": "verified.mp4"}))):
+                automation.run(job)
+            state = job.read()
+            self.assertEqual(passes, [False, True])
+            self.assertEqual(state["status"], "paused")
+            self.assertEqual(state["river_uncertain"], pending)
+            self.assertFalse(state["reuse_translations_only"])
+            self.assertEqual(state["files"], ["verified.mp4"])
+
     def test_insufficient_provider_balance_preserves_checked_exports_and_stops_requests(self):
         from unittest.mock import patch
         from pipeline.speech_integrity import write_json

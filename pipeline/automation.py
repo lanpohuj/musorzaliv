@@ -308,6 +308,17 @@ def run(job):
                        auto_issues=issues, progress=None, prepare_focus_ids=None, auto_retry_clip=None,
                        export_focus_ids=None, error=f"Требуют внимания: {len(issues)}" if issues else None)
             return
+        if isinstance(blocked, RiverUncertain) and state.get("studio_finalize"):
+            # A dispatch can remain unresolved while other clips finish using
+            # existing translations and takes. Keep the confirmation intact.
+            current = worker.read()
+            reopen_audio_checks(current["clips"], set(focus or []))
+            worker.update(reuse_translations_only=True, clips=current["clips"])
+            try:
+                worker.progress("Проверяем сохранённую озвучку", 0, len(focus or []))
+                preview_selected(worker)
+            finally:
+                worker.update(reuse_translations_only=state.get("reuse_translations_only", False))
         state, exported = publish_ready(worker)
         files = list(dict.fromkeys([*(state.get("files") or []), *exported.values()])) if focus is not None else list(exported.values())
         if blocked is not None:
