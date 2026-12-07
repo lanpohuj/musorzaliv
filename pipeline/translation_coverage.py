@@ -425,6 +425,17 @@ class EvidenceRepairBatch(BaseModel):
     lines: list[EvidenceRepairLine]
 
 
+class StudioRecoveryLine(EvidenceRepairLine):
+    repair_type: Literal["KEEP_EXISTING_AUDIO", "VERIFY_WITH_ALIGNMENT", "RECHECK_WITH_ALTERNATIVE_ASR",
+                         "REBUILD_CAPTION_ALIGNMENT", "RESOLVE_ENTITY", "CORRECT_PRONUNCIATION",
+                         "REPHRASE_WITH_SAME_MEANING", "REPAIR_TRANSLATION", "COMPACT_DELIVERY",
+                         "INSUFFICIENT_EVIDENCE"]
+
+
+class StudioRecoveryBatch(BaseModel):
+    lines: list[StudioRecoveryLine]
+
+
 def evidence_grounded_compact(block, call, *, available_seconds, previous, following, readings):
     return evidence_grounded_repair(block, call, issue="TIMING_OVERFLOW", available_seconds=available_seconds,
                                     previous=previous, following=following, readings=readings)
@@ -432,7 +443,7 @@ def evidence_grounded_compact(block, call, *, available_seconds, previous, follo
 
 def evidence_grounded_repair(block, call, *, issue, available_seconds, previous, following, readings,
                               rejected=(), synthesis_text=None, known_entities=(), audio_recheck=None,
-                              timing_evidence=None):
+                              timing_evidence=None, strategy=None, acoustics=None, source_labels=()):
     if block.get("manual_text"):
         return None
     row = dict(id=block["id"], source=block.get("verified_source_text") or block["source_text"],
@@ -449,18 +460,29 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
                    **({"rejected": list(rejected)} if rejected else {}),
                    **({"local_audio_recheck": audio_recheck} if audio_recheck else {}),
                    **({"measured_timing": timing_evidence} if timing_evidence else {}),
+                   **({"recovery_strategy": strategy} if strategy else {}),
+                   **({"acoustic_evidence": acoustics} if acoustics else {}),
+                   **({"source_frame_labels": list(source_labels)} if source_labels else {}),
                    **({"synthesis_text": synthesis_text} if synthesis_text else {}))
     for entity in known_entities:
         candidate = phonetic_candidate(row, entity.get("canonical_name"), entity.get("spoken_form"),
                                        entity.get("display_form"))
-        if candidate and candidate["tts_text"] not in rejected and issue != "TIMING_OVERFLOW":
+        if (candidate and candidate["tts_text"] not in rejected
+                and issue != "TIMING_OVERFLOW" and strategy in (None, "pronunciation")):
             return candidate
-    proposals = unique_lines(call("evidence-grounded-dub-repair", [row], context,
-                                  EvidenceRepairBatch).lines, {row["id"]})
+    schema = StudioRecoveryBatch if strategy else EvidenceRepairBatch
+    proposals = unique_lines(call("evidence-grounded-dub-repair", [row], context, schema).lines, {row["id"]})
     item = proposals.get(row["id"])
+    if strategy and item and item.repair_type in {"KEEP_EXISTING_AUDIO", "VERIFY_WITH_ALIGNMENT",
+                                                "RECHECK_WITH_ALTERNATIVE_ASR", "REBUILD_CAPTION_ALIGNMENT"}:
+        return dict(local_action=item.repair_type, explanation=item.explanation)
     allowed = {"COMPACT_DELIVERY"} if issue == "TIMING_OVERFLOW" else {
         "RESOLVE_ENTITY", "CORRECT_PRONUNCIATION", "REPHRASE_WITH_SAME_MEANING", "REPAIR_TRANSLATION"}
     if not item or item.repair_type not in allowed:
+        return None
+    if strategy in {"rephrase", "spoken_name_rephrase"} and item.repair_type in {"CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
+        return None
+    if strategy == "pronunciation" and item.repair_type not in {"CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
         return None
     if item.repair_type == "CORRECT_PRONUNCIATION" or (
             item.repair_type == "RESOLVE_ENTITY" and item.canonical_name and item.spoken_form):
@@ -476,6 +498,8 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
     if not usable_text(item.text):
         return None
     revised = item.text.strip()
+    if strategy == "spoken_name_rephrase" and re.search(r"[A-Za-z]", revised):
+        return None
     if (tokens(revised) == tokens(row["russian"]) or revised in rejected
             or issue == "TIMING_OVERFLOW" and len(revised) >= len(row["russian"])):
         return None

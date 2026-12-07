@@ -149,6 +149,16 @@ def committed_take(checkpoint):
                  if event.get("stage") == "VERIFY" and event.get("wav") in committed and event.get("sha256")), None)
 
 
+def recovery_strategies(*, timing, alignment, has_entity, dispatches, limit):
+    if dispatches >= limit:
+        return ()
+    if timing:
+        return ("compact",)
+    if alignment:
+        return ()
+    return ("pronunciation", "rephrase", "spoken_name_rephrase") if has_entity else ("rephrase",)
+
+
 def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None):
     """Try the original and saved alternate before one distinct repair input."""
     from .twitch_editor import DubVerificationError

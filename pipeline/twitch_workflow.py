@@ -1812,7 +1812,8 @@ class Job:
                             raise
                         compact = error.timing_status == dub_timing.TIMING_REVIEW
                         repair_flag = "compact_dub_repaired" if compact else "pronunciation_dub_repaired"
-                        if (not studio and repair_block.get(repair_flag)) or (not compact and not error.recognized):
+                        if (not studio and repair_block.get(repair_flag)) or (
+                                not compact and not error.recognized and not (studio and error.silent)):
                             raise
                         if repair_trace is None:
                             repair_trace = SelectionTrace(self.folder, fingerprint, data["source_info"]["duration"],
@@ -1841,17 +1842,65 @@ class Job:
                                               if row["source_sha256"] == fingerprint
                                               and row["verification_status"] == "verified"]
                             spent = len(journal.get("revisions", [])) + bool(journal.get("pronunciation_attempt"))
-                            if spent >= limit or len(rejected) >= limit:
+                            if not error.acoustic_evidence and (spent >= limit or len(rejected) >= limit):
                                 record("TERMINAL_FAILURE", reason="recovery_limit", cause=decision.cause)
                                 raise
-                            candidate = coverage.evidence_grounded_repair(
-                                repair_block, request, issue=decision.cause, available_seconds=available_end-turn["start"],
-                                previous=delivery[i-1]["english"] if i else "",
-                                following=delivery[i+1]["english"] if i+1 < len(delivery) else "",
-                                readings=error.readings, rejected=rejected, synthesis_text=error.synthesis_text,
-                                known_entities=known_entities, audio_recheck=error.audio_recheck,
-                                timing_evidence=error.timing_evidence)
-                            candidates = (candidate,)
+                            def propose(strategy=None, acoustics=None):
+                                frame_evidence = editor.read_json(self.folder / "source-frame-labels-v1.json") or {}
+                                source_labels = [item for item in frame_evidence.get("labels", [])
+                                                 if clip["start"] <= item["source_video_s"] <= clip["end"]]
+                                if frame_evidence.get("source_sha256") != fingerprint:
+                                    source_labels = []
+                                return coverage.evidence_grounded_repair(
+                                    repair_block, request, issue=decision.cause, available_seconds=available_end-turn["start"],
+                                    previous=delivery[i-1]["english"] if i else "",
+                                    following=delivery[i+1]["english"] if i+1 < len(delivery) else "",
+                                    readings=error.readings, rejected=rejected, synthesis_text=error.synthesis_text,
+                                    known_entities=known_entities, audio_recheck=error.audio_recheck,
+                                    timing_evidence=error.timing_evidence, strategy=strategy, acoustics=acoustics,
+                                    source_labels=source_labels if strategy == "spoken_name_rephrase" else [])
+
+                            def plan():
+                                acoustic = error.acoustic_evidence
+                                if not acoustic:
+                                    yield propose()
+                                    return
+                                diagnostics = {k: acoustic.get(k) for k in (
+                                    "method", "free_reading", "independent_reading", "score", "similarity")}
+                                words = acoustic.get("words", [])
+                                diagnostics["disputed_words"] = [words[index] for index in acoustic.get("unsupported", [])]
+                                has_entity = bool(re.search(r"\b[A-Za-z]{2,}", turn["russian"]) or re.search(
+                                    r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", repair_block["source_text"]))
+                                strategy_limit = min(4, limit + 2)
+                                self.progress("Проверяем озвучку и исправляем проблемные реплики",
+                                              *(data.get("prepare_progress") or [0, 1]))
+                                strategies = dub_recovery.recovery_strategies(
+                                    timing=compact, alignment=error.alignment, has_entity=has_entity,
+                                    dispatches=spent, limit=strategy_limit)
+                                plans = journal.setdefault("strategies", {})
+                                journal["job_id"] = self.id
+                                journal["clip_id"] = clip["id"]
+                                journal["block_id"] = repair_block["id"]
+                                journal["source_fingerprint"] = editor.stable_id(repair_block["source_text"])
+                                journal["translation_fingerprint"] = editor.stable_id(repair_block["adapted_text"])
+                                journal["remaining_strategies"] = list(strategies)
+                                journal["evidence"] = diagnostics
+                                for index, strategy in enumerate(strategies):
+                                    if len(journal.get("revisions", [])) + bool(journal.get("pronunciation_attempt")) >= strategy_limit:
+                                        break
+                                    journal["next_action"] = strategy
+                                    journal["remaining_strategies"] = list(strategies[index+1:])
+                                    record("PLAN", strategy=strategy)
+                                    if strategy not in plans:
+                                        candidate = propose(strategy, diagnostics)
+                                        plans[strategy] = candidate
+                                        record("STRATEGY_RESULT", strategy=strategy, proposed=bool(candidate))
+                                    yield plans[strategy]
+                                journal["next_action"] = None
+                                journal["remaining_strategies"] = []
+                                record("TERMINAL_FAILURE", reason="strategies_exhausted", cause=decision.cause)
+
+                            candidates = plan()
                         elif compact:
                             candidates = (coverage.compact_dub(repair_block, request,
                                           available_seconds=available_end-turn["start"]),)
@@ -1859,9 +1908,18 @@ class Job:
                             candidates = coverage.pronunciation_candidates(repair_block, request, error.recognized)
                         failure = error
                         phonetic = None
+                        kept_audio = False
                         for candidate in candidates:
                             if not candidate:
                                 continue
+                            if isinstance(candidate, dict) and candidate.get("local_action"):
+                                record("RECHECK", action=candidate["local_action"], reason=candidate["explanation"])
+                                try:
+                                    path, spoken, captions = synthesize_turn(turn, cache_only=True, recheck_audio=True)
+                                except (dub_recovery.CachedTakeUnavailable, editor.DubVerificationError):
+                                    continue
+                                kept_audio = True
+                                break
                             phonetic = candidate if isinstance(candidate, dict) else None
                             text = turn["russian"] if phonetic else candidate
                             revised = dict(turn, russian=text)
@@ -1902,24 +1960,29 @@ class Job:
                             break
                         else:
                             raise failure
-                        if phonetic:
+                        if not kept_audio and phonetic:
                             canonical = phonetic["canonical_name"].casefold()
                             dictionary[canonical] = dict(
                                 phonetic, source_sha256=fingerprint, verification_status="verified",
                                 wav_sha256=source_hash(path), asr=spoken.get("tts_recovery_evidence"))
                             editor.write_json(dictionary_file, dictionary)
-                        elif block:
+                        elif not kept_audio and block:
                             turn["russian"] = text
                             block.update(previous_adaptation=block["adapted_text"], adapted_text=text)
                             block[repair_flag] = True
                             self.update(clips=clips)
-                        else:
+                        elif not kept_audio:
                             spoken["delivery_repair"] = dict(original=turn["russian"], full=repair_block["translated_text"],
                                                              method=repair_flag)
+                        if studio:
+                            journal["next_action"] = None
+                            journal["remaining_strategies"] = []
+                            journal["accepted_artifact"] = dict(file=path.name, sha256=source_hash(path))
                 except RiverAnalysisStop:
                     raise
                 except editor.DubVerificationError as error:
-                    record("VERIFY", result="blocked", readings=error.readings, reason=str(error))
+                    record("VERIFY", result="blocked", readings=error.readings, reason=str(error),
+                           acoustic_evidence=error.acoustic_evidence, word_evidence=error.word_evidence)
                     if turn.get("semantic_ids"):
                         clip["delivery_issue"] = dict(semantic_ids=turn["semantic_ids"],
                             clip_relative_s=turn["start"], reason=str(error), recognized=error.recognized,
@@ -1997,6 +2060,52 @@ class Job:
                                        for item in clip["tts_issues"])
                     raise media.EditError(f"«{clip['title']}»: {issues}.")
                 raise media.EditError(f"«{clip['title']}»: проверьте реплики дубляжа ({len(clip['tts_issues'])}).")
+            if studio and dub_timing.covers_delivery(resolved, turns):
+                for index, rate in dub_timing.plan_tail_stretch(
+                        source_speech, resolved, clip["start"], duration_source, split):
+                    spoken = resolved[index]
+                    part = parts[index]
+                    key = editor.stable_id([source_hash(part["path"]), rate, spoken["start"], spoken["russian"],
+                                            spoken["output_slot_start"], captions_enabled, "source-tail-atempo-v1"])
+                    stretched = work / f"retimed-{key}.wav"
+                    temporary = stretched.with_suffix(".partial.wav")
+                    if not stretched.is_file():
+                        media.ffmpeg("-i", str(part["path"]), "-af", f"apad=pad_dur=0.045,atempo={rate:.8f}",
+                                     "-ar", str(editor.RATE), "-ac", "1", "-c:a", "pcm_s16le", str(temporary))
+                        try:
+                            duration = dub_timing.trim_digital_silence(temporary)
+                            if not duration or duration > spoken["tts_seconds"]/rate + .04:
+                                continue
+                            heard, _, _ = editor.verified_dub_words(
+                                temporary, dict(spoken), duration, speech, captions_enabled)
+                            last = heard[-1]["words"][-1]["end"]
+                            shift = spoken["output_slot_start"] - spoken["start"]
+                            proof = [word for row in heard for word in row["words"]]
+                            updated = dict(spoken, end=spoken["start"]+duration, tts_seconds=duration,
+                                           heard_words=proof, tail_stretch_rate=rate,
+                                           output_speech_start=spoken["output_slot_start"]+proof[0]["start"],
+                                           output_speech_end=spoken["output_slot_start"]+last,
+                                           output_audio_end=spoken["output_slot_start"]+duration)
+                            recued = editor.captions_for_turn(updated, heard, duration, build=captions_enabled)
+                            updated["output_captions"] = [dict(c, start=c["start"]+shift, end=c["end"]+shift)
+                                                          for c in recued]
+                            new = [*resolved[:index], updated, *resolved[index+1:]]
+                            if len(dub_timing.uncovered_speech(source_speech, new)) >= len(
+                                    dub_timing.uncovered_speech(source_speech, resolved)):
+                                continue
+                            temporary.replace(stretched)
+                            editor.write_json(stretched.with_suffix(".json"), updated)
+                        except editor.DubVerificationError:
+                            continue
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                    updated = editor.read_json(stretched.with_suffix(".json"))
+                    if updated and updated["start"] == part["start"]:
+                        parts[index] = dict(part, path=stretched, end=updated["end"])
+                        resolved[index] = updated
+                cues = [dict(c, start=c["start"]-shift, end=c["end"]-shift)
+                        for t in resolved for c in t.get("output_captions", [])
+                        for shift in (t["output_slot_start"]-t["start"],)]
             voice = work / "voice.wav" if parts else None
             if voice and data.get("repair_delivery"):
                 track = editor.stable_id([(p["start"], p["end"], p["path"].name) for p in parts])
