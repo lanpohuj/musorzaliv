@@ -199,7 +199,7 @@ def run(job):
     scope = active_budget.set(Budget(job.folder, state.get("budget_usd") if focus is None
                                     else state.get("prepare_budget_limit")))
     blocked = None
-    local_pending = state.get("river_uncertain") if state.get("reuse_translations_only") else None
+    local_pending = state.get("river_uncertain")
     try:
         if state.get("batch_editorial_titles") and focus is not None and state["auto_stage"] == "script":
             from . import twitch_editor as editor
@@ -309,8 +309,9 @@ def run(job):
                        auto_issues=issues, progress=None, prepare_focus_ids=None, auto_retry_clip=None,
                        export_focus_ids=None, error=f"Требуют внимания: {len(issues)}" if issues else None)
             return
-        if local_pending is not None:
-            blocked = RiverUncertain(local_pending, local_pending.get("error_type"))
+        pending = job.read().get("river_uncertain")
+        if pending and blocked is None:
+            blocked = RiverUncertain(pending, pending.get("error_type"))
         if isinstance(blocked, RiverUncertain) and state.get("studio_finalize") and local_pending is None:
             # A dispatch can remain unresolved while other clips finish using
             # existing translations and takes. Keep the confirmation intact.

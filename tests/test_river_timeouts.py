@@ -92,6 +92,34 @@ class RiverTimeoutTests(unittest.TestCase):
                             model.query("fixture", editor.Scan)
                 self.assertEqual(len(requests), expected_requests)
 
+    def test_pending_repair_blocks_same_operation_after_evidence_changes_only(self):
+        from pipeline.river_analysis_state import RiverUncertain
+
+        calls = []
+
+        def reply(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx.Response(429, headers={"x-river-request-id": "pending-repair"})
+            return self.response()
+
+        with TemporaryDirectory() as temp:
+            manager = Jobs(Path(temp) / "jobs", Path(temp) / "out")
+            self.addCleanup(manager.close)
+            job = manager.create("", "Fixture")
+            model = self.editor(reply)
+            with patch.object(editor, "analysis_config", return_value=("River", river.RIVER_MODEL, True)):
+                trace = SelectionTrace(job.folder, "fixture", 10, "studio")
+                for evidence in ("old", "new"):
+                    job = manager.get(job.id)
+                    with self.assertRaises(RiverUncertain):
+                        job._cloud_cache(["repair", evidence], editor.Scan, lambda: model.query("one", editor.Scan),
+                                         trace=trace, request_scope="block-one")
+                job._cloud_cache(["repair", "different"], editor.Scan, lambda: model.query("two", editor.Scan),
+                                 trace=trace, request_scope="block-two")
+                self.assertEqual(job.river_state.latest_uncommitted()["request_id"], "pending-repair")
+                self.assertEqual(len(calls), 2)
+
     def test_real_http_slow_timeout_and_confirmed_studio_resume(self):
         from dataclasses import asdict
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

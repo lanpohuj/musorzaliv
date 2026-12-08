@@ -478,7 +478,7 @@ class DialoguePlacementTests(unittest.TestCase):
 
 
 class AutomaticBudgetPauseTests(unittest.TestCase):
-    def test_assemble_without_pending_token_runs_only_local_checkpoints(self):
+    def test_assemble_without_pending_token_allows_independent_recovery(self):
         from unittest.mock import patch
         from pipeline.twitch_workflow import Job, Jobs
 
@@ -494,7 +494,7 @@ class AutomaticBudgetPauseTests(unittest.TestCase):
                        auto_issues=[dict(id="clip", reason="outdated"), dict(id="partial", reason="two lines")])
 
             def preview(worker):
-                self.assertTrue(worker.read()["reuse_translations_only"])
+                self.assertFalse(worker.read().get("reuse_translations_only"))
                 self.assertEqual(worker.read()["river_uncertain"], pending)
                 clips = worker.read()["clips"]
                 clips[1]["manual_error"] = "one line"

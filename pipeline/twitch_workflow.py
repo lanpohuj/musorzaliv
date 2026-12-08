@@ -153,7 +153,7 @@ class Job:
             model.job_id = self.id
         return model
 
-    def _cloud_cache(self, key: list, result_type, create, *, trace=None) -> tuple:
+    def _cloud_cache(self, key: list, result_type, create, *, trace=None, request_scope=None) -> tuple:
         provider, model, _ = editor.analysis_config()
         cache_id = editor.stable_id([editor.EDITOR_VERSION, (provider, model), key])
         path = self.folder / f"ai-{cache_id}.json"
@@ -187,7 +187,7 @@ class Job:
         if self.read().get("reuse_translations_only"):
             raise media.EditError("Проверенный перевод этой реплики не найден в сохранённых данных.")
         if paid_analysis:
-            self.river_state.check(cache_id, self.read().get("river_retry_confirmation"))
+            self.river_state.check(cache_id, self.read().get("river_retry_confirmation"), request_scope)
         if trace is None:
             result, usage = create()
         else:
@@ -204,7 +204,8 @@ class Job:
                     metrics["estimated_usd"] = round(river_cost(metrics), 8)
                 if paid_analysis:
                     if stage == "ai_dispatch":
-                        self.river_state.event(cache_id, stage, decision, dict(details, operation=operation), metrics)
+                        self.river_state.event(cache_id, stage, decision,
+                                               dict(details, operation=operation, request_scope=request_scope), metrics)
                         dispatched = True
                         responded = False
                     elif stage == "ai_attempt" and dispatched:
@@ -1853,9 +1854,12 @@ class Job:
                             key = "evidence-grounded-dub-v2" if studio else "compact-dub-v1" if compact else (
                                 "rephrase-dub-v5" if stage == "rephrase-dub" else "pronunciation-dub-v5")
                             try:
+                                scope = editor.stable_id([stage, [(row["id"], row.get("source")) for row in rows],
+                                                          ([(row["id"], row.get("russian")) for row in rows]
+                                                           if stage.startswith("audit-") else context.get("recovery_strategy"))])
                                 return self._cloud_cache([key, stage, rows, context], schema,
                                     lambda: get_model().translation_stage(stage, rows, context, schema),
-                                    trace=repair_trace)[0]
+                                    trace=repair_trace, request_scope=scope)[0]
                             except dub_recovery.RepairProviderDeferred:
                                 record("WAIT", diagnosis="PROVIDER_FAILURE", next_action=stage)
                                 raise error from None
@@ -1925,7 +1929,13 @@ class Job:
                                     journal["remaining_strategies"] = list(strategies[index+1:])
                                     record("PLAN", strategy=strategy)
                                     if strategy not in plans:
-                                        candidate = propose(strategy, diagnostics)
+                                        try:
+                                            candidate = propose(strategy, diagnostics)
+                                        except RiverUncertain as pending_error:
+                                            if not self.read().get("river_uncertain"):
+                                                self.update(river_uncertain=pending_error.pending)
+                                            record("WAIT", diagnosis="RIVER_REQUEST_UNCERTAIN", strategy=strategy)
+                                            continue
                                         plans[strategy] = candidate
                                         record("STRATEGY_RESULT", strategy=strategy, proposed=bool(candidate))
                                     yield plans[strategy]
@@ -2951,7 +2961,11 @@ class Jobs:
                 if pending and pending["token"] != river_confirmation:
                     if action != "assemble" or river_confirmation is not None:
                         raise RiverUncertain(pending)
-                    changes = {**(changes or {}), "auto_stage": "preview", "reuse_translations_only": True,
+                    requested = (changes or {}).get("prepare_focus_ids")
+                    ready = all(c.get("scripted") or not state.get("dubbing") for c in state["clips"]
+                                if c["selected"] and (requested is None or c["id"] in requested))
+                    changes = {**(changes or {}), **({"auto_stage": "preview"} if ready else {}),
+                               "reuse_translations_only": False,
                                "river_resume_stage": state.get("auto_stage"),
                                "river_retry_confirmation": None, "river_uncertain": pending}
                 else:

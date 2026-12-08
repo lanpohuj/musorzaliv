@@ -58,10 +58,14 @@ class RiverAnalysisState:
             return next((pending[key] for key in reversed(pending)
                          if not (self.path.parent / f"ai-{key}.json").is_file()), None)
 
-    def check(self, cache_id, confirmed):
-        pending = self.pending(cache_id)
-        if pending and confirmed != pending["token"]:
-            raise RiverUncertain(pending, pending.get("error_type"))
+    def check(self, cache_id, confirmed, request_scope=None):
+        with self.lock:
+            pending = self._read()["pending"]
+        for key, row in pending.items():
+            if key == cache_id and confirmed == row["token"]:
+                continue
+            if key == cache_id or (request_scope and row.get("request_scope") == request_scope):
+                raise RiverUncertain(row, row.get("error_type"))
 
     def event(self, cache_id, stage, decision, details, metrics):
         if stage not in {"ai_dispatch", "ai_attempt"}:
@@ -80,6 +84,8 @@ class RiverAnalysisState:
                 window = [details["window_start"], details["window_end"]] if "window_start" in details else None
                 pending[cache_id] = dict(token=uuid4().hex, window=window, operation=details["operation"],
                                          projected_usd=amount)
+                if details.get("request_scope"):
+                    pending[cache_id]["request_scope"] = details["request_scope"]
             elif cache_id in pending:
                 if metrics.get("safe_rejection"):
                     state["spent"] -= pending.pop(cache_id)["projected_usd"]
