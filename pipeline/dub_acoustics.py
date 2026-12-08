@@ -11,7 +11,8 @@ import re
 
 import numpy as np
 
-from .speech_integrity import source_hash, spoken_number_text, tokens
+from .speech_integrity import (RUSSIAN_CARDINAL_TOKENS, THOUSAND_FORMS, source_hash,
+                               spoken_number_text, tokens)
 
 VERSION = "wav2vec2-ru-ctc-v2"
 MODEL_DIR = Path(__file__).resolve().parent.parent / ".local-data" / "dub-ctc"
@@ -22,13 +23,34 @@ ASSET_HASHES = {
     "gigaam/tokens.txt": "142de7570b3de5b3035ce111a89c228e80e6085273731d944093ddf24fa539cd",
 }
 DIGITS = "ноль один два три четыре пять шесть семь восемь девять десять".split()
+NUMBER_WORDS = {**{str(value): word for value, word in enumerate(DIGITS)},
+                **{value: word for word, value in reversed(list(RUSSIAN_CARDINAL_TOKENS.items()))
+                   if 10 < int(value) < 101}}
+UNIT_WORDS = {
+    "доллар": "доллар доллара долларов", "евро": "евро", "рубль": "рубль рубля рублей",
+    "метр": "метр метра метров", "километр": "километр километра километров",
+    "секунда": "секунда секунды секунд", "минута": "минута минуты минут",
+    "процент": "процент процента процентов",
+}
+CRITICAL_FORMS = {**RUSSIAN_CARDINAL_TOKENS,
+                  **{word: unit for unit, forms in UNIT_WORDS.items() for word in forms.split()},
+                  **dict.fromkeys(THOUSAND_FORMS, "1000"),
+                  **{word: word for word in ("не", "ни", "без", "нет", "нельзя", "минус")}}
+
+
+def spoken_number(word):
+    if word in NUMBER_WORDS:
+        return NUMBER_WORDS[word]
+    if word.isascii() and word.isdecimal() and 20 < int(word) < 100:
+        number = int(word)
+        return f"{NUMBER_WORDS[str(number//10*10)]} {DIGITS[number%10]}"
+    return word
 
 
 def reference(text):
     text = re.sub(r"(?<!\w)(\d{1,2})\s*[xх×]\s*(\d{1,2})(?!\w)", r"\1 на \2", text, flags=re.I)
     words = tokens(spoken_number_text(text))
-    return " ".join(DIGITS[int(word)] if word.isascii() and word.isdecimal() and int(word) < len(DIGITS)
-                    else word for word in words)
+    return " ".join(map(spoken_number, words))
 
 
 def reference_variants(display, expected, source):
@@ -58,7 +80,20 @@ def entity_readings(readings, phonetic, target):
     for variant in reference_variants(spoken, spoken, canonical):
         if f" {reference(variant)} " in f" {reference(target)} ":
             pattern = rf"(?<!\w){re.escape(canonical)}(?!\w)"
-            return [re.sub(pattern, lambda _: variant, reading, flags=re.I) for reading in readings]
+            written = canonical.split()
+            audible = variant.split()
+            result = []
+            for reading in readings:
+                substituted, count = re.subn(pattern, lambda _: variant, reading, flags=re.I)
+                if not count and len(written) == len(audible) and len(written) > 1:
+                    # Some engines render a name as CamelCase or attach a
+                    # Latin suffix to an acronym. Only corroborate the exact
+                    # trailing component. CTC still measures the other words.
+                    separated = re.sub(r"(?<=[A-Za-z])(?=[A-Z][a-z])", " ", reading)
+                    suffix = rf"(?<=[A-Za-z]\s){re.escape(written[-1])}(?!\w)"
+                    substituted = re.sub(suffix, lambda _: audible[-1], separated, flags=re.I)
+                result.append(substituted)
+            return result
     return readings
 
 
@@ -143,19 +178,18 @@ def assess(logits, vocab, text, duration, *, independent_readings=()):
                           end=round(min(duration,(spans[-1][1]+1)*seconds_per_frame), 5),
                           margins=[round(x, 3) for x in margins]))
     common = agreed_words(text, independent_readings)
-    critical = set(DIGITS) | {"не", "ни", "без", "нет", "нельзя", "минус", "процентов"}
     def supported(i, word):
         margins = word["margins"]
         typical = sum(value >= -2.5 for value in margins)
         if typical == len(margins):
             return True
-        return (i in common and word["word"] not in critical and min(margins) >= -13.
+        return (i in common and word["word"] not in CRITICAL_FORMS and min(margins) >= -13.
                 and typical >= max(1, len(margins)*2/3))
     unsupported = [i for i, word in enumerate(words) if not supported(i, word)]
     # A free CTC read containing additional critical terms is counter-evidence,
     # even if the supplied reference can be aligned to a subset of the signal.
-    expected_critical = [word for word in text.split() if word in critical]
-    free_critical = [word for word in reference(greedy).split() if word in critical]
+    expected_critical = [CRITICAL_FORMS[word] for word in text.split() if word in CRITICAL_FORMS]
+    free_critical = [CRITICAL_FORMS[word] for word in reference(greedy).split() if word in CRITICAL_FORMS]
     similarity = SequenceMatcher(a="".join(text.split()), b="".join(reference(greedy).split()),
                                  autojunk=False).ratio()
     verified = bool(words) and not unsupported and free_critical == expected_critical and similarity >= .87

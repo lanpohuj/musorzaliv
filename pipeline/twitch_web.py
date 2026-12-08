@@ -1146,7 +1146,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
                     batch_editorial_titles=not state.get("manual_mode") or state.get("dubbing",True),
                     translation_focus=None, preview_focus=None,
-                    reuse_translations_only=False,
+                    reuse_translations_only=False, river_deferred=None,
                     voices=(state.get("voices") or manager.reusable_voices(state)) if state.get("dubbing") else state.get("voices"),
                     **layer_changes,
                 ))

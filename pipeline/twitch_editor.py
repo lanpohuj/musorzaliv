@@ -883,7 +883,25 @@ class EditingModel:
                 "content word, instead of after its current introductory phrase or at the final boundary. Keep "
                 "exactly the stated relationships, qualifying facts and emphasis, including friendship if present. "
                 "Use the exact written source name in text and give both canonical_name and spoken_form. "
+                "For clear_name_delivery, a previous reordered version still produced an ambiguous name. "
+                "Use a different word order and a context-appropriate ordinary Russian phonetic rendering "
+                "that differs from previously rejected readings. Put a natural pause next to the disputed "
+                "name and use a voiced lead-in so its initial consonant is not exposed at the start of the audio. "
+                "Preserve the name's full identity and every surrounding fact. Provide canonical_name and spoken_form. "
+                "For phonetic_component, keep text exactly equal to the current Russian display text. "
+                "Give a CORRECT_PRONUNCIATION for the whole source-attested name with a new Cyrillic spoken_form. "
+                "Focus on the disputed component's English phonemes. Preserve consonant clusters and do not "
+                "add syllables for silent English letters. Reuse clear components of the name and change only "
+                "the ambiguous component. Never offer an earlier rejected full synthesis text. "
                 "Preserve all source meaning. Use INSUFFICIENT_EVIDENCE when a safe edit cannot be supported."),
+            "audit-source-name-semantics-v2": (
+                "Audit the English and Russian written meaning only. <ENTITY> stands for the same exact name "
+                "in both texts. Score semantic equivalence, including "
+                "the identity, relationships, qualifying facts, numbers, negations and conditions. Do not "
+                "infer how any words were pronounced. Acoustic verification is a separate step. "
+                "Return one item in lines per input row. Copy its exact id. For each item fill status "
+                "with equivalent, wording_only, changed or uncertain, and include source_quote and reason. "
+                "An equivalent item may use an empty source_quote. Never return an empty lines list."),
             "compact-dub": "Offer one clearly shorter, natural spoken Russian version. Preserve every source claim, "
                            "negation, name, number, gaming term and joke. Return the original if there is no safe shortening.",
             "semantic-repair": "Repair the single block, retaining its whole meaning. Check the reported issue against "
@@ -1583,7 +1601,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     if assemble_dub_verification.get():
         from . import dub_acoustics
         from .dub_recovery import ENTITY_READING_VERSION
-        proof_version = "phonetic-proof-v3" if turn.get("phonetic_repair") else "dub-proof-v2"
+        proof_version = "phonetic-proof-v4" if turn.get("phonetic_repair") else "dub-proof-v3"
         failure_key = [ENTITY_READING_VERSION, proof_version, verified_english,
                        str(dub_verifier_path() or cached_dub_verifier() or "")]
         acoustic_model = dub_acoustics.provenance()

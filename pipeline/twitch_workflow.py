@@ -1410,6 +1410,17 @@ class Job:
                     raise
                 except BudgetExceeded as error:
                     budget_stop = error
+                except (RiverUncertain, RiverUnavailable) as error:
+                    if not data.get("studio_finalize"):
+                        self.update(clips=clips)
+                        raise
+                    failures.append(clip["title"])
+                    clip["manual_error"] = str(error)
+                    if isinstance(error, RiverUncertain):
+                        if not self.read().get("river_uncertain"):
+                            self.update(river_uncertain=error.pending)
+                    else:
+                        self.update(river_deferred=str(error))
                 except RiverAnalysisStop:
                     self.update(clips=clips)
                     raise
@@ -1855,7 +1866,8 @@ class Job:
                             key = "evidence-grounded-dub-v2" if studio else "compact-dub-v1" if compact else (
                                 "rephrase-dub-v5" if stage == "rephrase-dub" else "pronunciation-dub-v5")
                             try:
-                                scope = editor.stable_id([stage, [(row["id"], row.get("source")) for row in rows],
+                                operation = stage.removesuffix("-v2") if stage == "audit-source-name-semantics-v2" else stage
+                                scope = editor.stable_id([operation, [(row["id"], row.get("source")) for row in rows],
                                                           ([(row["id"], row.get("russian")) for row in rows]
                                                            if stage.startswith("audit-") else context.get("recovery_strategy"))])
                                 return self._cloud_cache([key, stage, rows, context], schema,
@@ -1931,6 +1943,8 @@ class Job:
                                 strategies = dub_recovery.recovery_strategies(
                                     timing=compact, alignment=error.alignment, has_entity=has_entity,
                                     dispatches=0, limit=strategy_limit)
+                                if source_labels and diagnostics["disputed_words"] and turn.get("phonetic_repair"):
+                                    strategies = (*strategies, "phonetic_component")
                                 evidence_id = editor.stable_id([
                                     repair_block["id"], verified_english or repair_block["source_text"],
                                     repair_block["adapted_text"], error.synthesis_text, error.wav_sha256,
@@ -1945,13 +1959,18 @@ class Job:
                                 journal["translation_fingerprint"] = editor.stable_id(repair_block["adapted_text"])
                                 journal["remaining_strategies"] = list(strategies)
                                 journal["evidence"] = diagnostics
+                                deferred = []
                                 for index, strategy in enumerate(strategies):
+                                    component_check = strategy == "phonetic_component"
                                     limit_reached = (len(journal.get("revisions", []))
-                                                     + bool(journal.get("pronunciation_attempt")) >= strategy_limit)
+                                                     + bool(journal.get("pronunciation_attempt"))
+                                                     >= strategy_limit + component_check)
                                     journal["next_action"] = strategy
                                     journal["remaining_strategies"] = list(strategies[index+1:])
                                     record("PLAN", strategy=strategy)
-                                    if strategy not in plans:
+                                    plan_key = f"{strategy}:semantic-v4" if strategy in {
+                                        "name_boundary", "clear_name_delivery"} else strategy
+                                    if plan_key not in plans:
                                         if limit_reached:
                                             continue
                                         try:
@@ -1960,17 +1979,25 @@ class Job:
                                             if not self.read().get("river_uncertain"):
                                                 self.update(river_uncertain=pending_error.pending)
                                             record("WAIT", diagnosis="RIVER_REQUEST_UNCERTAIN", strategy=strategy)
+                                            deferred.append(strategy)
                                             continue
                                         except RiverUnavailable as unavailable:
                                             self.update(river_deferred=str(unavailable))
                                             record("WAIT", diagnosis="RIVER_UNAVAILABLE", strategy=strategy)
+                                            deferred.append(strategy)
                                             continue
-                                        plans[strategy] = {"candidate": candidate, "rejected_at_plan": list(rejected)}
+                                        plans[plan_key] = {"candidate": candidate, "rejected_at_plan": list(rejected)}
                                         record("STRATEGY_RESULT", strategy=strategy, proposed=bool(candidate))
-                                    yield plans[strategy]["candidate"], False
-                                journal["next_action"] = None
-                                journal["remaining_strategies"] = []
-                                record("TERMINAL_FAILURE", reason="strategies_exhausted", cause=decision.cause)
+                                    candidate = plans[plan_key]["candidate"]
+                                    if component_check and candidate and not candidate.get("local_action"):
+                                        candidate = dict(candidate, component_check=True)
+                                    yield candidate, False
+                                journal["next_action"] = deferred[0] if deferred else None
+                                journal["remaining_strategies"] = deferred
+                                if deferred:
+                                    record("WAIT", reason="provider_deferred", strategies=deferred)
+                                else:
+                                    record("TERMINAL_FAILURE", reason="strategies_exhausted", cause=decision.cause)
 
                             candidates = plan()
                         elif compact:
@@ -2002,6 +2029,10 @@ class Job:
                                 kept_audio = True
                                 break
                             phonetic = candidate if isinstance(candidate, dict) else None
+                            component_check = False
+                            if phonetic and phonetic.get("component_check"):
+                                phonetic = dict(phonetic)
+                                component_check = phonetic.pop("component_check")
                             text = phonetic["display_text"] if phonetic else candidate
                             revised = dict(turn, russian=text)
                             if cached_only:
@@ -2030,7 +2061,8 @@ class Job:
                                 attempts = journal.setdefault("revisions", [])
                                 tts_text = phonetic["tts_text"] if phonetic else text
                                 revision = editor.stable_id([tts_text, data["voices"][role], fish.model])
-                                if revision in attempts or len(attempts) + bool(journal.get("pronunciation_attempt")) >= 4:
+                                if (revision in attempts
+                                        or len(attempts) + bool(journal.get("pronunciation_attempt")) >= 4 + component_check):
                                     try:
                                         path, spoken, captions = synthesize_turn(
                                             revised, cache_only=True, pronunciation_text=tts_text if phonetic else None)
@@ -2167,12 +2199,12 @@ class Job:
                     raise media.EditError(f"«{clip['title']}»: {issues}.")
                 raise media.EditError(f"«{clip['title']}»: проверьте реплики дубляжа ({len(clip['tts_issues'])}).")
             if studio and dub_timing.covers_delivery(resolved, turns):
-                for index, rate in dub_timing.plan_tail_stretch(
+                for index, rate, delay in dub_timing.plan_tail_stretch(
                         source_speech, resolved, clip["start"], duration_source, split):
                     spoken = resolved[index]
                     part = parts[index]
                     key = editor.stable_id([source_hash(part["path"]), rate, spoken["start"], spoken["russian"],
-                                            spoken["output_slot_start"], captions_enabled, "source-tail-atempo-v1"])
+                                            spoken["output_slot_start"], captions_enabled, delay, "source-tail-atempo-v2"])
                     stretched = work / f"retimed-{key}.wav"
                     temporary = stretched.with_suffix(".partial.wav")
                     if not stretched.is_file():
@@ -2187,11 +2219,14 @@ class Job:
                             last = heard[-1]["words"][-1]["end"]
                             shift = spoken["output_slot_start"] - spoken["start"]
                             proof = [word for row in heard for word in row["words"]]
-                            updated = dict(spoken, end=spoken["start"]+duration, tts_seconds=duration,
-                                           heard_words=proof, tail_stretch_rate=rate,
-                                           output_speech_start=spoken["output_slot_start"]+proof[0]["start"],
-                                           output_speech_end=spoken["output_slot_start"]+last,
-                                           output_audio_end=spoken["output_slot_start"]+duration)
+                            start = spoken["start"]+delay
+                            output_start = spoken["output_slot_start"]+delay
+                            updated = dict(spoken, start=start, end=start+duration, tts_seconds=duration,
+                                           heard_words=proof, tail_stretch_rate=rate, tail_delay_s=delay,
+                                           output_slot_start=output_start,
+                                           output_speech_start=output_start+proof[0]["start"],
+                                           output_speech_end=output_start+last,
+                                           output_audio_end=output_start+duration)
                             recued = editor.captions_for_turn(updated, heard, duration, build=captions_enabled)
                             updated["output_captions"] = [dict(c, start=c["start"]+shift, end=c["end"]+shift)
                                                           for c in recued]
@@ -2206,8 +2241,8 @@ class Job:
                         finally:
                             temporary.unlink(missing_ok=True)
                     updated = editor.read_json(stretched.with_suffix(".json"))
-                    if updated and updated["start"] == part["start"]:
-                        parts[index] = dict(part, path=stretched, end=updated["end"])
+                    if updated and updated["start"] == part["start"]+delay:
+                        parts[index] = dict(part, path=stretched, start=updated["start"], end=updated["end"])
                         resolved[index] = updated
                 cues = [dict(c, start=c["start"]-shift, end=c["end"]-shift)
                         for t in resolved for c in t.get("output_captions", [])

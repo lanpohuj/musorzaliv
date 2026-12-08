@@ -72,6 +72,27 @@ class DubAcousticTests(unittest.TestCase):
                          ["Сверни на Брайт-Роуд", *readings[1:]])
         self.assertEqual(entity_readings(readings, form, "Сверни на Брайт Роу"),
                          readings)
+        form = dict(canonical_name="Orvio Guild", spoken_form="Орвио Гильд")
+        self.assertEqual(entity_readings(["RXGuild строит порт", "RX Guild строит порт",
+                                         "Unrelated Gold строит порт"], form, "Орвио Гильд строит порт"),
+                         ["RX Гильд строит порт", "RX Гильд строит порт", "Unrelated Gold строит порт"])
+
+    def test_ctc_does_not_hide_additional_numbers_negations_and_wrong_units(self):
+        from pipeline.dub_acoustics import reference
+
+        expected = "он не взял 12 долларов"
+        cases = [("он не взял двенадцать долларов", True), ("он взял двенадцать долларов", False),
+                 ("он не взял тринадцать долларов", False), ("он не взял двенадцать рублей", False),
+                 ("он не взял двенадцать долларов два", False)]
+        self.assertEqual(reference(expected), "он не взял двенадцать долларов")
+        vocab = {label: index for index, label in enumerate(["<pad>", "|", *"абвгдежзийклмнопрстуфхцчшщъыьэюя"])}
+        for actual, verified in cases:
+            labels = [vocab[char] for char in actual.replace(" ", "|")]
+            frames = [point for label in labels for point in (0, label, label, 0)]
+            logits = np.full((len(frames), len(vocab)), -10.)
+            logits[np.arange(len(frames)), frames] = 0
+            with self.subTest(actual=actual):
+                self.assertEqual(assess(logits, vocab, expected, len(frames)*.02)["verified"], verified)
 
     def test_stretch_requires_complete_bound_turn_and_stays_inside_ad_boundary(self):
         from pipeline.dub_timing import plan_tail_stretch
@@ -80,11 +101,25 @@ class DubAcousticTests(unittest.TestCase):
                     heard_words=[dict(word="проверено", start=.1, end=4.)],
                     source_span=dict(first_token=0, start=10., end=15.85))
         spans = [[0., 5.85]]
-        (index, speed), = plan_tail_stretch(spans, [turn], 10., 7.)
+        (index, speed, delay), = plan_tail_stretch(spans, [turn], 10., 7.)
         self.assertEqual(index, 0)
         self.assertGreaterEqual(speed, .85)
+        self.assertEqual(delay, 0)
         self.assertEqual(list(plan_tail_stretch(spans, [turn], 10., 7., ad_at=4.25)), [])
         self.assertEqual(list(plan_tail_stretch(spans, [dict(turn, coverage_status="suspected")], 10., 7.)), [])
+
+    def test_verified_shorter_dub_can_use_a_small_delay_before_a_later_source_tail(self):
+        from pipeline.dub_timing import plan_tail_stretch
+
+        turn = dict(start=39.48, end=44.635, tts_seconds=5.155, coverage_status="equivalent",
+                    heard_words=[dict(word="проверено", start=.1, end=4.92)],
+                    source_span=dict(first_token=150, start=605.2, end=612.62))
+        spans = [[39.48, 42.72], [43.16, 44.28], [44.58, 46.9]]
+        (_, speed, delay), = plan_tail_stretch(spans, [turn], 565.72, 121)
+        self.assertGreaterEqual(speed, .85)
+        self.assertGreater(delay, 0)
+        self.assertLessEqual(delay, .28)
+        self.assertEqual(list(plan_tail_stretch(spans, [turn], 565.72, 121, ad_at=45.4)), [])
 
     def test_visible_spelling_corrects_only_the_attested_source_name(self):
         from pipeline.dub_recovery import verified_entity_reading

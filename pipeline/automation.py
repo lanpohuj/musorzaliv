@@ -4,7 +4,7 @@ import math
 from threading import Lock
 from uuid import uuid4
 
-from .river_analysis_state import RiverAnalysisStop, RiverUncertain
+from .river_analysis_state import RiverAnalysisStop, RiverUncertain, RiverUnavailable
 from .speech_integrity import write_json
 from .twitch_editor import read_json
 
@@ -123,6 +123,20 @@ def preview_selected(worker, *, only=None):
             return error
         except BudgetExceeded as error:
             blocked = error
+        except (RiverUncertain, RiverUnavailable) as error:
+            if not state.get("studio_finalize"):
+                if not state.get("batch_editorial_titles"):
+                    raise
+                return error
+            current = worker.read()
+            if isinstance(error, RiverUncertain):
+                if not current.get("river_uncertain"):
+                    worker.update(river_uncertain=error.pending)
+            else:
+                worker.update(river_deferred=str(error))
+            item = next(c for c in current["clips"] if c["id"] == clip["id"])
+            item.update(manual_error=str(error), preview_key=None)
+            worker.update(clips=current["clips"])
         except RiverAnalysisStop as error:
             if not state.get("batch_editorial_titles"):
                 raise
@@ -225,6 +239,13 @@ def run(job):
                         clip.pop("title_error",None)
                     except BudgetExceeded as error:
                         clip["title_error"] = f"Заголовок ещё не подготовлен. {error}"
+                    except (RiverUncertain, RiverUnavailable) as error:
+                        clip["title_error"] = str(error)
+                        if isinstance(error, RiverUncertain):
+                            if not worker.read().get("river_uncertain"):
+                                worker.update(river_uncertain=error.pending)
+                        else:
+                            worker.update(river_deferred=str(error))
                     except RiverAnalysisStop as error:
                         blocked = error
                         break
@@ -312,7 +333,11 @@ def run(job):
         pending = job.read().get("river_uncertain")
         if pending and blocked is None:
             blocked = RiverUncertain(pending, pending.get("error_type"))
-        if isinstance(blocked, RiverUncertain) and state.get("studio_finalize") and local_pending is None:
+        deferred = job.read().get("river_deferred")
+        if deferred and blocked is None:
+            blocked = RiverAnalysisStop(deferred)
+        if (state.get("studio_finalize") and (isinstance(blocked, ProviderBalanceExhausted)
+                or isinstance(blocked, RiverUncertain) and local_pending is None)):
             # A dispatch can remain unresolved while other clips finish using
             # existing translations and takes. Keep the confirmation intact.
             current = worker.read()
@@ -324,14 +349,17 @@ def run(job):
             finally:
                 worker.update(reuse_translations_only=state.get("reuse_translations_only", False))
         state, exported = publish_ready(worker)
+        already_exported = set()
         if focus is not None and state.get("studio_finalize"):
             manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
             selected = [clip for clip in state["clips"] if clip["selected"]]
-            if selected and all(current_batch_export(worker, state, clip, manifest.get(clip["id"]))
-                                for clip in selected):
+            already_exported = {clip["id"] for clip in selected
+                                if current_batch_export(worker, state, clip, manifest.get(clip["id"]))}
+            if selected and len(already_exported) == len(selected):
                 blocked = None
         files = list(dict.fromkeys([*(state.get("files") or []), *exported.values()])) if focus is not None else list(exported.values())
-        issues = ([row for row in state.get("auto_issues", []) if row["id"] not in focus] if focus is not None else
+        issues = ([row for row in state.get("auto_issues", [])
+                   if row["id"] not in focus and row["id"] not in already_exported] if focus is not None else
                   [dict(id=row["story_id"], title=row["title"], status="NEEDS_ATTENTION", reason=row["review_error"])
                    for row in state.get("story_map", {}).get("parts", []) if row.get("review_error")])
         for clip in state["clips"]:

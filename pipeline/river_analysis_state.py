@@ -22,7 +22,8 @@ class RiverUncertain(RiverAnalysisStop):
         self.pending = pending
         window = pending.get("window")
         where = f" · {window[0]:g}–{window[1]:g} с исходника" if window else ""
-        reason = f" ({error_type})" if error_type else ""
+        status = pending.get("http_status")
+        reason = f" (HTTP {status})" if status else f" ({error_type})" if error_type else ""
         super().__init__(f"River: результат запроса неизвестен{reason}{where}. "
                          "River мог обработать и списать средства за запрос. "
                          "Готовые результаты сохранены. Подтвердите повтор только этого запроса.")
@@ -108,7 +109,8 @@ class RiverAnalysisState:
                     previous = pending[cache_id]["projected_usd"]
                     state["spent"] += metrics.get("estimated_usd", previous) - previous
                 else:
-                    pending[cache_id].update(error_type=metrics.get("error_type"), request_id=metrics.get("request_id"))
+                    pending[cache_id].update(error_type=metrics.get("error_type"), request_id=metrics.get("request_id"),
+                                             http_status=status)
             else:
                 return
             state["spent"] = round(max(0., state["spent"]), 8)

@@ -480,11 +480,12 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
         "RESOLVE_ENTITY", "CORRECT_PRONUNCIATION", "REPHRASE_WITH_SAME_MEANING", "REPAIR_TRANSLATION"}
     if not item or item.repair_type not in allowed:
         return None
-    structured_rephrase = strategy in {"phrase_restructure", "name_boundary"}
+    structured_rephrase = strategy in {"phrase_restructure", "name_boundary", "clear_name_delivery"}
     if (structured_rephrase or strategy in {"rephrase", "spoken_name_rephrase"}) and item.repair_type in {
             "CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
         return None
-    if strategy == "pronunciation" and item.repair_type not in {"CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
+    if strategy in {"pronunciation", "phonetic_component"} and item.repair_type not in {
+            "CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
         return None
     if item.repair_type == "CORRECT_PRONUNCIATION" or (
             item.repair_type == "RESOLVE_ENTITY" and item.canonical_name and item.spoken_form):
@@ -520,6 +521,19 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
                                             item.spoken_form, item.display_form)
         if not pronunciation or pronunciation["tts_text"] in rejected:
             return None
+        if strategy in {"name_boundary", "clear_name_delivery"}:
+            # The exact entity already matched both texts. Keep the semantic
+            # judge focused on the proposition and the entity's grammatical role.
+            name = pronunciation["canonical_name"]
+            pattern = rf"(?<!\w){re.escape(name)}(?!\w)"
+            canonical_row = dict(row, **{key: re.sub(pattern, "<ENTITY>", text, flags=re.I)
+                                 for key, text in (("source", row["source"]),
+                                                   ("russian", pronunciation["canonical_text"]),
+                                                   ("full", row["full"]))})
+            checked = unique_lines(call("audit-source-name-semantics-v2", [canonical_row],
+                                       {"entity_placeholder": "<ENTITY>"}, AuditBatch).lines, {row["id"]})
+            return pronunciation if coverage(dict(block, source_text=row["source"], adapted_text=revised),
+                                              checked.get(row["id"]))["coverage_status"] == "equivalent" else None
         variants.append(dict(row, id=row["id"]+"-spoken", russian=pronunciation["tts_text"]))
     ids = {variant["id"] for variant in variants}
     audits = unique_lines(call("audit-evidence-grounded-dub-repair", variants,
