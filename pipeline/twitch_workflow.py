@@ -1968,13 +1968,17 @@ class Job:
                                     journal["next_action"] = strategy
                                     journal["remaining_strategies"] = list(strategies[index+1:])
                                     record("PLAN", strategy=strategy)
-                                    plan_key = f"{strategy}:semantic-v4" if strategy in {
-                                        "name_boundary", "clear_name_delivery"} else strategy
+                                    plan_key = ({"name_boundary": "name_boundary:semantic-v4",
+                                                 "clear_name_delivery": "clear_name_delivery:semantic-v4",
+                                                 "phonetic_component": "phonetic_component:letters-v2"}.get(strategy, strategy))
                                     if plan_key not in plans:
                                         if limit_reached:
                                             continue
                                         try:
-                                            candidate = propose(strategy, diagnostics)
+                                            guidance = ({**diagnostics, "spoken_form_constraint": "Cyrillic letters, spaces, hyphens",
+                                                         "evidence_to_address": "phoneme and syllable count, not stress notation"}
+                                                        if component_check else diagnostics)
+                                            candidate = propose(strategy, guidance)
                                         except RiverUncertain as pending_error:
                                             if not self.read().get("river_uncertain"):
                                                 self.update(river_uncertain=pending_error.pending)

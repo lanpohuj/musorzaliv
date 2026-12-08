@@ -892,7 +892,9 @@ class EditingModel:
                 "Give a CORRECT_PRONUNCIATION for the whole source-attested name with a new Cyrillic spoken_form. "
                 "Focus on the disputed component's English phonemes. Preserve consonant clusters and do not "
                 "add syllables for silent English letters. Reuse clear components of the name and change only "
-                "the ambiguous component. Never offer an earlier rejected full synthesis text. "
+                "the ambiguous component. Use only Cyrillic letters, spaces and hyphens in spoken_form. "
+                "Do not use stress marks or other combining marks. A change of stress alone repeats the "
+                "previous rejected sounds. Never offer an earlier rejected full synthesis text. "
                 "Preserve all source meaning. Use INSUFFICIENT_EVIDENCE when a safe edit cannot be supported."),
             "audit-source-name-semantics-v2": (
                 "Audit the English and Russian written meaning only. <ENTITY> stands for the same exact name "
