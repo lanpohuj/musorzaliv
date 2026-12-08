@@ -511,14 +511,13 @@ def river_request_id(response):
     return value if re.fullmatch(r"[a-zA-Z0-9_.:-]{1,120}", value) else None
 
 
-def river_retry_delay(response, attempt):
+def river_retry_after(response):
     from datetime import datetime, timezone
     from email.utils import parsedate_to_datetime
-    from random import uniform
 
     value = response.headers.get("Retry-After") if response is not None else None
     if value is None:
-        return 2 ** attempt + uniform(.1, .4)
+        return None
     try:
         delay = float(value)
     except ValueError:
@@ -526,8 +525,17 @@ def river_retry_delay(response, attempt):
             delay = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
         except (ValueError, TypeError, OverflowError):
             return None
+    return max(0, delay) if math.isfinite(delay) else None
+
+
+def river_retry_delay(response, attempt):
+    from random import uniform
+
+    delay = river_retry_after(response)
+    if delay is None and not (response is not None and response.headers.get("Retry-After")):
+        delay = 2 ** attempt
     # Stop rather than resubmit earlier than instructed by River.
-    if not 0 <= delay <= 15:
+    if delay is None or delay > 15:
         return None
     return delay + uniform(.1, .4)
 
@@ -564,7 +572,8 @@ def remote_call(name: str, operation, *, usage_from_response=None, endpoint=None
                 before_dispatch = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
                 refused = status == 402 or (status in {400, 401, 403, 404, 413, 422, 429} and not request_id)
                 retryable = before_dispatch or (status == 429 and refused)
-                metadata = dict(request_id=request_id, safe_rejection=before_dispatch or refused)
+                metadata = dict(request_id=request_id, safe_rejection=before_dispatch or refused,
+                                retry_after_seconds=river_retry_after(response))
             delay = None
             if retryable and attempt + 1 < max_attempts:
                 delay = river_retry_delay(response, attempt) if river_post else retry_delay(error, attempt)
@@ -577,6 +586,9 @@ def remote_call(name: str, operation, *, usage_from_response=None, endpoint=None
             if status in {401, 403}:
                 raise EditError(f"{name}: проверьте API-ключ, доступ к модели и настройки оплаты.") from error
             if status == 429 and (not river_post or metadata["safe_rejection"]):
+                if river_post:
+                    from .river_analysis_state import RiverUnavailable
+                    raise RiverUnavailable(status) from error
                 raise EditError(f"{name}: превышена квота. Дождитесь сброса лимита или проверьте тариф.") from error
             if river_post and not metadata["safe_rejection"]:
                 raise EditError(f"{name}: ответ потерян или обработка не подтверждена "
@@ -861,7 +873,17 @@ class EditingModel:
                 "spoken_name_rephrase, use only Cyrillic words "
                 "in the spoken text, including faithful phonetic transcriptions of all source names. Never drop "
                 "a fact to avoid a difficult sound. Avoid previously rejected "
-                "spellings and wording. Use INSUFFICIENT_EVIDENCE when a safe edit cannot be supported."),
+                "spellings and wording. When recovery_strategy is phrase_restructure, change the sentence "
+                "structure and ordinary words around the disputed region, not merely its spelling. Use independent "
+                "short sentences where appropriate. When a verified name is disputed, put it next to a clear "
+                "word boundary, preferably with a natural pause, and retain its Latin spelling in text. In this "
+                "strategy provide canonical_name and its Cyrillic spoken_form alongside the paraphrased text. "
+                "For recovery_strategy name_boundary, a prior whole-phrase attempt failed. Produce a distinctly "
+                "reordered paraphrase. Put the name near the beginning, before a punctuation pause or an ordinary "
+                "content word, instead of after its current introductory phrase or at the final boundary. Keep "
+                "exactly the stated relationships, qualifying facts and emphasis, including friendship if present. "
+                "Use the exact written source name in text and give both canonical_name and spoken_form. "
+                "Preserve all source meaning. Use INSUFFICIENT_EVIDENCE when a safe edit cannot be supported."),
             "compact-dub": "Offer one clearly shorter, natural spoken Russian version. Preserve every source claim, "
                            "negation, name, number, gaming term and joke. Return the original if there is no safe shortening.",
             "semantic-repair": "Repair the single block, retaining its whole meaning. Check the reported issue against "
@@ -1283,6 +1305,7 @@ class DubVerificationError(EditError):
         self.timing_evidence = None
         self.acoustic_evidence = None
         self.word_evidence = None
+        self.wav_sha256 = None
 
 
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
@@ -1364,7 +1387,7 @@ def cached_dub_verifier():
     return str(Path(model).parent) if isinstance(model, str) and Path(model).is_file() else None
 
 
-def verified_dub_words(target, turn, duration, speech, build_captions):
+def verified_dub_words(target, turn, duration, speech, build_captions, *, verification_mode=None):
     from . import dub_acoustics
     from .dub_recovery import (CaptionAlignmentError, caption_anchors, contextual_reading, ENTITY_READING_VERSION,
                                verified_entity_reading)
@@ -1392,7 +1415,7 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
         first_error = error
     requires_context = bool(phonetic) or (strict and not same_unsubtitled_speech(expected, first_text) and (
         contextual_reading(expected, first_text, source) != (expected, first_text)))
-    if validated and not requires_context:
+    if validated and not requires_context and verification_mode is None:
         return validated
     path = dub_verifier_path() or (cached_dub_verifier() if strict else None)
     if not path:
@@ -1406,6 +1429,8 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
     primary_model = speech.provenance("ru", False).get("model")
     alternate_model = verifier.provenance("ru", False).get("model")
     independent = primary_model and alternate_model and primary_model != alternate_model
+    if verification_mode == "alternative" and not independent:
+        raise DubVerificationError("Независимый локальный распознаватель недоступен.", recognized=first_text)
 
     def acoustic_fallback(error):
         errors = [first_text, second_text]
@@ -1425,8 +1450,9 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
         references = [*dub_acoustics.reference_variants(turn["russian"], expected, source),
                       *(phonetic or {}).get("audible_forms", ())]
         for reference in references:
+            readings = dub_acoustics.entity_readings([*errors, third] if third else errors, phonetic, reference)
             proof = dub_acoustics.assess(ctc, vocab, reference, duration,
-                                         independent_readings=[*errors, third] if third else errors)
+                                         independent_readings=readings)
             if proof["verified"]:
                 break
         error.acoustic_evidence = dict(method=provenance, independent_reading=third, **proof)
@@ -1447,6 +1473,10 @@ def verified_dub_words(target, turn, duration, speech, build_captions):
         turn["tts_recovery_evidence"] = dict(primary=first_text, alternative=second_text,
                                               recovered_primary_failure=True, acoustics=error.acoustic_evidence)
         return validate(heard, provenance)
+
+    if verification_mode == "alignment":
+        return acoustic_fallback(first_error or DubVerificationError(
+            "Акустическое выравнивание не подтвердило реплику.", recognized=first_text, alignment=True))
 
     if phonetic and (not validated or not verified_entity_reading(
                         turn["russian"], expected, first_text, phonetic.get("canonical_text"),
@@ -1491,7 +1521,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
              raw_root: Path | None = None, russian_pronunciation: bool = False,
              alternate_take: bool = False, narration_style=None, nearby=(),
              verified_english=None, cache_only=False, pronunciation_text=None,
-             recheck_audio=False) -> tuple[Path, dict, list[dict]]:
+             recheck_audio=False, verification_mode=None) -> tuple[Path, dict, list[dict]]:
     from . import narration
     from .speech_integrity import FISH_GLOSSARY_VERSION, russian_fish_text
     original = turn["russian"]
@@ -1522,7 +1552,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
         previous = read_json(work / f"{verified_take}.json")
         if previous is not None:
             target = work / f"{verified_take}.wav"
-    if previous and target.is_file() and previous.get("wav_sha256") == source_hash(target):
+    if (verification_mode is None and previous and target.is_file()
+            and previous.get("wav_sha256") == source_hash(target)):
         spoken = previous["turn"]
         cues = (captions_for_turn(spoken, [{"words": spoken["heard_words"]}], spoken["tts_seconds"])
                 if build_captions else [])
@@ -1552,14 +1583,15 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     if assemble_dub_verification.get():
         from . import dub_acoustics
         from .dub_recovery import ENTITY_READING_VERSION
-        proof_version = "phonetic-proof-v2" if turn.get("phonetic_repair") else "dub-proof-v2"
+        proof_version = "phonetic-proof-v3" if turn.get("phonetic_repair") else "dub-proof-v2"
         failure_key = [ENTITY_READING_VERSION, proof_version, verified_english,
                        str(dub_verifier_path() or cached_dub_verifier() or "")]
         acoustic_model = dub_acoustics.provenance()
         if acoustic_model:
             failure_key.append(acoustic_model)
         failed = read_json(failure_file)
-        if failed and raw.is_file() and failed["key"] == failure_key and failed["raw_sha256"] == source_hash(raw):
+        if (verification_mode is None and failed and raw.is_file() and failed["key"] == failure_key
+                and failed["raw_sha256"] == source_hash(raw)):
             stale_timing_measurement = (
                 failed["timing_status"] == dub_timing.TIMING_REVIEW and "timing_evidence" not in failed)
             if not stale_timing_measurement and (not recheck_audio or failed.get("audio_recheck") == "band_limited_v1"):
@@ -1573,6 +1605,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 error.timing_evidence = failed.get("timing_evidence")
                 error.acoustic_evidence = failed.get("acoustic_evidence")
                 error.word_evidence = failed.get("word_evidence")
+                error.wav_sha256 = failed["raw_sha256"]
                 raise error
             earlier_readings = failed.get("readings", [])
     try:
@@ -1648,7 +1681,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
             ffmpeg("-i", str(tmp), "-af", "highpass=f=85,lowpass=f=7600,acompressor=threshold=0.18:ratio=2",
                    "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(verification_audio))
         heard, cues, alternate_asr = verified_dub_words(
-            verification_audio if recheck_audio else tmp, result, actual, speech, build_captions)
+            verification_audio if recheck_audio else tmp, result, actual, speech, build_captions,
+            **({"verification_mode": verification_mode} if verification_mode else {}))
         if recheck_audio:
             result["audio_recheck"] = "band_limited_v1"
         if alternate_asr:
@@ -1674,7 +1708,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
             error.readings = list(dict.fromkeys([*earlier_readings, *error.readings]))
             error.audio_recheck = "band_limited_v1"
         if failure_key and raw.is_file():
-            write_json(failure_file, dict(key=failure_key, raw_sha256=source_hash(raw),
+            error.wav_sha256 = source_hash(raw)
+            write_json(failure_file, dict(key=failure_key, raw_sha256=error.wav_sha256,
                                           message=str(error), recognized=error.recognized, readings=error.readings,
                                           pronunciation_readings=error.pronunciation_readings,
                                           timing_status=error.timing_status, alignment=error.alignment,

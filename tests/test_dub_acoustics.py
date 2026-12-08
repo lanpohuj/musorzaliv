@@ -20,6 +20,20 @@ class DubAcousticTests(unittest.TestCase):
         self.assertEqual([item["word"] for item in proof["words"]], ["аб", "вг"])
         self.assertLessEqual(proof["words"][0]["end"], proof["words"][1]["start"])
 
+    def test_missing_assets_are_reported_without_downloading_or_loading(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from pipeline import dub_acoustics
+
+        with TemporaryDirectory() as empty, patch.dict("os.environ", {"TWITCH_DUB_CTC_DIR": empty}):
+            status = dub_acoustics.installation_status()
+            self.assertFalse(status["ready"])
+            self.assertEqual(set(status["assets"].values()), {"missing"})
+            self.assertIsNone(dub_acoustics.model_path())
+            self.assertEqual(list(Path(empty).iterdir()), [])
+        self.assertEqual(status["repair"], "bash tools/setup_studio_acoustics.sh")
+
     def test_other_fish_model_is_rejected_before_studio_network_dispatch(self):
         from unittest.mock import Mock
         from pipeline import twitch_editor as editor
@@ -46,6 +60,18 @@ class DubAcousticTests(unittest.TestCase):
     def test_word_breaks_and_hyphens_do_not_change_words_spoken(self):
         logits = self.emissions([0, 1, 2, 0, 3, 4, 0])
         self.assertTrue(assess(logits, self.vocab, "аб-вг", .14)["verified"])
+
+    def test_scoped_exact_entity_links_independent_latin_spelling_to_ctc_reference(self):
+        from pipeline.dub_acoustics import entity_readings
+
+        expected = "Сверни на Брайтроуд"
+        form = dict(canonical_name="Bright Road", spoken_form="Брайт-Роуд")
+        readings = ["Сверни на Bright Road", "Сверни на Bright Row", "Сверни на Брайтроуд"]
+        self.assertEqual(entity_readings(readings, form, expected), readings)
+        self.assertEqual(entity_readings(readings, form, "Сверни на Брайт Роуд"),
+                         ["Сверни на Брайт-Роуд", *readings[1:]])
+        self.assertEqual(entity_readings(readings, form, "Сверни на Брайт Роу"),
+                         readings)
 
     def test_stretch_requires_complete_bound_turn_and_stays_inside_ad_boundary(self):
         from pipeline.dub_timing import plan_tail_stretch
@@ -100,7 +126,7 @@ class DubAcousticMediaTests(unittest.TestCase):
         from tempfile import TemporaryDirectory
         from unittest.mock import Mock
 
-        from pipeline import dub_acoustics, twitch_editor as editor, twitch_media as media
+        from pipeline import dub_acoustics, source_ocr, twitch_editor as editor, twitch_media as media
         from pipeline.translation_coverage import evidence_grounded_repair
 
         if not dub_acoustics.model_path() or not editor.cached_dub_verifier() or not shutil.which("say"):
@@ -113,13 +139,20 @@ class DubAcousticMediaTests(unittest.TestCase):
             full = "У ворот нас встретит Ratmir Zorin."
             source_text = "Ratmir Zorin will meet us at the gate."
             expected = dict(start=0., end=4., russian=full, english=source_text, emotion="neutral")
+            source = work / "fixture.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=black:s=640x360:r=30:d=4",
+                         "-vf", "drawtext=text=RATMIR ZORIN:fontsize=55:fontcolor=white:x=(w-tw)/2:y=(h-th)/2",
+                         "-c:v", "libx264", str(source))
+            self.assertFalse((work / "source-frame-labels-v1.json").exists())
 
             def waveform(stem, text):
                 audio = work / f"{stem}.aiff"
                 subprocess.run(["say", "-v", "Milena", "-o", str(audio), text], check=True)
                 return audio.read_bytes()
 
-            def audited_repair(stage, rows, _context, schema):
+            def audited_repair(stage, rows, context, schema):
+                self.assertTrue(any(label["canonical_name"] == "Ratmir Zorin"
+                                    for label in context["source_frame_labels"]))
                 if stage.startswith("audit-"):
                     return schema(lines=[dict(id=r["id"], status="equivalent", source_quote="", reason="")
                                          for r in rows])
@@ -137,10 +170,13 @@ class DubAcousticMediaTests(unittest.TestCase):
             try:
                 with self.assertRaises(editor.DubVerificationError):
                     editor.dub_turn(expected, "fixture", work, fish, None, speech)
+                labels = source_ocr.collect(work, source, editor.source_hash(source),
+                                            block_id="line", transcript=source_text, start=0, end=4)
+                self.assertGreaterEqual(len(labels), 2)
                 proposal = evidence_grounded_repair(
                     dict(id="line", source_text=source_text, translated_text=full, adapted_text=full),
                     audited_repair, issue="ENTITY_MISMATCH", available_seconds=4., previous="", following="",
-                    readings=["У ворот нас встретит Виктор Зорин."], strategy="pronunciation")
+                    readings=["У ворот нас встретит Виктор Зорин."], strategy="pronunciation", source_labels=labels)
                 revised = dict(expected, phonetic_repair=proposal)
                 wav, turn, cues = editor.dub_turn(revised, "fixture", work, fish, None, speech,
                                                   pronunciation_text=proposal["tts_text"])
@@ -148,9 +184,6 @@ class DubAcousticMediaTests(unittest.TestCase):
                 editor.assemble_dub_verification.reset(token)
             self.assertEqual(fish.synthesize.call_count, 2)
             self.assertIn("Ratmir Zorin", " ".join(row["text"] for row in cues))
-            source = work / "fixture.mp4"
-            media.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=256x144:rate=30:duration=4",
-                         "-c:v", "libx264", str(source))
             track = work / "voice.wav"
             media.voice_track([dict(start=0., end=turn["end"], path=wav)], 4., track)
             output = work / "export.mp4"

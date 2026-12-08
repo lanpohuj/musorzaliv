@@ -480,7 +480,9 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
         "RESOLVE_ENTITY", "CORRECT_PRONUNCIATION", "REPHRASE_WITH_SAME_MEANING", "REPAIR_TRANSLATION"}
     if not item or item.repair_type not in allowed:
         return None
-    if strategy in {"rephrase", "spoken_name_rephrase"} and item.repair_type in {"CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
+    structured_rephrase = strategy in {"phrase_restructure", "name_boundary"}
+    if (structured_rephrase or strategy in {"rephrase", "spoken_name_rephrase"}) and item.repair_type in {
+            "CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
         return None
     if strategy == "pronunciation" and item.repair_type not in {"CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
         return None
@@ -498,6 +500,11 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
     if not usable_text(item.text):
         return None
     revised = item.text.strip()
+    if structured_rephrase:
+        original_words = tokens(row["russian"])
+        revised_words = tokens(revised)
+        if SequenceMatcher(None, original_words, revised_words, autojunk=False).ratio() >= .84:
+            return None
     if strategy == "spoken_name_rephrase" and re.search(r"[A-Za-z]", revised):
         return None
     if (tokens(revised) == tokens(row["russian"]) or revised in rejected
@@ -506,11 +513,22 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
     from .dub_recovery import critical_tokens
     if critical_tokens(revised) != critical_tokens(row["russian"]):
         return None
-    audits = unique_lines(call("audit-evidence-grounded-dub-repair", [dict(row, russian=revised)],
-                              context, AuditBatch).lines, {row["id"]})
+    variants = [dict(row, russian=revised)]
+    pronunciation = None
+    if structured_rephrase and (item.canonical_name or item.spoken_form):
+        pronunciation = phonetic_candidate(dict(row, russian=revised), item.canonical_name,
+                                            item.spoken_form, item.display_form)
+        if not pronunciation or pronunciation["tts_text"] in rejected:
+            return None
+        variants.append(dict(row, id=row["id"]+"-spoken", russian=pronunciation["tts_text"]))
+    ids = {variant["id"] for variant in variants}
+    audits = unique_lines(call("audit-evidence-grounded-dub-repair", variants,
+                              context, AuditBatch).lines, ids)
+    if pronunciation and not all(value in audits and audits[value].status == "equivalent" for value in ids):
+        return None
     if coverage(dict(block, source_text=row["source"], adapted_text=revised),
                 audits.get(row["id"]))["coverage_status"] == "equivalent":
-        return revised
+        return pronunciation or revised
     return None
 
 

@@ -115,8 +115,9 @@ class RiverTimeoutTests(unittest.TestCase):
                     with self.assertRaises(RiverUncertain):
                         job._cloud_cache(["repair", evidence], editor.Scan, lambda: model.query("one", editor.Scan),
                                          trace=trace, request_scope="block-one")
-                job._cloud_cache(["repair", "different"], editor.Scan, lambda: model.query("two", editor.Scan),
-                                 trace=trace, request_scope="block-two")
+                with patch("pipeline.river_analysis_state.time", return_value=float("inf")):
+                    job._cloud_cache(["repair", "different"], editor.Scan, lambda: model.query("two", editor.Scan),
+                                     trace=trace, request_scope="block-two")
                 self.assertEqual(job.river_state.latest_uncommitted()["request_id"], "pending-repair")
                 self.assertEqual(len(calls), 2)
 

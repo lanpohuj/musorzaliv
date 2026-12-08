@@ -324,6 +324,12 @@ def run(job):
             finally:
                 worker.update(reuse_translations_only=state.get("reuse_translations_only", False))
         state, exported = publish_ready(worker)
+        if focus is not None and state.get("studio_finalize"):
+            manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
+            selected = [clip for clip in state["clips"] if clip["selected"]]
+            if selected and all(current_batch_export(worker, state, clip, manifest.get(clip["id"]))
+                                for clip in selected):
+                blocked = None
         files = list(dict.fromkeys([*(state.get("files") or []), *exported.values()])) if focus is not None else list(exported.values())
         issues = ([row for row in state.get("auto_issues", []) if row["id"] not in focus] if focus is not None else
                   [dict(id=row["story_id"], title=row["title"], status="NEEDS_ATTENTION", reason=row["review_error"])
@@ -337,7 +343,8 @@ def run(job):
             status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
         if blocked is not None:
-            job.update(status="paused", files=files, export_focus_ids=None, error=str(blocked), progress=None,
+            job.update(status="paused", files=files, export_focus_ids=None,
+                       error=state.get("river_deferred") or str(blocked), progress=None,
                        **({"auto_issues": issues} if state.get("studio_finalize") and focus is not None else {}),
                        **({"auto_stage": state.get("river_resume_stage") or "preview",
                            "reuse_translations_only": False, "river_resume_stage": None} if local_pending else {}),

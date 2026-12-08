@@ -4,6 +4,7 @@ from itertools import groupby
 from difflib import SequenceMatcher
 from collections import Counter
 import json
+from importlib.metadata import PackageNotFoundError, version
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,12 @@ from .speech_integrity import source_hash, spoken_number_text, tokens
 
 VERSION = "wav2vec2-ru-ctc-v2"
 MODEL_DIR = Path(__file__).resolve().parent.parent / ".local-data" / "dub-ctc"
+ASSET_HASHES = {
+    "model.onnx": "cbdb8961f4eea83fce782311e3ab6d6581aeceeb8caefa44518a9e73ed35d18a",
+    "vocab.json": "94af9bc439fe8a64657b1898505fe2bd1a78e2ef8ad24b7dbdc3c6f921cf0953",
+    "gigaam/model.int8.onnx": "784d77aaa7a0899a247e72c71d667792087ee4dec985db1f57961767a5f6014f",
+    "gigaam/tokens.txt": "142de7570b3de5b3035ce111a89c228e80e6085273731d944093ddf24fa539cd",
+}
 DIGITS = "ноль один два три четыре пять шесть семь восемь девять десять".split()
 
 
@@ -39,6 +46,20 @@ def reference_variants(display, expected, source):
             variant = variant.replace(item[0], first + second[1:])
     if variant != expected:
         yield variant
+
+
+def entity_readings(readings, phonetic, target):
+    if not phonetic:
+        return readings
+    canonical = phonetic.get("canonical_name", "")
+    spoken = phonetic.get("spoken_form", "")
+    if not canonical or not spoken:
+        return readings
+    for variant in reference_variants(spoken, spoken, canonical):
+        if f" {reference(variant)} " in f" {reference(target)} ":
+            pattern = rf"(?<!\w){re.escape(canonical)}(?!\w)"
+            return [re.sub(pattern, lambda _: variant, reading, flags=re.I) for reading in readings]
+    return readings
 
 
 def align(logits, vocab, text):
@@ -142,10 +163,38 @@ def assess(logits, vocab, text, duration, *, independent_readings=()):
                 unsupported=unsupported, similarity=round(similarity, 3))
 
 
+def model_folder():
+    return Path(os.environ.get("TWITCH_DUB_CTC_DIR") or MODEL_DIR)
+
+
+def asset_status(folder, name):
+    asset = folder / name
+    if not asset.is_file():
+        return "missing"
+    if folder == MODEL_DIR and source_hash(asset) != ASSET_HASHES[name]:
+        return "checksum_mismatch"
+    return "verified" if folder == MODEL_DIR else "custom"
+
+
+def installation_status():
+    folder = model_folder()
+    dependencies = {}
+    for package in ("onnxruntime", "sherpa-onnx"):
+        try:
+            dependencies[package] = version(package)
+        except PackageNotFoundError:
+            dependencies[package] = None
+    assets = {name: asset_status(folder, name) for name in ASSET_HASHES}
+    ready = (all(state in {"verified", "custom"} for state in assets.values())
+             and bool(dependencies["onnxruntime"]) and dependencies["sherpa-onnx"] == "2.0.3")
+    return dict(ready=ready, assets=assets, dependencies=dependencies,
+                **({} if ready else {"repair": "bash tools/setup_studio_acoustics.sh"}))
+
+
 def model_path():
-    folder = Path(os.environ.get("TWITCH_DUB_CTC_DIR") or MODEL_DIR)
+    folder = model_folder()
     model = folder / "model.onnx"
-    if model.is_file() and (folder / "vocab.json").is_file():
+    if all(asset_status(folder, name) in {"verified", "custom"} for name in ("model.onnx", "vocab.json")):
         return model
     return None
 
@@ -167,7 +216,8 @@ def provenance():
         result = dict(method=VERSION, model_sha256=source_hash(model),
                       vocab_sha256=source_hash(model.parent / "vocab.json"), sample_rate=16000)
         alternate = model.parent / "gigaam" / "model.int8.onnx"
-        if alternate.is_file() and alternate.with_name("tokens.txt").is_file():
+        if all(asset_status(model.parent, name) in {"verified", "custom"}
+               for name in ("gigaam/model.int8.onnx", "gigaam/tokens.txt")):
             result["independent_asr_sha256"] = source_hash(alternate)
         return result
     return None

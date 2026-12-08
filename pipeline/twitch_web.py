@@ -525,6 +525,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     @app.get("/api/status")
     def status():
         provider, model, ready = editor.analysis_config()
+        from .dub_acoustics import installation_status
         from .twitch_river import configuration_error
         error = configuration_error() if provider == "River" else None
         return JSONResponse({
@@ -533,6 +534,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             "source_request_version": 1,
             "fish": bool(os.environ.get("FISH_API_KEY")),
             "fish_price": fish_price(),
+            "dub_acoustics": installation_status(),
             "jobs": manager.all(),
         }, headers={"Cache-Control": "no-store"})
 

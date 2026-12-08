@@ -163,13 +163,14 @@ def committed_take(checkpoint):
 
 
 def recovery_strategies(*, timing, alignment, has_entity, dispatches, limit):
+    if alignment:
+        return ("rebuild_caption_alignment", "verify_alignment")
     if dispatches >= limit:
         return ()
     if timing:
         return ("compact",)
-    if alignment:
-        return ()
-    return ("pronunciation", "rephrase", "spoken_name_rephrase") if has_entity else ("rephrase",)
+    return (("pronunciation", "rephrase", "spoken_name_rephrase", "phrase_restructure", "name_boundary")
+            if has_entity else ("rephrase", "phrase_restructure"))
 
 
 def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None):

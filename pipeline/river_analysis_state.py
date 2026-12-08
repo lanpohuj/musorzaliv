@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 from threading import Lock
+from time import time
 from uuid import uuid4
 
 from .twitch_editor import read_json, write_json
@@ -25,6 +26,12 @@ class RiverUncertain(RiverAnalysisStop):
         super().__init__(f"River: результат запроса неизвестен{reason}{where}. "
                          "River мог обработать и списать средства за запрос. "
                          "Готовые результаты сохранены. Подтвердите повтор только этого запроса.")
+
+
+class RiverUnavailable(RiverAnalysisStop):
+    def __init__(self, status):
+        reason = "ограничил частоту запросов" if status == 429 else "временно недоступен"
+        super().__init__(f"River {reason}. Проверенные результаты и очередь сохранены.")
 
 
 def positive_env(name, default):
@@ -60,12 +67,16 @@ class RiverAnalysisState:
 
     def check(self, cache_id, confirmed, request_scope=None):
         with self.lock:
-            pending = self._read()["pending"]
+            state = self._read()
+            pending = state["pending"]
         for key, row in pending.items():
             if key == cache_id and confirmed == row["token"]:
                 continue
             if key == cache_id or (request_scope and row.get("request_scope") == request_scope):
                 raise RiverUncertain(row, row.get("error_type"))
+        deferred = state.get("provider_backoff", {})
+        if deferred.get("until", 0) > time():
+            raise RiverUnavailable(deferred["status"])
 
     def event(self, cache_id, stage, decision, details, metrics):
         if stage not in {"ai_dispatch", "ai_attempt"}:
@@ -87,6 +98,10 @@ class RiverAnalysisState:
                 if details.get("request_scope"):
                     pending[cache_id]["request_scope"] = details["request_scope"]
             elif cache_id in pending:
+                status = metrics.get("http_status")
+                if decision == "failed" and status in {429, 502, 503, 504}:
+                    state["provider_backoff"] = dict(
+                        status=status, until=time()+max(2, metrics.get("retry_after_seconds") or 5))
                 if metrics.get("safe_rejection"):
                     state["spent"] -= pending.pop(cache_id)["projected_usd"]
                 elif decision == "response":
