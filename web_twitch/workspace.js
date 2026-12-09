@@ -209,11 +209,18 @@ function renderWorkspace(job) {
   const pending = selected.filter(c => c.can_prepare);
   const availableToRender = selected.filter(c => c.restyle_ready && !c.appearance_current);
   const attention = selected.filter(c => !studioExport(c) && !c.can_prepare && !c.restyle_ready);
-  const counts = "Найдено: " + items.length + " · Выбрано: " + selected.length + " · Готово: " + ready.length;
-  if ($("workspace-counts").textContent !== counts) $("workspace-counts").textContent = counts;
+  const retryScheduled = job.status === "paused" && Boolean(job.provider_retry?.next_retry_at);
+  const inProduction = selected.filter(c => !c.appearance_current &&
+    (job.prepare_focus_ids == null || job.prepare_focus_ids.includes(c.id)));
+  const counts = ["Найдено: " + items.length, "Выбрано: " + selected.length, "Готово: " + ready.length];
+  if (inProduction.length && job.status === "automating") counts.push("В обработке: " + inProduction.length);
+  if (inProduction.length && retryScheduled) counts.push("Ожидают продолжения: " + inProduction.length);
+  const countText = counts.join(" · ");
+  if ($("workspace-counts").textContent !== countText) $("workspace-counts").textContent = countText;
   $("project-summary").hidden = false;
   $("project-summary").textContent = selected.length ? "Готово " + ready.length + " из " + selected.length : "Подборка пуста";
-  if (!busy && ["review","scripted","preview","done"].includes(job.status)) $("phase").textContent = "Подборка клипов";
+  if (!busy && ["review","scripted","preview","done"].includes(job.status) &&
+      !["completed","partial_result","unresolved"].includes(job.production_status)) $("phase").textContent = "Подборка клипов";
   $("workspace-empty").hidden = Boolean(job.exports?.length);
   const issues = new Map();
   for (const row of job.auto_issues || []) issues.set(row.id,[row.title,row.reason]);
@@ -221,7 +228,7 @@ function renderWorkspace(job) {
     const reason = c.manual_error || job.restyle_issues?.[c.id];
     if (reason && !issues.has(c.id)) issues.set(c.id,[c.overlay_title?.text || c.title,reason]);
   }
-  const signature = JSON.stringify([busy, items.map(i => [i.key,i.story?.decision,studioTitle(i),
+  const signature = JSON.stringify([busy, retryScheduled, items.map(i => [i.key,i.story?.decision,studioTitle(i),
     i.clip?.selected,i.clip?.start,i.clip?.end,Boolean(i.clip?.appearance),studioTechnical(i.clip),i.clip?.can_prepare,studioExport(i.clip)?.file]),
     [...issues], availableToRender.map(c => c.id), job.status]);
   if (workspace.cards !== signature) {
@@ -239,7 +246,7 @@ function renderWorkspace(job) {
     if (selected.some(c => !c.appearance_current)) {
       const build = button("Подготовить и собрать выбранные",() =>
         studioAssemble(selected.map(c => c.id)),"primary");
-      build.disabled = busy;
+      build.disabled = busy || retryScheduled;
       actions.push(build);
     }
     if (issues.size || attention.length) actions.push(button("Подробнее",studioDiagnostics));
