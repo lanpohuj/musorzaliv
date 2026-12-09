@@ -267,3 +267,58 @@ class RiverTimeoutTests(unittest.TestCase):
                 job.update(status="analyzing")
                 supervise(job, command=lambda _: self.fail("worker started after budget was exhausted"))
                 self.assertIn("общий бюджет времени", job.read()["error"])
+
+
+class ScheduledStudioRecoveryTests(unittest.TestCase):
+    def test_restarts_waiting_job_once_and_preserves_its_budget(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from pipeline.twitch_workflow import Jobs
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            studio = Jobs(root / "jobs", root / "out")
+            job = studio.create("", "Resume")
+            job.update(operation="assemble", status="automating", prepare_budget_limit=.30,
+                       auto_stage="preview", river_uncertain={"token": "unconfirmed"})
+            job.defer_retry("river", "Rate limited", now=100, not_before=140)
+            studio.close()
+            restarted = Jobs(root / "jobs", root / "out")
+            try:
+                with patch.object(restarted.worker, "submit") as submit:
+                    restarted.recover()
+                    restarted.resume_due(now=139.)
+                    submit.assert_not_called()
+                    restarted.resume_due(now=140.)
+                    restarted.resume_due(now=141.)
+                    self.assertEqual(submit.call_count, 1)
+                state = job.read()
+                self.assertEqual(state["status"], "automating")
+                self.assertEqual(state["prepare_budget_limit"], .30)
+                self.assertEqual(state["river_uncertain"], {"token": "unconfirmed"})
+                self.assertIsNone(state["river_retry_confirmation"])
+            finally:
+                restarted.close()
+
+    def test_pausing_a_scheduled_retry_survives_restart(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from pipeline.twitch_workflow import Jobs
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            studio = Jobs(root / "jobs", root / "out")
+            try:
+                job = studio.create("", "Pause")
+                job.update(operation="load", status="loading")
+                job.defer_retry("source", "No network", now=100)
+                studio.pause_analysis(job)
+                with patch.object(studio.worker, "submit") as submit:
+                    studio.resume_due(now=200.)
+                    submit.assert_not_called()
+                self.assertEqual(job.read()["status"], "paused")
+                self.assertIsNone(job.read()["provider_retry"]["next_retry_at"])
+            finally:
+                studio.close()

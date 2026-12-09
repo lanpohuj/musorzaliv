@@ -1,11 +1,12 @@
 """Persistent spending reservations for an automatic Studio job."""
 from contextvars import ContextVar
 import math
+from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
 from .river_analysis_state import RiverAnalysisStop, RiverUncertain, RiverUnavailable
-from .speech_integrity import write_json
+from .speech_integrity import source_hash, write_json
 from .twitch_editor import read_json
 
 active_budget = ContextVar("studio_job_budget", default=None)
@@ -86,7 +87,7 @@ def reopen_audio_checks(clips, focus):
     from . import translation_coverage as coverage
 
     for clip in clips:
-        if focus is None or clip["id"] not in focus:
+        if not clip.get("selected") or (focus is not None and clip["id"] not in focus):
             continue
         blocks = clip.get("translation_blocks", [])
         for block in blocks:
@@ -154,9 +155,12 @@ def publish_ready(worker):
 
     state = worker.read()
     focus = state.get("prepare_focus_ids")
+    manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
     ready_ids = [c["id"] for c in state["clips"] if c["selected"] and worker.exportable_preview(state, c)
                  and (focus is None or c["id"] in focus)
-                 and not c.get("dub_gaps") and not c.get("manual_error")]
+                 and not c.get("dub_gaps") and not c.get("manual_error")
+                 and (not state.get("studio_finalize") or not current_batch_export(
+                     worker, state, c, manifest.get(c["id"])))]
     if not ready_ids:
         return state, {}
     worker.update(export_focus_ids=ready_ids)
@@ -185,9 +189,18 @@ def publish_ready(worker):
 
 
 def current_batch_export(worker, state, clip, entry):
-    return (entry and entry.get("file") and entry.get("qa_status") == "passed"
-            and (worker.output / entry["file"]).is_file()
-            and worker.matches_preview_identity(state, clip, entry.get("render_identity")))
+    filename = (entry or {}).get("file")
+    if (not filename or Path(filename).name != filename or entry.get("qa_status") != "passed"
+            or not worker.matches_preview_identity(state, clip, entry.get("render_identity"))):
+        return False
+    output = worker.output / filename
+    proof = read_json(output.with_suffix(".sync.json")) or {}
+    if proof.get("key") != entry.get("render_identity") or not proof.get("mp4_sha256"):
+        return False
+    try:
+        return output.is_file() and source_hash(output) == proof["mp4_sha256"]
+    except OSError:
+        return False
 
 
 def run(job):
@@ -278,9 +291,10 @@ def run(job):
                         clips.append(clip)
                 worker.update(clips=clips)
             if state.get("review_before_preparation"):
-                job.update(status="review", auto_stage="review", progress=None, error=None)
+                job.update(status="review", auto_stage="review", progress=None, error=None,
+                           production_status="awaiting_selection", provider_retry=None)
                 return
-            worker.update(auto_stage="script")
+            state = worker.update(auto_stage="script")
         if state.get("studio_finalize"):
             reopen_audio_checks(state["clips"], focus)
             worker.update(clips=state["clips"])
@@ -293,7 +307,7 @@ def run(job):
             except BudgetExceeded as error:
                 blocked = error
             except RiverAnalysisStop as error:
-                if not state.get("batch_editorial_titles"):
+                if not state.get("batch_editorial_titles") and not state.get("studio_finalize"):
                     raise
                 blocked = error
             if blocked is None:
@@ -305,7 +319,7 @@ def run(job):
         if blocked is None and job.read()["auto_stage"] == "recovery":
             current = job.read()
             retry = {clip["id"] for clip in current["clips"]
-                     if focus is not None and clip["id"] in focus and clip["selected"]
+                     if (focus is None or clip["id"] in focus) and clip["selected"]
                      and clip.get("tts_issues") and not worker.exportable_preview(current, clip)}
             if retry:
                 worker.progress("Автоматически исправляем проблемные реплики", 0, len(retry))
@@ -319,14 +333,22 @@ def run(job):
             ready = {c["id"] for c in current["clips"] if c["id"] in focus and c["selected"]
                      and not c.get("dub_gaps") and not c.get("manual_error")
                      and worker.exportable_preview(current, c)}
-            if blocked is not None:
-                job.update(status="paused", error=str(blocked), progress=None)
+            deferred = current.get("river_deferred")
+            if blocked is not None or deferred:
+                safe_retry = worker.river_state.safe_retry_at() if deferred or isinstance(blocked, RiverUnavailable) else None
+                if safe_retry is not None and not isinstance(blocked, BudgetExceeded):
+                    job.defer_retry("river", deferred or str(blocked), not_before=safe_retry, auto_stage="script")
+                else:
+                    job.update(status="paused", error=deferred or str(blocked), progress=None,
+                               production_status="waiting_for_resources" if isinstance(blocked, BudgetExceeded) else "unresolved")
                 return
             issues = [row for row in current.get("auto_issues", []) if row["id"] not in focus]
             issues.extend(dict(id=c["id"], title=c["title"], status="NEEDS_ATTENTION",
                                reason=c.get("manual_error") or "Звук требует проверки.")
                           for c in current["clips"] if c["id"] in focus and c["id"] not in ready)
             job.update(status="preview" if ready else "review", auto_stage="finished",
+                       production_status="prepared" if ready and not issues else "partial_result" if ready else "unresolved",
+                       studio_finalize=False, repair_delivery=False, provider_retry=None,
                        auto_issues=issues, progress=None, prepare_focus_ids=None, auto_retry_clip=None,
                        export_focus_ids=None, error=f"Требуют внимания: {len(issues)}" if issues else None)
             return
@@ -350,20 +372,22 @@ def run(job):
                 worker.update(reuse_translations_only=state.get("reuse_translations_only", False))
         state, exported = publish_ready(worker)
         already_exported = set()
-        if focus is not None and state.get("studio_finalize"):
+        if state.get("studio_finalize"):
             manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
             selected = [clip for clip in state["clips"] if clip["selected"]]
             already_exported = {clip["id"] for clip in selected
                                 if current_batch_export(worker, state, clip, manifest.get(clip["id"]))}
             if selected and len(already_exported) == len(selected):
                 blocked = None
-        files = list(dict.fromkeys([*(state.get("files") or []), *exported.values()])) if focus is not None else list(exported.values())
+        files = (list(dict.fromkeys([*(state.get("files") or []), *exported.values()]))
+                 if focus is not None or already_exported else list(exported.values()))
         issues = ([row for row in state.get("auto_issues", [])
                    if row["id"] not in focus and row["id"] not in already_exported] if focus is not None else
                   [dict(id=row["story_id"], title=row["title"], status="NEEDS_ATTENTION", reason=row["review_error"])
                    for row in state.get("story_map", {}).get("parts", []) if row.get("review_error")])
         for clip in state["clips"]:
-            if not clip["selected"] or clip["id"] in exported or (focus is not None and clip["id"] not in focus):
+            if (not clip["selected"] or clip["id"] in exported or clip["id"] in already_exported
+                    or (focus is not None and clip["id"] not in focus)):
                 continue
             gaps = clip.get("dub_gaps")
             reason = clip.get("manual_error") or (f"Разрыв озвучки в интервалах {gaps}" if gaps
@@ -371,7 +395,15 @@ def run(job):
             status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
         if blocked is not None:
+            safe_retry = worker.river_state.safe_retry_at() if deferred or isinstance(blocked, RiverUnavailable) else None
+            if safe_retry is not None and not isinstance(blocked, BudgetExceeded):
+                job.defer_retry("river", deferred or str(blocked), not_before=safe_retry,
+                                auto_stage="script", files=files, auto_issues=issues, export_focus_ids=None,
+                                reuse_translations_only=False, river_resume_stage=None)
+                return
             job.update(status="paused", files=files, export_focus_ids=None,
+                       production_status=("waiting_for_resources" if isinstance(blocked, BudgetExceeded)
+                                          else "partial_result" if files else "unresolved"),
                        error=state.get("river_deferred") or str(blocked), progress=None,
                        **({"auto_issues": issues} if state.get("studio_finalize") and focus is not None else {}),
                        **({"auto_stage": state.get("river_resume_stage") or "preview",
@@ -380,7 +412,7 @@ def run(job):
             return
         notice = f"Требуют внимания: {len(issues)}" if issues else None
         partial_result = False
-        if focus is not None and state.get("batch_editorial_titles"):
+        if state.get("studio_finalize") or state.get("batch_editorial_titles"):
             manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
             selected = [clip for clip in state["clips"] if clip["selected"]]
             ready = sum(bool(current_batch_export(worker,state,clip,manifest.get(clip["id"]))) for clip in selected)
@@ -389,13 +421,18 @@ def run(job):
                 notice = f"Готово {ready} из {len(selected)}. Требуют исправления: {len(selected)-ready}"
         if not files and not issues:
             notice = "Не найдено эпизодов, прошедших редакционную проверку."
-        job.update(status="review" if issues or partial_result else "done",
+        incomplete = bool(issues) or partial_result
+        if incomplete:
+            production_status = "partial_result" if files else "unresolved"
+        else:
+            production_status = "completed" if files else "no_candidates"
+        job.update(status="review" if incomplete else "done", production_status=production_status, provider_retry=None,
                    auto_stage="finished", export_focus_ids=None, auto_retry_clip=None,
                    auto_issues=issues, files=files, error=notice, progress=None, prepare_focus_ids=None,
                    **({"studio_finalize":False, "repair_delivery":False, "reuse_translations_only":False,
                        "studio_finalized":True, "prepare_progress":None} if state.get("studio_finalize") else {}))
     except BudgetExceeded as error:
-        job.update(status="paused", error=str(error), progress=None)
+        job.update(status="paused", error=str(error), progress=None, production_status="waiting_for_resources")
     finally:
         active_budget.reset(scope)
         assemble_dub_verification.reset(verification)

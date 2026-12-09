@@ -70,6 +70,91 @@ def reference_variants(display, expected, source):
         yield variant
 
 
+FINAL_DEVOICING = str.maketrans("бвгджз", "пфктшс")
+
+
+def localized_name_variants(text, phonetic, source):
+    """Compare constrained sound spellings only inside one source-attested name."""
+    canonical = phonetic.get("canonical_name", "")
+    spoken = reference(phonetic.get("spoken_form", "")).split()
+    if not canonical or not spoken or not re.search(rf"(?<!\w){re.escape(canonical)}(?!\w)", source, re.I):
+        return
+    words = reference(text).split()
+    offsets = [i for i in range(len(words)) if words[i:i + len(spoken)] == spoken]
+    if len(offsets) != 1:
+        return
+    offset = offsets[0]
+    variants = {}
+    for i, word in enumerate(spoken, offset):
+        simple = re.sub(r"([бвгджзклмнпрстфхцчшщ])\1", r"\1", word)
+        for reduced in {word, simple}:
+            for candidate in {reduced, reduced[:-1] + reduced[-1].translate(FINAL_DEVOICING)}:
+                if candidate != word and candidate not in CRITICAL_FORMS and word not in CRITICAL_FORMS:
+                    variants.setdefault(i, set()).add(candidate)
+    for i, forms in variants.items():
+        for variant in sorted(forms):
+            yield " ".join([*words[:i], variant, *words[i + 1:]]), (i,)
+    # Compare a single post-tonic /o/ candidate. Its stress and independent
+    # readings must be checked from this WAV before the candidate can pass.
+    for i, word in enumerate(spoken, offset):
+        vowels = [j for j, letter in enumerate(word) if letter in "аеёиоуыэюя"]
+        if len(vowels) < 2 or word[vowels[-1]] != "о" or word in CRITICAL_FORMS:
+            continue
+        j = vowels[-1]
+        reduced = word[:j] + "а" + word[j + 1:]
+        if reduced in CRITICAL_FORMS:
+            continue
+        revised = [sorted(variants[k])[0] if k in variants else item for k, item in enumerate(words)]
+        revised[i] = reduced
+        yield " ".join(revised), tuple(sorted({*variants, i}))
+    if len(variants) > 1:
+        combined = [sorted(variants[i])[0] if i in variants else word for i, word in enumerate(words)]
+        yield " ".join(combined), tuple(variants)
+
+
+def measured_vowel_reduction(path, logits, vocab, expected, variant, readings, free_reading):
+    """Require the reduced vowel to be quieter than the preceding vowel in the same name."""
+    words = reference(expected).split()
+    candidate = variant.split()
+    reductions = [(i, j) for i, word in enumerate(words) if len(word) == len(candidate[i])
+                  for j, (old, new) in enumerate(zip(word, candidate[i])) if (old, new) == ("о", "а")]
+    if not reductions:
+        return []
+    from faster_whisper.audio import decode_audio
+
+    fit = align(logits, vocab, variant)
+    if fit is None:
+        return None
+    samples = decode_audio(str(path), sampling_rate=16000)
+    independent = [reference(reading).split() for reading in readings]
+    freely_decoded = reference(free_reading).split()
+    evidence = []
+    for i, j in reductions:
+        if not any(words[i] in reading and candidate[i] not in reading for reading in independent):
+            return None
+        if candidate[i] not in freely_decoded and not any(
+                candidate[i] in reading and words[i] not in reading for reading in independent):
+            return None
+        preceding = max(index for index in range(j) if words[i][index] in "аеёиоуыэюя")
+        offset = sum(map(len, candidate[:i]))
+        stress_frame = fit["peaks"][offset + preceding][0]
+        reduction_frame = fit["peaks"][offset + j][0]
+        if reduction_frame - stress_frame < 3:
+            return None
+
+        def rms(frame):
+            center = round((frame + .5) * len(samples) / len(logits))
+            window = samples[max(0, center - 480):center + 480]
+            return float(np.sqrt(np.mean(window**2)))
+
+        stressed, reduced = rms(stress_frame), rms(reduction_frame)
+        if stressed < .01 or stressed < 2.2 * reduced:
+            return None
+        evidence.append(dict(word=words[i], audible=candidate[i], stressed_frame=stress_frame,
+                             reduced_frame=reduction_frame, stressed_rms=stressed, reduced_rms=reduced))
+    return evidence
+
+
 def entity_readings(readings, phonetic, target):
     if not phonetic:
         return readings
@@ -158,7 +243,7 @@ def agreed_words(text, readings):
     return {index for index, count in votes.items() if count >= 2}
 
 
-def assess(logits, vocab, text, duration, *, independent_readings=()):
+def assess(logits, vocab, text, duration, *, independent_readings=(), strong_words=()):
     text = reference(text)
     fit = align(logits, vocab, text)
     if fit is None or not duration > 0:
@@ -183,7 +268,7 @@ def assess(logits, vocab, text, duration, *, independent_readings=()):
         typical = sum(value >= -2.5 for value in margins)
         if typical == len(margins):
             return True
-        return (i in common and word["word"] not in CRITICAL_FORMS and min(margins) >= -13.
+        return (i not in strong_words and i in common and word["word"] not in CRITICAL_FORMS and min(margins) >= -13.
                 and typical >= max(1, len(margins)*2/3))
     unsupported = [i for i, word in enumerate(words) if not supported(i, word)]
     # A free CTC read containing additional critical terms is counter-evidence,

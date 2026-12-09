@@ -86,7 +86,17 @@ async function json(path, options = {}) {
   const controller = timeoutMs ? new AbortController() : null;
   const timer = controller && setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await api(path, controller ? {...request, signal: controller.signal} : request);
+    const params = controller ? {...request, signal: controller.signal} : request;
+    let response;
+    try {
+      response = await api(path, params);
+    } catch (error) {
+      if (error.code !== "stale-token" || path === "/jobs") throw error;
+      const settings = await json("/status", {timeoutMs: 1500});
+      if (typeof settings.token !== "string") throw error;
+      state.token = settings.token;
+      response = await api(path, params);
+    }
     try {
       return await response.json();
     } catch (error) {
@@ -244,10 +254,14 @@ function apply(job, keepDraft = false, fromPoll = false) {
   $("project").hidden = false;
   const autoPhases = { analysis: "Поиск сюжетов", script: "Перевод и озвучка", preview: "Монтаж",
     recovery: "Автоматически исправляем проблемные реплики", export: "Проверка качества" };
+  const scheduledRetry = job.status === "paused" && job.provider_retry?.next_retry_at;
   const automaticLabel = job.status === "automating" ? autoPhases[job.auto_stage]
-    : job.auto_stage === "finished" ? (job.auto_issues?.length ? "Обработка завершена с замечаниями" : "Готово")
+    : job.auto_stage === "finished" ? (job.auto_issues?.length ? "Часть клипов требует исправления" : "Готово")
     : null;
-  $("phase").textContent = (job.automatic_mode && automaticLabel) || (job.status === "analyzing" && job.analysis_mode === "stories"
+  $("phase").textContent = (scheduledRetry ? "Ожидаем автоматического продолжения" :
+    job.production_status === "partial_result" ? "Часть клипов готова" :
+    job.production_status === "waiting_for_resources" ? "Нужны ресурсы для продолжения" : null)
+    || (job.automatic_mode && automaticLabel) || (job.status === "analyzing" && job.analysis_mode === "stories"
     ? "Построение сюжетной карты" : phases[job.status] || job.status);
   $("title").textContent = shortJobLabel(job.source_title || job.label);
   const progress = job.progress;
@@ -279,8 +293,11 @@ function apply(job, keepDraft = false, fromPoll = false) {
       ? {...job.analysis_stats, story_parts: job.story_map.parts.length} : job.analysis_stats).replace(/^ · /, "")]
       .filter(Boolean).join(" · ");
   const batchResult = job.operation === "assemble" && ["review", "paused", "failed"].includes(job.status);
+  if (scheduledRetry) note.textContent = job.provider_retry.kind === "source"
+    ? "Загрузка прервалась. Studio автоматически попробует продолжить."
+    : "Сервис временно недоступен. Studio автоматически продолжит обработку, когда это будет безопасно.";
   note.hidden = !note.textContent || Boolean((job.clips?.length || job.story_map?.parts?.length)
-    && !job.source_error && !batchResult);
+    && !job.source_error && !batchResult && !scheduledRetry);
   const setup = $("setup");
   setup.hidden = !job.source_info || active.has(job.status) || job.status === "done" || job.status === "failed";
   if (!setup.hidden) {
@@ -662,6 +679,10 @@ function renderActions() {
   primary.replaceChildren();
   advanced.replaceChildren();
   const add = (label, name, style) => panel.append(button(label, () => action(name), style));
+  if (job.status === "paused" && job.provider_retry?.next_retry_at) {
+    add("Приостановить автоматический повтор", "pause");
+    return;
+  }
   if (job.automatic_mode && !["review","finished"].includes(job.auto_stage) && job.source_info && ["review", "source_ready", "failed", "paused"].includes(job.status)) {
     if (job.automatic_mode === "manual" && !job.clips?.length) {
       manualActions(panel);
@@ -774,7 +795,7 @@ function renderActions() {
 }
 
 function actionSignature() {
-  return [$("dubbing").checked, state.job.status, state.job.highlight_trace, state.job.river_uncertain?.token, state.job.pause_requested, Object.keys(state.job.batches_stats || {}).length, state.job.batches?.length, !!state.job.previewDirty,
+  return [$("dubbing").checked, state.job.status, state.job.highlight_trace, state.job.river_uncertain?.token, state.job.pause_requested, state.job.provider_retry?.next_retry_at, Object.keys(state.job.batches_stats || {}).length, state.job.batches?.length, !!state.job.previewDirty,
     state.draft.some((clip) => clip.selected && !clip.scripted)].join(":");
 }
 
@@ -1930,7 +1951,8 @@ $("advanced-editor").addEventListener("toggle", () => {
 
 let polling = false;
 setInterval(async () => {
-  if (polling || state.busy || !state.job || !active.has(state.job.status)) return;
+  if (polling || state.busy || !state.job ||
+      (!active.has(state.job.status) && !state.job.provider_retry?.next_retry_at)) return;
   const generation = state.generation;
   const id = state.id;
   polling = true;

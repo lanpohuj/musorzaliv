@@ -226,3 +226,53 @@ class DubAcousticMediaTests(unittest.TestCase):
                          work, output, voice=track, cues=cues, title="У ворот")
             self.assertTrue(media.probe(output).audio)
             media.ffmpeg("-xerror", "-i", str(output), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-")
+
+
+class EntitySoundTests(unittest.TestCase):
+    def test_only_the_attested_occurrence_can_use_final_devoicing(self):
+        from pipeline.dub_acoustics import localized_name_variants
+
+        entity = dict(canonical_name="Bright Road", spoken_form="Брайт Роуд")
+        self.assertEqual(
+            list(localized_name_variants("Сверни на Брайт Роуд. Дальше есть пруд.", entity,
+                                         "Turn onto Bright Road. There is a pond.")),
+            [("сверни на брайт роут дальше есть пруд", (3,))])
+        self.assertEqual(list(localized_name_variants("Сверни на Брайт Роуд.", entity,
+                                                      "Turn onto Bright Row.")), [])
+
+    def test_devoiced_name_still_needs_its_final_consonant_and_negation(self):
+        from pipeline.dub_acoustics import localized_name_variants
+
+        entity = dict(canonical_name="Bright Road", spoken_form="Брайт Роуд")
+        (reference, changed), = localized_name_variants("Не сверни на Брайт Роуд", entity, "Avoid Bright Road")
+        vocab = {ch: i for i, ch in enumerate(["<pad>", "|", *sorted(set(reference.replace(" ", "")))])}
+        for actual, valid in [(reference, True), (reference.removeprefix("не "), False),
+                              (reference.removesuffix("т"), False), (reference + " не", False)]:
+            path = [frame for ch in actual.replace(" ", "|") for frame in (0, vocab[ch], vocab[ch], 0)]
+            logits = np.full((len(path), len(vocab)), -10.)
+            logits[np.arange(len(path)), path] = 0.
+            with self.subTest(actual=actual):
+                self.assertEqual(assess(logits, vocab, reference, len(path)*.02,
+                                        independent_readings=(reference, reference),
+                                        strong_words=changed)["verified"], valid)
+
+    def test_reduction_needs_canonical_reading_and_measured_vowel_contrast(self):
+        from unittest.mock import patch
+        from pipeline.dub_acoustics import measured_vowel_reduction
+
+        variant = "рошан"
+        vocab = {ch: i for i, ch in enumerate(["<pad>", "|", *variant])}
+        frames = [frame for ch in variant for frame in (0, vocab[ch], 0, 0, 0)]
+        logits = np.full((len(frames), len(vocab)), -10.)
+        logits[np.arange(len(frames)), frames] = 0.
+        with patch("faster_whisper.audio.decode_audio") as decode:
+            samples = np.full(len(frames)*320, .03, dtype=np.float32)
+            samples[1400:2400] = .3
+            decode.return_value = samples
+            self.assertTrue(measured_vowel_reduction("fixture.wav", logits, vocab, "рошон",
+                                                    variant, ["Рошон"], variant))
+            self.assertIsNone(measured_vowel_reduction("fixture.wav", logits, vocab, "рошон",
+                                                       variant, ["Рошар"], variant))
+            samples[1400:2400] = .03
+            self.assertIsNone(measured_vowel_reduction("fixture.wav", logits, vocab, "рошон",
+                                                       variant, ["Рошон"], variant))

@@ -106,6 +106,19 @@ class Job:
     def source(self) -> Path:
         return self.folder / self.read()["source"]
 
+    def defer_retry(self, kind, reason, *, not_before=0., now=None, **changes):
+        now = time() if now is None else now
+        state = self.read()
+        operation = state["operation"]
+        previous = state.get("provider_retry") or {}
+        attempts = previous.get("attempts", 0) if previous.get("operation") == operation else 0
+        scheduled = attempts < 4 and not self.pause_marker.exists()
+        retry = dict(kind=kind, operation=operation, attempts=attempts,
+                     next_retry_at=max(not_before, now + 15 * 2**attempts) if scheduled else None)
+        status = "waiting_for_provider" if scheduled else "unresolved"
+        return self.update(status="paused", production_status=status, provider_retry=retry,
+                           error=reason, progress=None, **changes)
+
     def progress(self, message: str, done: int, total: int) -> None:
         self.update(progress={"message": message, "done": done, "total": total})
 
@@ -246,6 +259,10 @@ class Job:
     @property
     def pause_marker(self):
         return self.folder / "analysis.pause"
+
+    @property
+    def shutdown_marker(self):
+        return self.folder / "analysis.shutdown"
 
     def analyze(self, *, source_transcript: list | None = None) -> None:
         if self.read().get("analysis_mode") == "stories":
@@ -1758,7 +1775,7 @@ class Job:
                             and any("felipe" in row["english"].casefold() for row in adjacent)):
                         verified_english += " (Felipe)"
                 def synthesize_turn(line, *, alternate_take=False, cache_only=False, pronunciation_text=None,
-                                    recheck_audio=False, verification_mode=None):
+                                    recheck_audio=False, verification_mode=None, delivery_parts=None):
                     nearby = [item["english"] for item in delivery[max(0,i-1):i+2] if item is not turn]
                     label_reading = line.get("phonetic_repair") or {}
                     kwargs = dict(available_end=available_end, russian_pronunciation=auto,
@@ -1768,6 +1785,7 @@ class Job:
                                   **({"verified_english": verified_english} if studio and verified_english else {}),
                                   **({"recheck_audio": True} if recheck_audio else {}),
                                   **({"verification_mode": verification_mode} if verification_mode else {}),
+                                  **({"delivery_parts": delivery_parts} if delivery_parts else {}),
                                   **({} if captions_enabled else {"build_captions": False}))
                     args = (line, data["voices"][role], work, fish, None, speech)
                     if label_reading.get("prefer_cached") and not pronunciation_text:
@@ -1891,10 +1909,6 @@ class Job:
                             known_entities = [row for row in dictionary.values()
                                               if row["source_sha256"] == fingerprint
                                               and row["verification_status"] == "verified"]
-                            spent = len(journal.get("revisions", [])) + bool(journal.get("pronunciation_attempt"))
-                            if not error.acoustic_evidence and (spent >= limit or len(rejected) >= limit):
-                                record("TERMINAL_FAILURE", reason="recovery_limit", cause=decision.cause)
-                                raise
                             source_labels = []
 
                             def propose(strategy=None, acoustics=None):
@@ -1917,56 +1931,90 @@ class Job:
                                             cached_candidates[editor.stable_id(candidate)] = candidate
                                 for candidate in cached_candidates.values():
                                     yield candidate, True
-                                acoustic = error.acoustic_evidence
-                                if error.alignment:
-                                    for action in ("REBUILD_CAPTION_ALIGNMENT", "VERIFY_WITH_ALIGNMENT"):
-                                        yield dict(local_action=action, explanation="Восстанавливаем границы слов"), True
-                                    return
-                                if not acoustic:
-                                    yield propose(), False
-                                    return
-                                diagnostics = {k: acoustic.get(k) for k in (
-                                    "method", "free_reading", "independent_reading", "score", "similarity")}
-                                words = acoustic.get("words", [])
-                                diagnostics["disputed_words"] = [words[index] for index in acoustic.get("unsupported", [])]
-                                has_entity = bool(re.search(r"\b[A-Za-z]{2,}", turn["russian"]) or re.search(
-                                    r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", repair_block["source_text"]))
+                                from .source_ocr import collect
+
+                                evidence_source = verified_english or repair_block["source_text"]
+                                has_entity = bool(turn.get("phonetic_repair") or
+                                    re.search(r"\b[A-Za-z]{2,}", turn["russian"]) or
+                                    re.search(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", evidence_source))
                                 if has_entity and not compact:
-                                    from .source_ocr import collect
                                     source_labels.extend(collect(
                                         self.folder, self.source, fingerprint, block_id=repair_block["id"],
-                                        transcript=verified_english or repair_block["source_text"],
-                                        start=clip["start"]+turn["start"], end=clip["start"]+turn["end"]))
+                                        transcript=evidence_source, start=clip["start"]+turn["start"],
+                                        end=clip["start"]+turn["end"]))
                                 strategy_limit = min(4, limit + 2)
-                                self.progress("Проверяем озвучку и исправляем проблемные реплики",
+                                self.progress("Автоматически исправляем произношение",
                                               *(data.get("prepare_progress") or [0, 1]))
-                                strategies = dub_recovery.recovery_strategies(
-                                    timing=compact, alignment=error.alignment, has_entity=has_entity,
-                                    dispatches=0, limit=strategy_limit)
-                                if source_labels and diagnostics["disputed_words"] and turn.get("phonetic_repair"):
-                                    strategies = (*strategies, "phonetic_component")
-                                evidence_id = editor.stable_id([
-                                    repair_block["id"], verified_english or repair_block["source_text"],
-                                    repair_block["adapted_text"], error.synthesis_text, error.wav_sha256,
-                                    data["voices"][role], fish.model, error.readings, diagnostics, source_labels,
-                                    decision.cause,
-                                ])
-                                plans = versions.setdefault(evidence_id, {})
-                                journal["job_id"] = self.id
-                                journal["clip_id"] = clip["id"]
-                                journal["block_id"] = repair_block["id"]
-                                journal["source_fingerprint"] = editor.stable_id(repair_block["source_text"])
-                                journal["translation_fingerprint"] = editor.stable_id(repair_block["adapted_text"])
-                                journal["remaining_strategies"] = list(strategies)
-                                journal["evidence"] = diagnostics
+                                journal.update(job_id=self.id, clip_id=clip["id"], block_id=repair_block["id"],
+                                               source_fingerprint=editor.stable_id(repair_block["source_text"]),
+                                               translation_fingerprint=editor.stable_id(repair_block["adapted_text"]))
+                                original_pronunciation = turn.get("phonetic_repair")
+                                if original_pronunciation and not compact and error.acoustic_evidence:
+                                    recorded_forms = list(reversed(list(cached_candidates.values())))
+                                    matching_forms = [form for form in recorded_forms if isinstance(form, dict)
+                                        and form.get("display_text") == turn["russian"]
+                                        and form.get("canonical_name") == original_pronunciation["canonical_name"]]
+                                    attempted = journal.setdefault("structured_attempts", [])
+                                    for form in [*matching_forms, original_pronunciation]:
+                                        phrase_plan = dub_recovery.phrase_parts(form["tts_text"], form["spoken_form"])
+                                        if not phrase_plan:
+                                            continue
+                                        plan_id = editor.stable_id([phrase_plan, data["voices"][role], fish.model])
+                                        cached_only = plan_id not in attempted and len(attempted) >= 2
+                                        if not cached_only and plan_id not in attempted:
+                                            attempted.append(plan_id)
+                                            record("REPAIR", strategy="structured_phrases", revision=plan_id)
+                                        yield dict(form, delivery_parts=phrase_plan), cached_only
+                                        if journal.get("structured_alternate") in (None, plan_id) and not cached_only:
+                                            journal["structured_alternate"] = plan_id
+                                            record("REPAIR", strategy="structured_alternate", revision=plan_id)
+                                            yield dict(form, delivery_parts=phrase_plan, alternate_delivery=True), False
+
+                                tried = set()
                                 deferred = []
-                                for index, strategy in enumerate(strategies):
+                                while True:
+                                    acoustic = error.acoustic_evidence or {}
+                                    if error.alignment:
+                                        for action in ("REBUILD_CAPTION_ALIGNMENT", "VERIFY_WITH_ALIGNMENT"):
+                                            yield dict(local_action=action, explanation="Восстанавливаем границы слов"), True
+                                        break
+                                    if not acoustic and "guided" not in tried:
+                                        tried.add("guided")
+                                        if len(journal.get("revisions", [])) < limit:
+                                            yield propose(), False
+                                        if not error.acoustic_evidence:
+                                            break
+                                        continue
+                                    diagnostics = {k: acoustic.get(k) for k in (
+                                        "method", "free_reading", "independent_reading", "score", "similarity")}
+                                    words = acoustic.get("words", [])
+                                    diagnostics["disputed_words"] = [words[index] for index in acoustic.get("unsupported", [])]
+                                    diagnostics["word_readings"] = error.word_evidence
+                                    if journal.get("structured_failure"):
+                                        diagnostics["structured_failure"] = journal["structured_failure"]
+                                    strategies = dub_recovery.recovery_strategies(
+                                        timing=compact, alignment=False, has_entity=has_entity,
+                                        dispatches=0, limit=strategy_limit)
+                                    if source_labels and diagnostics["disputed_words"] and original_pronunciation:
+                                        strategies = (*strategies, "phonetic_component")
+                                    remaining = [item for item in strategies if item not in tried]
+                                    if not remaining:
+                                        break
+                                    strategy = remaining[0]
+                                    tried.add(strategy)
+                                    evidence_id = editor.stable_id([
+                                        repair_block["id"], evidence_source, repair_block["adapted_text"],
+                                        error.synthesis_text, error.wav_sha256, data["voices"][role], fish.model,
+                                        error.readings, diagnostics, source_labels, decision.cause,
+                                    ])
+                                    plans = versions.setdefault(evidence_id, {})
+                                    journal["evidence"] = diagnostics
                                     component_check = strategy == "phonetic_component"
                                     limit_reached = (len(journal.get("revisions", []))
                                                      + bool(journal.get("pronunciation_attempt"))
                                                      >= strategy_limit + component_check)
                                     journal["next_action"] = strategy
-                                    journal["remaining_strategies"] = list(strategies[index+1:])
+                                    journal["remaining_strategies"] = remaining[1:]
                                     record("PLAN", strategy=strategy)
                                     plan_key = ({"name_boundary": "name_boundary:semantic-v4",
                                                  "clear_name_delivery": "clear_name_delivery:semantic-v4",
@@ -2033,6 +2081,29 @@ class Job:
                                 kept_audio = True
                                 break
                             phonetic = candidate if isinstance(candidate, dict) else None
+                            phrase_plan = phonetic.get("delivery_parts") if phonetic else None
+                            if phrase_plan:
+                                alternate_delivery = bool(phonetic.get("alternate_delivery"))
+                                phonetic = {key: value for key, value in phonetic.items()
+                                            if key not in {"delivery_parts", "alternate_delivery"}}
+                                revised = dict(turn, phonetic_repair=phonetic)
+                                tts_text = phonetic["tts_text"]
+                                record("PLAN", strategy="structured_phrases")
+                                try:
+                                    path, spoken, captions = synthesize_turn(
+                                        revised, pronunciation_text=tts_text, delivery_parts=phrase_plan,
+                                        cache_only=cached_only, alternate_take=alternate_delivery)
+                                except dub_recovery.CachedTakeUnavailable:
+                                    continue
+                                except editor.DubVerificationError as revised_error:
+                                    failure = revised_error
+                                    record("VERIFY", result="blocked", reason=str(revised_error),
+                                           strategy="structured_phrases", readings=revised_error.readings)
+                                    journal["structured_failure"] = dict(readings=revised_error.readings,
+                                        acoustics=revised_error.acoustic_evidence, reason=str(revised_error))
+                                    # A failing individual block does not describe the full take.
+                                    continue
+                                break
                             component_check = False
                             if phonetic and phonetic.get("component_check"):
                                 phonetic = dict(phonetic)
@@ -2083,6 +2154,22 @@ class Job:
                                     path, spoken, captions = synthesize_turn(revised)
                             except editor.DubVerificationError as revised_error:
                                 failure = revised_error
+                                if studio:
+                                    previous = error
+                                    error = revised_error
+                                    compact = error.timing_status == dub_timing.TIMING_REVIEW
+                                    decision = dub_recovery.classify_failure(
+                                        turn["russian"], error.readings, timing=compact,
+                                        alignment=error.alignment, silent=error.silent)
+                                    old_proof = previous.acoustic_evidence or {}
+                                    new_proof = error.acoustic_evidence or {}
+                                    record("VERIFY", result="blocked", revision=revision, reason=str(error),
+                                           readings=error.readings, acoustic_evidence=error.acoustic_evidence)
+                                    record("UPDATE_EVIDENCE", **decision.record(),
+                                           previous_similarity=old_proof.get("similarity"),
+                                           current_similarity=new_proof.get("similarity"),
+                                           previous_unsupported=len(old_proof["unsupported"]) if "unsupported" in old_proof else None,
+                                           current_unsupported=len(new_proof["unsupported"]) if "unsupported" in new_proof else None)
                                 if studio or compact or revised_error.timing_status == dub_timing.TIMING_REVIEW:
                                     continue
                                 try:
@@ -2790,6 +2877,7 @@ class Jobs:
         self.analysis_worker = (ThreadPoolExecutor(max_workers=2, thread_name_prefix="studio-analysis")
                                 if isolate_analysis else None)
         self.analysis_jobs = {}
+        self.closed = False
 
     def _supervise_analysis(self, job):
         from .twitch_analysis_process import supervise
@@ -2807,10 +2895,11 @@ class Jobs:
                     self.analysis_jobs.pop(job.id, None)
 
     def close(self):
+        with self.lock:
+            self.closed = True
+            for job in self.analysis_jobs.values():
+                job.shutdown_marker.touch()
         if self.analysis_worker is not None:
-            with self.lock:
-                for job in self.analysis_jobs.values():
-                    job.pause_marker.touch()
             self.analysis_worker.shutdown(wait=True)
         self.worker.shutdown(wait=False)
 
@@ -2843,7 +2932,10 @@ class Jobs:
     def recover(self) -> None:
         for state in self.all(include_pending=True):
             if state["status"] == "automating":
-                self.worker.submit(self._run, self.get(state["id"]), "automatic")
+                job = self.get(state["id"])
+                record = job.update(river_retry_confirmation=None)
+                action = record.get("operation")
+                self.submit_job(job, action if action in {"automatic", "prepare", "assemble"} else "automatic")
                 continue
             if state["status"] in {"source_ready", "loading"}:
                 job = self.get(state["id"])
@@ -2854,12 +2946,20 @@ class Jobs:
                         continue
                     if record.get("automatic_mode") in {"stories", "highlights"}:
                         self.worker.submit(self._run, job, "auto-ready", self._continue_after_load)
+                        continue
+                if state["status"] == "loading":
+                    self.submit_job(job, "load")
+                    continue
             if state["status"] == "watching":
                 self.get(state["id"]).update(status="live_done", error="Наблюдение прервано при закрытии студии.", progress=None)
             elif state["status"] in BUSY.values():
                 job = self.get(state["id"])
-                if state["status"] == "analyzing" and job.pause_marker.exists():
-                    job.update(status="paused", live_pending=False, progress=None)
+                if state["status"] == "analyzing":
+                    if job.pause_marker.exists():
+                        job.update(status="paused", live_pending=False, progress=None)
+                    else:
+                        job.update(river_retry_confirmation=None)
+                        self.submit_job(job, "analyze")
                     continue
                 job.update(status="failed", live_pending=False, error="Приложение закрылось во время обработки. "
                                             "Успешные этапы сохранены, нажмите «Повторить этап».", progress=None)
@@ -2879,6 +2979,38 @@ class Jobs:
             else:
                 if pending:
                     job.update(river_uncertain=pending, error=str(RiverUncertain(pending, pending.get("error_type"))))
+
+    def resume_due(self, *, now=None):
+        now = time() if now is None else now
+        with self.lock:
+            if self.closed:
+                return
+            for record in self.root.glob("*/job.json"):
+                state = editor.read_json(record) or {}
+                retry = state.get("provider_retry") or {}
+                due = retry.get("next_retry_at")
+                action = retry.get("operation")
+                if (state.get("status") != "paused" or due is None or due > now
+                        or action != state.get("operation") or action not in BUSY):
+                    continue
+                job = self.get(state["id"])
+                if job.pause_marker.exists() or job.id in self.uploading or job.id in self.analysis_jobs:
+                    continue
+                job.update(status=BUSY[action], error=None, source_error=None,
+                           river_deferred=None, river_retry_confirmation=None,
+                           production_status="recovering", provider_retry=dict(
+                               retry, next_retry_at=None, attempts=retry["attempts"] + 1))
+                self.submit_job(job, action)
+
+    def submit_job(self, job, action):
+        if action == "analyze" and self.analysis_worker is not None:
+            job.shutdown_marker.unlink(missing_ok=True)
+            self.analysis_jobs[job.id] = job
+            self.analysis_worker.submit(self._supervise_analysis, job)
+        elif action == "load":
+            self.worker.submit(self._run, job, action, self._continue_after_load)
+        else:
+            self.worker.submit(self._run, job, action)
 
     def get(self, job_id: str) -> Job:
         if not JOB_ID.fullmatch(job_id):
@@ -2960,8 +3092,13 @@ class Jobs:
 
     def pause_analysis(self, job: Job):
         with self.lock:
-            if job.read()["status"] != "analyzing":
-                raise media.EditError("Сейчас анализ не выполняется.")
+            state = job.read()
+            retry = state.get("provider_retry") or {}
+            if state["status"] == "paused" and retry.get("next_retry_at") is not None:
+                return job.update(provider_retry=dict(retry, next_retry_at=None),
+                                  production_status="paused", error=None)
+            if state["status"] != "analyzing":
+                raise media.EditError("Сейчас нет анализа или запланированного повтора.")
             job.pause_marker.touch()
             return dict(job.read(), pause_requested=True)
 
@@ -3007,7 +3144,7 @@ class Jobs:
             return self.start(job, "automatic", river_confirmation=river_confirmation,
                                  changes=dict(automatic_mode=mode, dubbing=dubbing,
                                               auto_stage=state.get("auto_stage") or initial_stage,
-                                              prepare_focus_ids=None,
+                                              prepare_focus_ids=None, studio_finalize=True, repair_delivery=True,
                                               budget_usd=budget_usd, start_when_ready=False,
                                               voices=voices or dict(streamer=None, guest=None),
                                               story_visual=mode == "stories"))
@@ -3063,20 +3200,16 @@ class Jobs:
                                "river_retry_confirmation": None, "river_uncertain": pending}
                 else:
                     changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
+            retry = state.get("provider_retry") or {}
+            retry = dict(retry, next_retry_at=None) if retry.get("operation") == action else None
             new_state = job.update(**(changes or {}), status=BUSY[action], operation=action,
+                                   production_status="processing", provider_retry=retry,
                                    previous=status if status != "failed" else state.get("previous"), error=None,
                                    source_error=None,
                                    progress={"message": f"Запускаем подготовку {len((changes or {}).get('prepare_focus_ids') or [])} клипов"
                                              if action == "assemble" else "Этап в очереди…", "done": 0,
                                              "total": len((changes or {}).get("prepare_focus_ids") or []) or 1})
-            if action == "analyze" and self.analysis_worker is not None:
-                self.analysis_jobs[job.id] = job
-                self.analysis_worker.submit(self._supervise_analysis, job)
-            else:
-                if action == "load":
-                    self.worker.submit(self._run, job, action, self._continue_after_load)
-                else:
-                    self.worker.submit(self._run, job, action)
+            self.submit_job(job, action)
             return new_state
 
     def _continue_after_load(self, job: Job) -> None:
@@ -3104,6 +3237,12 @@ class Jobs:
             job.update(status="paused", error=None, progress=None)
         except RiverUncertain as error:
             job.update(status="failed", error=str(error), progress=None, river_uncertain=error.pending)
+        except RiverUnavailable as error:
+            not_before = job.river_state.safe_retry_at()
+            if not_before is not None:
+                job.defer_retry("river", str(error), not_before=not_before)
+            else:
+                job.update(status="failed", error=str(error), progress=None, production_status="unresolved")
         except media.SourceError as error:
             Jobs._source_failure(job, error)
         except media.EditError as error:
@@ -3128,4 +3267,8 @@ class Jobs:
     def _source_failure(job: Job, error: media.SourceError) -> None:
         LOG.warning("source %s job=%s stage=%s code=%s exit=%s", error.diagnostic_id, job.id,
                     error.stage, error.code, error.exit_code)
-        job.update(status="failed", error=str(error), source_error=error.public(), progress=None)
+        if error.code in {"source_network", "source_busy", "source_timeout", "youtube_rate_limited"} and error.retryable:
+            job.defer_retry("source", str(error), source_error=error.public())
+        else:
+            job.update(status="failed", error=str(error), source_error=error.public(), progress=None,
+                       production_status="unresolved")

@@ -158,3 +158,13 @@ class DubReviewTests(TestCase):
                 media.measure_dub_sync(truncated,reference,timeline,verify_endings=True)
             self.assertGreater(media.measure_dub_sync(
                 reference,reference,timeline,verify_endings=True)[0]["ending"]["correlation"], .99)
+
+
+class RepairedMixTests(TestCase):
+    def test_final_mix_checks_repaired_name_outside_normal_sample_windows(self):
+        timeline = [dict(output_slot_start=float(i), output_audio_end=i+.8, russian=str(i),
+                         heard_words=[dict(word=str(i), start=.1, end=.7)]) for i in range(7)]
+        timeline[1]["tts_recovery_evidence"] = dict(
+            acoustics=dict(verified=True, entity_sound_variant="измеренная форма"))
+        samples = dub_timing.final_speech_windows(timeline)
+        self.assertEqual([row["start"] for row in samples], [0., 1., 3., 6.])

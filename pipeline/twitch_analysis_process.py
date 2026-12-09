@@ -90,10 +90,10 @@ def supervise(job, *, command=worker_command, idle_timeout=420., stop_grace=4., 
             stamp = job.record.stat().st_mtime_ns
             if stamp != last_stamp:
                 last_stamp, last_activity = stamp, now
-            if job.pause_marker.exists() and stop_started is None:
+            if (job.pause_marker.exists() or job.shutdown_marker.exists()) and stop_started is None:
                 stop_started = now
             if stop_started is not None and now-stop_started >= stop_grace:
-                reason = "paused"
+                reason = "paused" if job.pause_marker.exists() else "shutdown"
                 break
             if stop_started is None and now >= deadline:
                 reason = f"Достигнут лимит времени анализа ({deadline-started:g} с за запуск)."
@@ -125,6 +125,9 @@ def supervise(job, *, command=worker_command, idle_timeout=420., stop_grace=4., 
         if reason == "paused" or job.pause_marker.exists():
             record_interruption(job, "stopped")
             job.update(status="paused", error=notice, progress=None, river_uncertain=pending)
+        elif reason == "shutdown" or job.shutdown_marker.exists():
+            record_interruption(job, "stopped_on_shutdown")
+            job.update(progress=None, river_uncertain=pending)
         else:
             text = reason or f"Процесс анализа завершился до сохранения результата (код {worker.returncode})."
             phase = record_interruption(job, "watchdog" if reason else "exited")

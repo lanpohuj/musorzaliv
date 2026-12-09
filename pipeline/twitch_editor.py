@@ -585,10 +585,10 @@ def remote_call(name: str, operation, *, usage_from_response=None, endpoint=None
                 continue
             if status in {401, 403}:
                 raise EditError(f"{name}: проверьте API-ключ, доступ к модели и настройки оплаты.") from error
-            if status == 429 and (not river_post or metadata["safe_rejection"]):
-                if river_post:
-                    from .river_analysis_state import RiverUnavailable
-                    raise RiverUnavailable(status) from error
+            if river_post and retryable:
+                from .river_analysis_state import RiverUnavailable
+                raise RiverUnavailable(status) from error
+            if status == 429 and not river_post:
                 raise EditError(f"{name}: превышена квота. Дождитесь сброса лимита или проверьте тариф.") from error
             if river_post and not metadata["safe_rejection"]:
                 raise EditError(f"{name}: ответ потерян или обработка не подтверждена "
@@ -1475,11 +1475,28 @@ def verified_dub_words(target, turn, duration, speech, build_captions, *, verifi
                                          independent_readings=readings)
             if proof["verified"]:
                 break
+        if not proof["verified"] and phonetic:
+            for variant, changed in dub_acoustics.localized_name_variants(expected, phonetic, source):
+                adjusted = dub_acoustics.assess(ctc, vocab, variant, duration,
+                                               independent_readings=[*errors, third], strong_words=changed)
+                if adjusted["verified"]:
+                    canonical_readings = dub_acoustics.entity_readings([*errors, third], phonetic, expected)
+                    vowels = dub_acoustics.measured_vowel_reduction(
+                        target, ctc, vocab, expected, variant, canonical_readings, adjusted["free_reading"])
+                    if vowels is None:
+                        continue
+                    proof = dict(adjusted, entity_sound_variant=variant, vowel_reduction=vowels,
+                                 changed_intervals=[adjusted["words"][i] for i in changed])
+                    break
         error.acoustic_evidence = dict(method=provenance, independent_reading=third, **proof)
         if not proof["verified"]:
             raise error
         measured_words = proof["words"]
         try:
+            if proof.get("entity_sound_variant"):
+                # The timestamps still come from the measured acoustic variant.
+                expected_words = dub_acoustics.reference(expected).split()
+                measured_words = [dict(word, word=expected_words[i]) for i, word in enumerate(measured_words)]
             anchors = caption_anchors(turn["russian"], measured_words, duration, source)
         except CaptionAlignmentError:
             bad_alignment = DubVerificationError("Надёжные границы слов для субтитров не найдены.",
@@ -1541,7 +1558,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
              raw_root: Path | None = None, russian_pronunciation: bool = False,
              alternate_take: bool = False, narration_style=None, nearby=(),
              verified_english=None, cache_only=False, pronunciation_text=None,
-             recheck_audio=False, verification_mode=None) -> tuple[Path, dict, list[dict]]:
+             recheck_audio=False, verification_mode=None, delivery_parts=None) -> tuple[Path, dict, list[dict]]:
     from . import narration
     from .speech_integrity import FISH_GLOSSARY_VERSION, russian_fish_text
     original = turn["russian"]
@@ -1558,6 +1575,10 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
             if changed_request else [])
     if pronunciation_text:
         plan.append(PRONUNCIATION_REPAIR_VERSION)
+    if delivery_parts:
+        if len(delivery_parts) != 2 or tokens(" ".join(delivery_parts)) != tokens(text):
+            raise EditError("Речевые блоки расходятся с утверждённым текстом.")
+        plan.extend(["structured-delivery-v1", list(delivery_parts)])
     common = [DUB_VERSION, "natural-tempo-v1", fish.model, voice_id, turn, available_end,
               speech.provenance("ru", False), dub_verifier_path(), build_captions]
     take_key = ["alternate-take-v1"] if alternate_take else []
@@ -1603,7 +1624,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     if assemble_dub_verification.get():
         from . import dub_acoustics
         from .dub_recovery import ENTITY_READING_VERSION
-        proof_version = "phonetic-proof-v4" if turn.get("phonetic_repair") else "dub-proof-v3"
+        proof_version = "phonetic-proof-v7" if turn.get("phonetic_repair") else "dub-proof-v3"
         failure_key = [ENTITY_READING_VERSION, proof_version, verified_english,
                        str(dub_verifier_path() or cached_dub_verifier() or "")]
         acoustic_model = dub_acoustics.provenance()
@@ -1629,6 +1650,43 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 raise error
             earlier_readings = failed.get("readings", [])
     try:
+        if not raw.is_file() and delivery_parts:
+            limit_for_part = limit + min(1., max(0., (available_end or turn["end"]) - turn["end"]))
+            parts = []
+            for phrase in delivery_parts:
+                part = dict(start=0., end=limit_for_part, english="", russian=phrase,
+                            role=turn["role"], emotion=turn["emotion"])
+                phonetic = turn.get("phonetic_repair") or {}
+                name = phonetic.get("spoken_form", "")
+                if name and f" {' '.join(tokens(name))} " in f" {' '.join(tokens(phrase))} ":
+                    part["english"] = result.get("verified_english") or turn["english"]
+                    part["phonetic_repair"] = dict(canonical_name=phonetic["canonical_name"],
+                                                   spoken_form=name, tts_text=phrase)
+                part_options = dict(raw_root=raw_root, pronunciation_text=phrase,
+                                    build_captions=False, cache_only=cache_only,
+                                    narration_style=narration_style)
+                try:
+                    part_wav, _, _ = dub_turn(part, voice_id, work, fish, model, speech, **part_options)
+                except DubVerificationError as error:
+                    entity = (turn.get("phonetic_repair") or {}).get("spoken_form", "")
+                    if (not alternate_take or fish.model != FISH_MODEL or not entity
+                            or f" {' '.join(tokens(entity))} " not in f" {' '.join(tokens(phrase))} "
+                            or error.timing_status == dub_timing.TIMING_REVIEW):
+                        raise
+                    style = narration_style or narration.Style()
+                    part_options["narration_style"] = style.model_copy(update={"delivery": "calm"})
+                    part_wav, _, _ = dub_turn(part, voice_id, work, fish, model, speech,
+                                              alternate_take=True, **part_options)
+                parts.append(part_wav)
+            # Preserve the leading and trailing sound of each verified phrase.
+            joined = raw.with_suffix(".joined.wav")
+            try:
+                ffmpeg("-i", str(parts[0]), "-i", str(parts[1]), "-filter_complex",
+                       "[0:a]apad=pad_dur=0.10[a];[a][1:a]concat=n=2:v=0:a=1[out]",
+                       "-map", "[out]", "-c:a", "pcm_s16le", str(joined))
+                joined.replace(raw)
+            finally:
+                joined.unlink(missing_ok=True)
         if not raw.is_file():
             if cache_only:
                 from .dub_recovery import CachedTakeUnavailable

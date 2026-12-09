@@ -373,10 +373,23 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_):
+        async def resume_pending():
+            while True:
+                await asyncio.to_thread(manager.resume_due)
+                await asyncio.sleep(2.)
+
         manager.recover()
-        yield
-        live.close()
-        manager.close()
+        retries = asyncio.create_task(resume_pending())
+        try:
+            yield
+        finally:
+            from contextlib import suppress
+
+            retries.cancel()
+            with suppress(asyncio.CancelledError):
+                await retries
+            live.close()
+            manager.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
@@ -1126,7 +1139,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 return manager.start_automatic(job, dubbing=options.dubbing, budget_usd=limit,
                                                river_confirmation=options.river_confirmation)
             if action == "assemble":
-                from .automation import Budget
+                from .automation import Budget, current_batch_export
                 from .river_analysis_state import positive_env
 
                 if not state.get("source") or not job.source.is_file() or not state.get("source_info"):
@@ -1136,8 +1149,15 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 if not requested or requested - selected.keys():
                     raise media.EditError("Подборка изменилась. Выберите клипы и повторите сборку.")
                 clips = [c for cid, c in selected.items() if cid in requested]
-                used = sum(row["usd"] for row in Budget(job.folder, None).entries().values())
-                cap = used + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD", .30)
+                cap = state.get("prepare_budget_limit")
+                manifest = (editor.read_json(job.output / "manifest.json") or {}).get("clips", {})
+                remaining = {cid for cid in requested if not current_batch_export(
+                    job, state, selected[cid], manifest.get(cid))}
+                ongoing = (state.get("operation") == "assemble" and state["status"] in {"paused", "failed"}
+                           and remaining <= set(state.get("prepare_focus_ids") or []) and cap is not None)
+                if not ongoing:
+                    used = sum(row["usd"] for row in Budget(job.folder, None).entries().values())
+                    cap = used + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD", .30)
                 if state.get("budget_usd") is not None:
                     cap = min(cap, state["budget_usd"])
                 layer_changes = project_overlay(state, options.overlay_mode, clips) if options.overlay_mode else {}
@@ -1173,8 +1193,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     cap = min(cap, state["budget_usd"])
                 return manager.start(job, action, river_confirmation=options.river_confirmation,
                                      changes=dict(prepare_focus_ids=ids, prepare_budget_limit=cap,
-                                                  prepare_defer_export=options.defer_export, studio_finalize=False,
-                                                  repair_delivery=False, reuse_translations_only=False,
+                                                  prepare_defer_export=options.defer_export, studio_finalize=True,
+                                                  repair_delivery=True, reuse_translations_only=False, river_deferred=None,
                                                   voices=(state.get("voices") or manager.reusable_voices(state))
                                                   if state.get("dubbing") else state.get("voices"),
                                                   auto_stage="script", auto_retry_clip=ids[0] if options.retry_failed else None,

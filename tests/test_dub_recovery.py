@@ -159,3 +159,16 @@ class DubRecoveryTests(unittest.TestCase):
         self.assertEqual(delivery_turns([now, following], 1.28), [now, following])
         guest = dict(following, role="guest")
         self.assertEqual(delivery_turns([now, guest]), [now, guest])
+
+
+class StructuredRecoveryTests(unittest.TestCase):
+    def test_splits_intact_entity_at_natural_boundary(self):
+        from pipeline.dub_recovery import phrase_parts
+
+        self.assertEqual(phrase_parts("На месте нас ждёт — Северный Форт Холден.",
+                                      "Северный Форт Холден"),
+                         ("На месте нас ждёт.", "Северный Форт Холден."))
+        self.assertIsNone(phrase_parts("Северный Форт — Холден ждёт нас внутри.",
+                                       "Северный Форт Холден"))
+        self.assertIsNone(phrase_parts("Это — Северный Форт Холден.",
+                                       "Северный Форт Холден"))

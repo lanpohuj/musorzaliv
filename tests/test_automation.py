@@ -787,3 +787,21 @@ class ScopedPreparationTests(unittest.TestCase):
         automation.preview_selected(worker)
         worker.update.assert_called_once_with(preview_focus="new")
         worker.preview.assert_called_once()
+
+
+class PublishedArtifactTests(unittest.TestCase):
+    def test_existing_export_is_current_only_if_its_bytes_match_qa(self):
+        from types import SimpleNamespace
+
+        from pipeline.speech_integrity import source_hash, write_json
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            worker = SimpleNamespace(output=output, matches_preview_identity=lambda *_: True)
+            path = output / "clip.mp4"
+            path.write_bytes(b"checked content")
+            entry = {"file": path.name, "qa_status": "passed", "render_identity": "current"}
+            write_json(path.with_suffix(".sync.json"), {"key": "current", "mp4_sha256": source_hash(path)})
+            self.assertTrue(automation.current_batch_export(worker, {}, {}, entry))
+            path.write_bytes(b"changed content")
+            self.assertFalse(automation.current_batch_export(worker, {}, {}, entry))

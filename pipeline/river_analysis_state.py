@@ -79,6 +79,11 @@ class RiverAnalysisState:
         if deferred.get("until", 0) > time():
             raise RiverUnavailable(deferred["status"])
 
+    def safe_retry_at(self):
+        with self.lock:
+            backoff = self._read().get("provider_backoff", {})
+        return backoff.get("until") if backoff.get("safe_rejection") else None
+
     def event(self, cache_id, stage, decision, details, metrics):
         if stage not in {"ai_dispatch", "ai_attempt"}:
             return
@@ -100,9 +105,12 @@ class RiverAnalysisState:
                     pending[cache_id]["request_scope"] = details["request_scope"]
             elif cache_id in pending:
                 status = metrics.get("http_status")
-                if decision == "failed" and status in {429, 502, 503, 504}:
+                temporary = status in {429, 502, 503, 504} or metrics.get("error_type") in {
+                    "ConnectError", "ConnectTimeout", "PoolTimeout"}
+                if decision == "failed" and temporary:
                     state["provider_backoff"] = dict(
-                        status=status, until=time()+max(2, metrics.get("retry_after_seconds") or 5))
+                        status=status, until=time()+max(2, metrics.get("retry_after_seconds") or 5),
+                        safe_rejection=bool(metrics.get("safe_rejection")))
                 if metrics.get("safe_rejection"):
                     state["spent"] -= pending.pop(cache_id)["projected_usd"]
                 elif decision == "response":

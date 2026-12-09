@@ -255,6 +255,11 @@ def verified_source_tails(gaps, timeline, clip_start, blocks=()):
     return confirmed
 
 
+def acoustic_entity_take(turn):
+    evidence = (turn.get("tts_recovery_evidence") or {}).get("acoustics") or {}
+    return bool(evidence.get("verified") and evidence.get("entity_sound_variant"))
+
+
 def final_speech_windows(timeline):
     """Sample complete approved Russian turns on the MP4 clock."""
     turns = [turn for turn in timeline if turn.get("heard_words")]
@@ -263,6 +268,8 @@ def final_speech_windows(timeline):
     middle = (turns[0]["output_slot_start"] + turns[-1]["output_audio_end"])/2
     nearest = min(range(len(turns)), key=lambda i: abs(
         (turns[i]["output_slot_start"] + turns[i]["output_audio_end"])/2-middle))
+    selected = {0, nearest, len(turns)-1}
+    selected.update(i for i, turn in enumerate(turns) if acoustic_entity_take(turn))
     return [dict(start=t["output_slot_start"], end=t["output_audio_end"],
                  expected=(t.get("phonetic_repair") or {}).get("tts_text") or t["russian"],
                  source=t.get("verified_english") or t.get("english", ""),
@@ -270,16 +277,17 @@ def final_speech_windows(timeline):
                      "audible_forms": t["phonetic_repair"].get("audible_forms", []),
                      "entity_forms": t["phonetic_repair"].get("entity_forms", [])}
                     if t.get("phonetic_repair") else {}))
-            for i in sorted({0, nearest, len(turns)-1}) for t in (turns[i],)]
+            for i in sorted(selected) for t in (turns[i],)]
 
 
 def inspect_final_speech(mp4, work, timeline, duration, recognizer):
     from tempfile import TemporaryDirectory
     from faster_whisper.audio import decode_audio
-    from . import asr_review, twitch_media as media
+    from . import asr_review, twitch_editor as editor, twitch_media as media
     from .dub_recovery import equivalent_reading, verified_entity_reading
 
     evidence = []
+    repaired = {(t["output_slot_start"], t["output_audio_end"]): t for t in timeline if acoustic_entity_take(t)}
     with TemporaryDirectory(dir=work, prefix="final-speech-") as folder:
         path = Path(folder) / "sample.wav"
         for sample in final_speech_windows(timeline):
@@ -295,7 +303,28 @@ def inspect_final_speech(mp4, work, timeline, duration, recognizer):
             matches = (verified_entity_reading(sample["display_text"], sample["expected"], heard, sample["canonical_text"],
                                               sample["audible_forms"], sample["entity_forms"])
                        if "display_text" in sample else equivalent_reading(sample["expected"], heard, sample["source"]))
+            checks = {}
+            turn = repaired.get((sample["start"], sample["end"]))
+            if turn:
+                local = dict(turn, start=0.)
+                local.pop("tts_recovery_evidence", None)
+                mode = editor.assemble_dub_verification.set(True)
+                try:
+                    try:
+                        editor.verified_dub_words(path, local, hi-lo, recognizer, False, verification_mode="alignment")
+                    except editor.DubVerificationError:
+                        filtered = path.with_name("isolated-speech.wav")
+                        media.ffmpeg("-i", str(path), "-af", "highpass=f=85,lowpass=f=7600,acompressor=threshold=0.18:ratio=2",
+                                     str(filtered))
+                        editor.verified_dub_words(filtered, local, hi-lo, recognizer, False, verification_mode="alignment")
+                        checks["audio_recheck"] = "band_limited_v1"
+                except editor.DubVerificationError as error:
+                    raise media.EditError(f"Произношение восстановленной реплики не подтвердилось в финальном миксе около {lo:.2f} с.") from error
+                finally:
+                    editor.assemble_dub_verification.reset(mode)
+                matches = True
+                checks["acoustic_evidence"] = local["tts_recovery_evidence"]["acoustics"]
             evidence.append(dict(**sample, heard=heard, vad_spans=[[round(lo+a, 3), round(lo+b, 3)] for a,b in activity],
-                                 status="equivalent" if matches else "inconclusive"))
-    return {"version": 2, "time_reference": "output_s", "samples": evidence,
+                                 status="equivalent" if matches else "inconclusive", **checks))
+    return {"version": 3, "time_reference": "output_s", "samples": evidence,
             "asr": recognizer.provenance("ru", False) if evidence else None}

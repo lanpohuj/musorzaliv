@@ -174,6 +174,31 @@ def recovery_strategies(*, timing, alignment, has_entity, dispatches, limit):
             if has_entity else ("rephrase", "phrase_restructure"))
 
 
+def phrase_parts(text, spoken_entity):
+    """Cut an attested name from adjacent speech at an existing clause boundary."""
+    entity = tokens(spoken_entity)
+    if not entity:
+        return None
+    words = tokens(text)
+    matches = [index for index in range(len(words)) if words[index:index + len(entity)] == entity]
+    if len(matches) != 1:
+        return None
+    name_start = matches[0]
+    name_end = name_start + len(entity)
+    for boundary in re.finditer(r"(?:[.!?;:]\s+|\s+[—–]\s+)", text):
+        left = text[:boundary.end()].strip().rstrip("—–;: ").strip()
+        right = text[boundary.end():].strip()
+        split = len(tokens(left))
+        if tokens(left) + tokens(right) != words or min(split, len(words) - split) < 3:
+            continue
+        if not (0 <= name_start - split <= 1 or 0 <= split - name_end <= 1):
+            continue
+        if left[-1] not in ".!?":
+            left += "."
+        return left, right
+    return None
+
+
 def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None):
     """Try the original and saved alternate before one distinct repair input."""
     from .twitch_editor import DubVerificationError
