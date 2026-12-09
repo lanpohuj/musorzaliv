@@ -1631,16 +1631,19 @@ class Job:
             if dubbing and not clip.get("dub_original") and not clip.get("turns"):
                 raise coverage.ReviewRequired("Подготовьте и подтвердите перевод всех реплик этого клипа.")
             if (auto and clip.get("story_id") and clip.get("transcript_file")
-                    and clip.get("visual_lead_start") != clip["start"]):
+                    and (clip.get("visual_lead_start") != clip["start"] or clip.get("visual_lead_policy") != 2)):
                 rows = editor.read_json(self.folder / clip["id"] / clip["transcript_file"]) or []
                 head = min(3., clip["end"]-clip["start"])
-                clip.update(visual_lead_start=clip["start"], visual_lead_frames=0)
-                if (len(rows) >= 2 and rows[1]["start"] <= head
-                        and dub_timing.editorial_intro_start(rows, max(.5, rows[0]["end"])) is not None):
+                clip.update(visual_lead_start=clip["start"], visual_lead_frames=0, visual_lead_policy=2)
+                prospective_lead = (rows and .5 <= rows[0]["start"] <= head) or (
+                    len(rows) >= 2 and rows[1]["start"] <= head
+                    and dub_timing.editorial_intro_start(rows, max(.5, rows[0]["end"])) is not None)
+                if prospective_lead:
                     runs = media.black_frame_runs(self.source, head, source_start=clip["start"])
                     if runs and runs[0][0] <= 1/media.FPS:
                         _, black_end = runs[0]
-                        if dub_timing.editorial_intro_start(rows, black_end) is not None:
+                        if (dub_timing.can_hold_black_lead(rows, black_end)
+                                or dub_timing.editorial_intro_start(rows, black_end) is not None):
                             clip["visual_lead_frames"] = ceil(black_end*media.FPS)+1
             if data.get("repair_delivery") and self.repair_cached_gap(data, clip):
                 self.update(clips=clips)

@@ -57,6 +57,11 @@ def editorial_intro_start(rows, black_end):
     return None
 
 
+def can_hold_black_lead(rows, black_end):
+    """A bounded black lead before all recognized speech can use the first visible frame."""
+    return bool(rows and .5 <= black_end <= 2.5 and rows[0]["start"] >= black_end)
+
+
 def unfinished_transition_end(clip, rows):
     """Trim a cut-off lead-in to the next topic only after a verified ending."""
     narrative = clip.get("narrative") or {}

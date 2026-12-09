@@ -168,3 +168,9 @@ class RepairedMixTests(TestCase):
             acoustics=dict(verified=True, entity_sound_variant="измеренная форма"))
         samples = dub_timing.final_speech_windows(timeline)
         self.assertEqual([row["start"] for row in samples], [0., 1., 3., 6.])
+
+    def test_short_black_lead_is_repairable_only_before_speech(self):
+        self.assertTrue(dub_timing.can_hold_black_lead([dict(start=2.34, end=5.)], 2.235567))
+        self.assertFalse(dub_timing.can_hold_black_lead([dict(start=1.2, end=5.)], 2.235567))
+        self.assertFalse(dub_timing.can_hold_black_lead([dict(start=3.5, end=5.)], 3.2))
+        self.assertFalse(dub_timing.can_hold_black_lead([], 2.235567))
