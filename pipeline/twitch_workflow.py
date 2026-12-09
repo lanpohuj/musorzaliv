@@ -158,7 +158,7 @@ class Job:
             raise media.SourceError("source_thumbnail", "thumbnail", "FFmpeg не смог извлечь контрольный кадр.",
                                     "Повторите этап. Проверенный исходник сохранён.") from None
         self.update(source=path.name, source_info=asdict(info), estimate=editor.estimate(info.duration, twitch_vod=bool(state["vod"])),
-                    status="source_ready", progress=None)
+                    status="source_ready", production_status="source_ready", provider_retry=None, progress=None)
 
     def create_editor(self):
         model = editor.create_editor()
@@ -3236,8 +3236,13 @@ class Jobs:
                     after_load(job)
             else:
                 operations[action]()
+                if action == "analyze":
+                    state = job.read()
+                    if state["status"] == "review":
+                        job.update(production_status="awaiting_selection" if state["clips"] or
+                                   (state.get("story_map") or {}).get("parts") else "no_candidates", provider_retry=None)
         except AnalysisPaused:
-            job.update(status="paused", error=None, progress=None)
+            job.update(status="paused", production_status="paused", error=None, progress=None)
         except RiverUncertain as error:
             job.update(status="failed", error=str(error), progress=None, river_uncertain=error.pending)
         except RiverUnavailable as error:

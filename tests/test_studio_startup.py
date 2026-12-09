@@ -228,3 +228,16 @@ class StudioStartupTests(unittest.TestCase):
             self.assertIn("River · тест", state["error"])
             self.assertEqual(cache.read_text(), '{"data": "saved"}')
             self.assertLess(time.monotonic()-started, 5)
+
+    def test_standalone_analysis_clears_processing_after_empty_selection(self):
+        from pipeline.twitch_workflow import Job
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            jobs = Jobs(root / "jobs", root / "exports")
+            self.addCleanup(jobs.close)
+            job = jobs.create("", "No candidates")
+            job.update(status="analyzing", production_status="processing")
+            with patch.object(Job, "analyze", lambda current: current.update(status="review")):
+                Jobs._run(job, "analyze")
+            self.assertEqual(job.read()["production_status"], "no_candidates")
