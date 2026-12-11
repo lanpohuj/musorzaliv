@@ -821,7 +821,8 @@ class LegacyProductionBudgetTests(unittest.TestCase):
             root = Path(folder)
             manager = Jobs(root / "jobs", root / "outputs")
             self.addCleanup(manager.close)
-            for budget in (None, .20):
+            resumed = []
+            for budget in (None, .20, .60):
                 job = manager.create("", "fixture")
                 if budget is not None:
                     job.update(budget_usd=budget)
@@ -831,20 +832,22 @@ class LegacyProductionBudgetTests(unittest.TestCase):
                            prepare_budget_limit=.30, prepare_focus_ids=["selected"])
                 ledger = automation.Budget(job.folder, None)
                 ledger.reserve("River", .29)
-                if budget is None:
-                    resumed = job
-                else:
+                if budget == .20:
                     capped = job
+                else:
+                    resumed.append(job)
             with patch.object(manager, "submit_job") as submit:
                 manager.recover()
-            self.assertEqual([(args[0].id, args[1]) for args, _ in submit.call_args_list],
-                             [(resumed.id, "assemble")])
-            self.assertEqual(resumed.read()["auto_stage"], "script")
-            self.assertEqual(resumed.read()["prepare_focus_ids"], ["selected"])
-            self.assertIsNone(resumed.read()["prepare_budget_limit"])
+            self.assertEqual({(args[0].id, args[1]) for args, _ in submit.call_args_list},
+                             {(job.id, "assemble") for job in resumed})
+            for job, budget in zip(resumed, (None, .60), strict=True):
+                self.assertEqual(job.read()["auto_stage"], "script")
+                self.assertEqual(job.read()["prepare_focus_ids"], ["selected"])
+                self.assertIsNone(job.read()["prepare_budget_limit"])
+                self.assertEqual(job.read().get("budget_usd"), budget)
+                self.assertEqual(sum(row["usd"] for row in automation.Budget(job.folder, None).entries().values()), .29)
             self.assertEqual(capped.read()["budget_usd"], .20)
             self.assertEqual(capped.read()["status"], "paused")
-            self.assertEqual(sum(row["usd"] for row in automation.Budget(resumed.folder, None).entries().values()), .29)
 
     def test_normal_batch_uses_user_policy_even_with_saved_legacy_allocation(self):
         from unittest.mock import patch

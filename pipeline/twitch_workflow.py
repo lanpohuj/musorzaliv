@@ -2977,11 +2977,13 @@ class Jobs:
                 job = self.get(state["id"])
                 record = job.read()
                 # The old prepare/assemble routes were the sole writers of this
-                # field. Explicit user ceilings are persisted separately.
+                # field. Where both existed, they persisted the stricter limit.
+                saved_limit = record.get("prepare_budget_limit")
+                user_limit = record.get("budget_usd")
                 if (record.get("operation") in {"prepare", "assemble"}
                         and record.get("studio_finalize") and record.get("prepare_focus_ids")
-                        and record.get("budget_usd") is None
-                        and record.get("prepare_budget_limit") is not None
+                        and isinstance(saved_limit, (int, float))
+                        and (user_limit is None or isinstance(user_limit, (int, float)) and saved_limit < user_limit)
                         and record.get("production_status") == "waiting_for_resources"
                         and record.get("error") == LEGACY_BUDGET_MESSAGE
                         and not job.pause_marker.exists()):
