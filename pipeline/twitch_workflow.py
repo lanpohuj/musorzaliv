@@ -1374,6 +1374,14 @@ class Job:
                                          russian=line.russian, role=line.role, emotion=line.emotion))
         return editor.Script(turns=turns, cameras=[])
 
+    @staticmethod
+    def _needs_source_identity_review(state, clip):
+        return bool(state.get("studio_finalize") and (state.get("youtube_url") or state.get("source_url"))
+                    and any(row.get("first_translation") and not row.get("verified_source_text")
+                            and not row.get("manual_text") and row.get("coverage_status") != "human_verified"
+                            and row.get("timing_status") in {"tts_review", "rechecking_audio"}
+                            for row in clip.get("translation_blocks", [])))
+
     def _translate_blocks(self, clip, identity, transcript, engine, trace):
         from . import narration
         blocks = coverage.source_blocks([clip["source_sha256"], clip["start"], clip["end"]], transcript)
@@ -1475,12 +1483,8 @@ class Job:
             clip.update(scripted=False, preview_key=None)
             raise asr_review.ReviewRequired("Проверьте отмеченные участки исходной речи перед переводом и дубляжом.")
         needs_manual_review = manual_trace is not None and not clip.get("translation_reviewed") and detected != "ru"
-        pending_identity = (state.get("studio_finalize") and (state.get("youtube_url") or state.get("source_url"))
-                            and any(row.get("first_translation") and not row.get("verified_source_text")
-                                    and row.get("timing_status") == "tts_review"
-                                    for row in clip.get("translation_blocks", [])))
         if (clip.get("scripted") and clip.get("script_key") == identity and clip.get("source_sha256") == fingerprint
-                and not needs_manual_review and not pending_identity):
+                and not needs_manual_review and not self._needs_source_identity_review(state, clip)):
             return False
         proxy = folder / "script.partial.mp4"
         if detected == "ru" or transcript.review["status"] == "no_speech_confirmed":
@@ -1548,7 +1552,8 @@ class Job:
         selected = [clip for clip in clips if (clip["id"] == focus if focus else clip["selected"])]
         if data.get("prepare_focus_ids") is not None:
             selected = [clip for clip in selected if clip["id"] in data["prepare_focus_ids"]
-                        and (not clip.get("scripted") or clip.get("translation_status") == coverage.NEEDS_REVIEW)]
+                        and (not clip.get("scripted") or clip.get("translation_status") == coverage.NEEDS_REVIEW
+                             or self._needs_source_identity_review(data, clip))]
         if not data.get("dubbing", True):
             raise media.EditError("Включите русский дубляж, чтобы подготовить перевод.")
         model = None

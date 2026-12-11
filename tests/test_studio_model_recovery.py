@@ -264,3 +264,12 @@ class StudioModelRecoveryTests(unittest.TestCase):
                          "Now I wish this is something Rockstar gave us earlier.")
         self.assertIsNone(coverage.subtitle_identity(source, locals_, "is something Rockland gave us earlier"))
         self.assertIsNone(coverage.subtitle_identity(source, locals_, "is something Rockstar did not give us earlier"))
+
+    def test_assembly_includes_disputed_name_after_audio_checks_reopen(self):
+        from pipeline.twitch_workflow import Job
+
+        state = {"studio_finalize": True, "source_url": "https://www.youtube.com/watch?v=abcdefghijk"}
+        block = {"first_translation": "Ранний перевод.", "timing_status": "rechecking_audio"}
+        self.assertTrue(Job._needs_source_identity_review(state, {"translation_blocks": [block]}))
+        block["verified_source_text"] = "The corrected source."
+        self.assertFalse(Job._needs_source_identity_review(state, {"translation_blocks": [block]}))
