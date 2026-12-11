@@ -655,6 +655,11 @@ class FinalSpeechQATests(unittest.TestCase):
         original = [dict(words=words)]
         alternate = SpeechRows([dict(words=words.copy())], dict(status="success", intervals=[]))
         self.assertTrue(confirm_contextual_coverage(original, alternate, 100., 101., 101.65))
+        alternate.review.update(status="uncertain", intervals=[{"source_start": 130., "source_end": 131.}])
+        self.assertTrue(confirm_contextual_coverage(original, alternate, 100., 101., 101.65))
+        alternate.review["intervals"].append({"source_start": 101.3, "source_end": 101.6})
+        self.assertFalse(confirm_contextual_coverage(original, alternate, 100., 101., 101.65))
+        alternate.review["intervals"].pop()
         alternate[0]["words"].insert(3, dict(word="No", start=1.2, end=1.25, probability=.96))
         self.assertFalse(confirm_contextual_coverage(original, alternate, 100., 101., 101.65))
 
@@ -805,3 +810,71 @@ class PublishedArtifactTests(unittest.TestCase):
             self.assertTrue(automation.current_batch_export(worker, {}, {}, entry))
             path.write_bytes(b"changed content")
             self.assertFalse(automation.current_batch_export(worker, {}, {}, entry))
+
+
+class LegacyProductionBudgetTests(unittest.TestCase):
+    def test_restart_resumes_only_legacy_system_budget_pause(self):
+        from unittest.mock import patch
+        from pipeline.twitch_workflow import Jobs
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manager = Jobs(root / "jobs", root / "outputs")
+            self.addCleanup(manager.close)
+            for budget in (None, .20):
+                job = manager.create("", "fixture")
+                if budget is not None:
+                    job.update(budget_usd=budget)
+                job.update(status="paused", operation="assemble", auto_stage="export",
+                           studio_finalize=True, production_status="waiting_for_resources",
+                           error="Достигнут общий лимит River и Fish Audio.",
+                           prepare_budget_limit=.30, prepare_focus_ids=["selected"])
+                ledger = automation.Budget(job.folder, None)
+                ledger.reserve("River", .29)
+                if budget is None:
+                    resumed = job
+                else:
+                    capped = job
+            with patch.object(manager, "submit_job") as submit:
+                manager.recover()
+            self.assertEqual([(args[0].id, args[1]) for args, _ in submit.call_args_list],
+                             [(resumed.id, "assemble")])
+            self.assertEqual(resumed.read()["auto_stage"], "script")
+            self.assertEqual(resumed.read()["prepare_focus_ids"], ["selected"])
+            self.assertIsNone(resumed.read()["prepare_budget_limit"])
+            self.assertEqual(capped.read()["budget_usd"], .20)
+            self.assertEqual(capped.read()["status"], "paused")
+            self.assertEqual(sum(row["usd"] for row in automation.Budget(resumed.folder, None).entries().values()), .29)
+
+    def test_normal_batch_uses_user_policy_even_with_saved_legacy_allocation(self):
+        from unittest.mock import patch
+        from pipeline.twitch_workflow import Job, Jobs
+
+        for count in (1, 9, 20):
+            for limit in (None, .15):
+                with self.subTest(count=count, limit=limit), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    manager = Jobs(root / "jobs", root / "outputs")
+                    self.addCleanup(manager.close)
+                    job = manager.create("", "fixture")
+                    job.update(budget_usd=limit, dubbing=True)
+                    clips = [dict(id=str(i), selected=True, title=str(i)) for i in range(count)]
+                    job.update(status="automating", operation="assemble", auto_stage="script",
+                               prepare_focus_ids=[c["id"] for c in clips], clips=clips,
+                               prepare_budget_limit=.30, source_info={"duration": 7200})
+                    completed = []
+
+                    def script(worker):
+                        budget = automation.active_budget.get()
+                        for clip in clips:
+                            key = budget.reserve("River", .31)
+                            budget.settle(key, .31)
+                            completed.append(clip["id"])
+
+                    with (patch.object(Job, "script", script),
+                          patch.object(automation, "preview_selected", return_value=None),
+                          patch.object(automation, "publish_ready", side_effect=lambda worker: (worker.read(), {}))):
+                        automation.run(job)
+                    self.assertEqual(len(completed), count if limit is None else 0)
+                    if limit is not None:
+                        self.assertIn("бюджет проекта", job.read()["error"])

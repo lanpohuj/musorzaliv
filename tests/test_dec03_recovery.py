@@ -8,6 +8,17 @@ class BatchRecoveryTests(unittest.TestCase):
                                                   "Хватит ли денег на адвоката?"]},
                                       "Аргумент 3", editorial=True)["origin"],"missing")
 
+    def test_editorial_title_rejects_risk_template_and_near_duplicate(self):
+        result = title_result({"variants": [
+            "Он пошёл на риск — и вот что случилось",
+            "Быстрый ремонт машины увеличивает бонус",
+            "За исправный автомобиль дадут больше денег",
+            "Где починить автомобиль по пути к заказчику",
+            "Как сохранить награду за доставку",
+        ]}, "", used={"Быстрый ремонт машины увеличивает бонусы"}, editorial=True)
+        self.assertEqual(result["text"], "За исправный автомобиль дадут больше денег")
+        self.assertEqual(len(result["variants"]), 4)
+
     def test_numeric_ranges_share_russian_scale(self):
         from pipeline.translation_coverage import spoken_numbers
         self.assertEqual(list(spoken_numbers(

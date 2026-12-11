@@ -594,8 +594,13 @@ def remote_call(name: str, operation, *, usage_from_response=None, endpoint=None
                 raise EditError(f"{name}: ответ потерян или обработка не подтверждена "
                                 f"({status or type(error).__name__}). Возможна оплата запроса.") from error
             if status == 402:
-                from .automation import ProviderBalanceExhausted
-                raise ProviderBalanceExhausted(f"{name}: требуется оплата. Проверьте баланс или тариф.") from error
+                from .automation import ProviderBalanceExhausted, active_budget
+                stop = ProviderBalanceExhausted(f"{name}: сервис вернул HTTP 402. Проверьте баланс или тариф.",
+                                                provider=name)
+                budget = active_budget.get()
+                if budget:
+                    budget.provider_stops[name] = stop
+                raise stop from error
             if status == 404 and name == "Fish Audio":
                 raise EditError("Fish Audio: проверьте доступность выбранного голоса.") from error
             raise EditError(f"{name}: запрос завершился ошибкой ({status or type(error).__name__}). "
@@ -878,6 +883,12 @@ class EditingModel:
                 "short sentences where appropriate. When a verified name is disputed, put it next to a clear "
                 "word boundary, preferably with a natural pause, and retain its Latin spelling in text. In this "
                 "strategy provide canonical_name and its Cyrillic spoken_form alongside the paraphrased text. "
+                "For recovery_strategy translate_common_term, replace disputed common technical terms and "
+                "controller abbreviations with their standard idiomatic Russian equivalents. Retain every "
+                "specific control, direction and action. Never translate away or replace a proper name. "
+                "When recovery_strategy is compact or compact_facts, use the measured duration and slot. "
+                "For compact_facts, use the shortest natural wording that preserves every proposition, number, "
+                "negation, name, speaker intent and meaningful emphasis. Avoid the rejected formulations. "
                 "For recovery_strategy name_boundary, a prior whole-phrase attempt failed. Produce a distinctly "
                 "reordered paraphrase. Put the name near the beginning, before a punctuation pause or an ordinary "
                 "content word, instead of after its current introductory phrase or at the final boundary. Keep "
@@ -1285,7 +1296,7 @@ class FishVoices:
         if assemble_dub_verification.get() and self.model != FISH_MODEL:
             raise EditError(f"Синтез Studio приостановлен. Для новых дублей требуется Fish Audio {FISH_MODEL}.")
         tag = f"[{tone}] " if tone != "neutral" else ""
-        from .automation import active_budget, FISH_RATES
+        from .automation import active_budget, FISH_RATES, FishUnavailable
         budget = active_budget.get()
         if budget:
             rate = FISH_RATES.get(self.model)
@@ -1298,13 +1309,19 @@ class FishVoices:
         except EditError as error:
             cause = error.__cause__
             response = getattr(cause, "response", None)
-            status = getattr(cause, "status", None) or getattr(response, "status_code", None)
+            status = (getattr(cause, "status", None) or getattr(cause, "status_code", None)
+                      or getattr(response, "status_code", None))
             refused = status in {400, 401, 402, 403, 404, 413, 422, 429}
             connection_failed = isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
             if cause is not None and not (refused or connection_failed):
                 raise FishSynthesisUncertain() from error
             if budget:
                 budget.release(reservation)
+            if status == 429 or connection_failed:
+                stop = FishUnavailable(status, time.time() + max(5, river_retry_after(response) or 0))
+                if budget:
+                    budget.provider_stops["Fish Audio"] = stop
+                raise stop from error
             raise
         if budget:
             budget.settle(reservation, amount)
@@ -1469,10 +1486,13 @@ def verified_dub_words(target, turn, duration, speech, build_captions, *, verifi
         third = dub_acoustics.independent_reading(target, provenance)
         references = [*dub_acoustics.reference_variants(turn["russian"], expected, source),
                       *(phonetic or {}).get("audible_forms", ())]
+        proof = {"verified": False}
         for reference in references:
             readings = dub_acoustics.entity_readings([*errors, third] if third else errors, phonetic, reference)
-            proof = dub_acoustics.assess(ctc, vocab, reference, duration,
-                                         independent_readings=readings)
+            measured_proof = dub_acoustics.assess(ctc, vocab, reference, duration,
+                                                 independent_readings=readings)
+            if measured_proof["verified"] or measured_proof.get("similarity", -1) >= proof.get("similarity", -1):
+                proof = measured_proof
             if proof["verified"]:
                 break
         if not proof["verified"] and phonetic:
@@ -1624,7 +1644,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     if assemble_dub_verification.get():
         from . import dub_acoustics
         from .dub_recovery import ENTITY_READING_VERSION
-        proof_version = "phonetic-proof-v7" if turn.get("phonetic_repair") else "dub-proof-v3"
+        proof_version = "phonetic-proof-v8" if turn.get("phonetic_repair") else "dub-proof-v4"
         failure_key = [ENTITY_READING_VERSION, proof_version, verified_english,
                        str(dub_verifier_path() or cached_dub_verifier() or "")]
         acoustic_model = dub_acoustics.provenance()

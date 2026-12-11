@@ -13,6 +13,14 @@ class DubAcousticTests(unittest.TestCase):
         result[np.arange(len(path)), path] = 0
         return result
 
+    def test_verified_reference_uses_the_exact_glossary_pronunciation(self):
+        from pipeline.dub_acoustics import reference_variants
+
+        original = "В GTA 6 есть NPC."
+        variants = list(reference_variants(original, original, "In GTA 6 there are NPCs."))
+        self.assertIn("В ГТА шесть есть НПС.", variants)
+        self.assertNotIn("В ГТА пять есть НПС.", variants)
+
     def test_complete_phrase_gets_measured_word_bounds(self):
         logits = self.emissions([0, 1, 1, 2, 0, 6, 0, 3, 4, 4, 0])
         proof = assess(logits, self.vocab, "аб вг", .22)

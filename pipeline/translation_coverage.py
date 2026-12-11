@@ -481,7 +481,7 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
     if not item or item.repair_type not in allowed:
         return None
     structured_rephrase = strategy in {"phrase_restructure", "name_boundary", "clear_name_delivery"}
-    if (structured_rephrase or strategy in {"rephrase", "spoken_name_rephrase"}) and item.repair_type in {
+    if (structured_rephrase or strategy in {"rephrase", "spoken_name_rephrase", "translate_common_term"}) and item.repair_type in {
             "CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
         return None
     if strategy in {"pronunciation", "phonetic_component"} and item.repair_type not in {

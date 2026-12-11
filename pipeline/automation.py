@@ -11,6 +11,7 @@ from .twitch_editor import read_json
 
 active_budget = ContextVar("studio_job_budget", default=None)
 ledger_lock = Lock()
+LEGACY_BUDGET_MESSAGE = "Достигнут общий лимит River и Fish Audio."
 FISH_RATES = {"s3-pro": 15., "s3-pro-free": 0., "s2.1-pro": 15., "s2.1-pro-free": 0., "s2-pro": 15.}
 
 
@@ -19,13 +20,24 @@ class BudgetExceeded(RiverAnalysisStop):
 
 
 class ProviderBalanceExhausted(BudgetExceeded):
-    pass
+    # Keep compatibility for callers which used BudgetExceeded to stop dispatch.
+    def __init__(self, message, *, provider=None):
+        self.provider = provider
+        super().__init__(message)
+
+
+class FishUnavailable(RiverAnalysisStop):
+    def __init__(self, status, retry_at):
+        self.retry_at = retry_at
+        reason = "ограничил частоту запросов" if status == 429 else "временно недоступен"
+        super().__init__(f"Fish Audio {reason}. Проверенные результаты и очередь сохранены.")
 
 
 class Budget:
     def __init__(self, folder, limit):
         self.path = folder / "automation-spend.json"
         self.limit = limit
+        self.provider_stops = {}
 
     def entries(self):
         if not self.path.exists():
@@ -36,13 +48,22 @@ class Budget:
         return entries
 
     def reserve(self, provider, amount):
+        if provider in self.provider_stops:
+            raise self.provider_stops[provider]
         if amount is None or not math.isfinite(amount) or amount < 0:
             raise BudgetExceeded(f"Неизвестен тариф {provider}.")
         with ledger_lock:
             entries = self.entries()
             spent = sum(row["usd"] for row in entries.values())
             if self.limit is not None and round(spent + amount, 9) > self.limit:
-                raise BudgetExceeded("Достигнут общий лимит River и Fish Audio.")
+                from .twitch_editor import record_remote
+                record_remote("budget_reservation", "blocked", provider=provider, projected_usd=amount,
+                              reserved_and_estimated_usd=spent, user_budget_usd=self.limit)
+                raise BudgetExceeded(
+                    f"Достигнут установленный пользователем бюджет проекта (${self.limit:g}). "
+                    f"Учтено ${spent:.6f} с резервами. Следующий запрос {provider} оценивается "
+                    f"в ${amount:.6f} и не был отправлен."
+                )
             key = uuid4().hex
             entries[key] = dict(provider=provider, usd=amount, status="reserved")
             write_json(self.path, entries)
@@ -120,8 +141,14 @@ def preview_selected(worker, *, only=None):
         worker.update(**changes)
         try:
             worker.preview()
-        except ProviderBalanceExhausted as error:
-            return error
+        except (ProviderBalanceExhausted, FishUnavailable) as error:
+            if not state.get("studio_finalize"):
+                return error
+            blocked = error
+            current = worker.read()
+            item = next(c for c in current["clips"] if c["id"] == clip["id"])
+            item.update(manual_error=str(error), preview_key=None)
+            worker.update(clips=current["clips"])
         except BudgetExceeded as error:
             blocked = error
         except (RiverUncertain, RiverUnavailable) as error:
@@ -209,6 +236,8 @@ def run(job):
     from .twitch_editor import assemble_dub_verification
 
     class Worker(Job):
+        defer_paid_dub_repairs = False
+
         def update(self, **changes):
             if "status" in changes:
                 changes["stage_status"] = changes.pop("status")
@@ -223,8 +252,8 @@ def run(job):
                  and not current_batch_export(worker, state, c, manifest.get(c["id"]))]
         state = worker.update(prepare_focus_ids=focus)
     verification = assemble_dub_verification.set(bool(state.get("studio_finalize")))
-    scope = active_budget.set(Budget(job.folder, state.get("budget_usd") if focus is None
-                                    else state.get("prepare_budget_limit")))
+    budget = Budget(job.folder, state.get("budget_usd"))
+    scope = active_budget.set(budget)
     blocked = None
     local_pending = state.get("river_uncertain")
     try:
@@ -251,6 +280,7 @@ def run(job):
                         used.add(clip["overlay_title"]["text"].casefold())
                         clip.pop("title_error",None)
                     except BudgetExceeded as error:
+                        blocked = error
                         clip["title_error"] = f"Заголовок ещё не подготовлен. {error}"
                     except (RiverUncertain, RiverUnavailable) as error:
                         clip["title_error"] = str(error)
@@ -298,7 +328,7 @@ def run(job):
         if state.get("studio_finalize"):
             reopen_audio_checks(state["clips"], focus)
             worker.update(clips=state["clips"])
-        if blocked is None and job.read()["auto_stage"] == "script":
+        if (blocked is None or state.get("studio_finalize")) and job.read()["auto_stage"] == "script":
             try:
                 if state.get("dubbing") and any(c["selected"] for c in job.read()["clips"]):
                     if state.get("auto_retry_clip"):
@@ -312,11 +342,22 @@ def run(job):
                 blocked = error
             if blocked is None:
                 worker.update(auto_stage="preview")
-        if (blocked is None or type(blocked) is BudgetExceeded) and job.read()["auto_stage"] in {"script", "preview"}:
-            blocked = preview_selected(worker) or blocked
+        if ((blocked is None or type(blocked) is BudgetExceeded or state.get("studio_finalize"))
+                and job.read()["auto_stage"] in {"script", "preview"}):
+            worker.defer_paid_dub_repairs = bool(state.get("studio_finalize"))
+            try:
+                blocked = preview_selected(worker) or blocked
+            finally:
+                worker.defer_paid_dub_repairs = False
             if blocked is None:
                 worker.update(auto_stage="recovery" if state.get("studio_finalize") else "export")
-        if blocked is None and job.read()["auto_stage"] == "recovery":
+        if state.get("studio_finalize") and not state.get("prepare_defer_export"):
+            current, ready_files = publish_ready(worker)
+            if ready_files:
+                worker.update(files=list(dict.fromkeys([*(current.get("files") or []), *ready_files.values()])))
+        if (blocked is None and job.read()["auto_stage"] == "recovery"
+                or blocked is not None and state.get("studio_finalize")
+                and job.read()["auto_stage"] in {"script", "preview", "recovery"}):
             current = job.read()
             retry = {clip["id"] for clip in current["clips"]
                      if (focus is None or clip["id"] in focus) and clip["selected"]
@@ -325,9 +366,12 @@ def run(job):
                 worker.progress("Автоматически исправляем проблемные реплики", 0, len(retry))
                 reopen_audio_checks(current["clips"], retry)
                 worker.update(clips=current["clips"])
-                blocked = preview_selected(worker, only=retry)
+                blocked = preview_selected(worker, only=retry) or blocked
             if blocked is None:
                 worker.update(auto_stage="export")
+        fish_retry = budget.provider_stops.get("Fish Audio")
+        if not isinstance(fish_retry, FishUnavailable):
+            fish_retry = None
         if focus is not None and state.get("prepare_defer_export"):
             current = job.read()
             ready = {c["id"] for c in current["clips"] if c["id"] in focus and c["selected"]
@@ -335,12 +379,15 @@ def run(job):
                      and worker.exportable_preview(current, c)}
             deferred = current.get("river_deferred")
             if blocked is not None or deferred:
+                if fish_retry:
+                    job.defer_retry("fish", str(fish_retry), not_before=fish_retry.retry_at, auto_stage="script")
+                    return
                 safe_retry = worker.river_state.safe_retry_at() if deferred or isinstance(blocked, RiverUnavailable) else None
                 if safe_retry is not None and not isinstance(blocked, BudgetExceeded):
                     job.defer_retry("river", deferred or str(blocked), not_before=safe_retry, auto_stage="script")
                 else:
                     job.update(status="paused", error=deferred or str(blocked), progress=None,
-                               production_status="waiting_for_resources" if isinstance(blocked, BudgetExceeded) else "unresolved")
+                               production_status="waiting_for_resources" if type(blocked) is BudgetExceeded else "unresolved")
                 return
             issues = [row for row in current.get("auto_issues", []) if row["id"] not in focus]
             issues.extend(dict(id=c["id"], title=c["title"], status="NEEDS_ATTENTION",
@@ -395,6 +442,11 @@ def run(job):
             status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
         if blocked is not None:
+            if fish_retry:
+                job.defer_retry("fish", str(fish_retry), not_before=fish_retry.retry_at,
+                                auto_stage="script", files=files, auto_issues=issues, export_focus_ids=None,
+                                reuse_translations_only=False, river_resume_stage=None)
+                return
             safe_retry = worker.river_state.safe_retry_at() if deferred or isinstance(blocked, RiverUnavailable) else None
             if safe_retry is not None and not isinstance(blocked, BudgetExceeded):
                 job.defer_retry("river", deferred or str(blocked), not_before=safe_retry,
@@ -402,11 +454,11 @@ def run(job):
                                 reuse_translations_only=False, river_resume_stage=None)
                 return
             job.update(status="paused", files=files, export_focus_ids=None,
-                       production_status=("waiting_for_resources" if isinstance(blocked, BudgetExceeded)
+                       production_status=("waiting_for_resources" if type(blocked) is BudgetExceeded
                                           else "partial_result" if files else "unresolved"),
                        error=state.get("river_deferred") or str(blocked), progress=None,
                        **({"auto_issues": issues} if state.get("studio_finalize") and focus is not None else {}),
-                       **({"auto_stage": state.get("river_resume_stage") or "preview",
+                       **({"auto_stage": state.get("river_resume_stage") or "script",
                            "reuse_translations_only": False, "river_resume_stage": None} if local_pending else {}),
                        **({"river_uncertain": blocked.pending} if isinstance(blocked, RiverUncertain) else {}))
             return
@@ -432,7 +484,8 @@ def run(job):
                    **({"studio_finalize":False, "repair_delivery":False, "reuse_translations_only":False,
                        "studio_finalized":True, "prepare_progress":None} if state.get("studio_finalize") else {}))
     except BudgetExceeded as error:
-        job.update(status="paused", error=str(error), progress=None, production_status="waiting_for_resources")
+        job.update(status="paused", error=str(error), progress=None, production_status=(
+            "waiting_for_resources" if type(error) is BudgetExceeded else "unresolved"))
     finally:
         active_budget.reset(scope)
         assemble_dub_verification.reset(verification)

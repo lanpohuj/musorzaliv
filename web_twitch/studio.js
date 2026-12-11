@@ -252,15 +252,15 @@ function apply(job, keepDraft = false, fromPoll = false) {
   localStorage.setItem("twitch-job", job.id);
   $("start").hidden = true;
   $("project").hidden = false;
-  const autoPhases = { analysis: "Поиск сюжетов", script: "Перевод и озвучка", preview: "Монтаж",
-    recovery: "Автоматически исправляем проблемные реплики", export: "Проверка качества" };
+  const autoPhases = { analysis: "Поиск сюжетов", script: "Переводим речь", preview: "Создаём русский дубляж",
+    recovery: "Автоматически исправляем проблемные реплики", export: "Проверяем готовые MP4" };
   const scheduledRetry = job.status === "paused" && job.provider_retry?.next_retry_at;
   const automaticLabel = job.status === "automating" ? autoPhases[job.auto_stage]
     : job.auto_stage === "finished" ? (job.auto_issues?.length ? "Часть клипов требует исправления" : "Готово")
     : null;
   $("phase").textContent = (scheduledRetry ? "Ожидаем автоматического продолжения" :
     job.production_status === "partial_result" ? "Часть клипов готова" :
-    job.production_status === "waiting_for_resources" ? "Нужны ресурсы для продолжения" : null)
+    job.production_status === "waiting_for_resources" ? "Достигнут бюджет проекта" : null)
     || (job.automatic_mode && automaticLabel) || (job.status === "analyzing" && job.analysis_mode === "stories"
     ? "Построение сюжетной карты" : phases[job.status] || job.status);
   $("title").textContent = shortJobLabel(job.source_title || job.label);
@@ -293,9 +293,16 @@ function apply(job, keepDraft = false, fromPoll = false) {
       ? {...job.analysis_stats, story_parts: job.story_map.parts.length} : job.analysis_stats).replace(/^ · /, "")]
       .filter(Boolean).join(" · ");
   const batchResult = job.operation === "assemble" && ["review", "paused", "failed"].includes(job.status);
-  if (scheduledRetry) note.textContent = job.provider_retry.kind === "source"
-    ? "Загрузка прервалась. Studio автоматически попробует продолжить."
-    : "Сервис временно недоступен. Studio автоматически продолжит обработку, когда это будет безопасно.";
+  if (scheduledRetry) note.textContent = [note.textContent, job.provider_retry.kind === "source"
+    ? "Studio автоматически попробует продолжить загрузку."
+    : "Studio автоматически повторит безопасные операции."].filter(Boolean).join(" ");
+  if (batchResult) {
+    const selected = job.clips.filter(clip => clip.selected);
+    if (selected.length) {
+      const ready = selected.filter(clip => clip.appearance_current).length;
+      note.textContent = [`Готово ${ready} из ${selected.length}.`, note.textContent].filter(Boolean).join(" ");
+    }
+  }
   note.hidden = !note.textContent || Boolean((job.clips?.length || job.story_map?.parts?.length)
     && !job.source_error && !batchResult && !scheduledRetry);
   const setup = $("setup");

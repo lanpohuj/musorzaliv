@@ -168,8 +168,8 @@ def recovery_strategies(*, timing, alignment, has_entity, dispatches, limit):
     if dispatches >= limit:
         return ()
     if timing:
-        return ("compact",)
-    return (("pronunciation", "rephrase", "spoken_name_rephrase", "phrase_restructure", "name_boundary",
+        return ("compact", "compact_facts")
+    return (("pronunciation", "rephrase", "spoken_name_rephrase", "translate_common_term", "phrase_restructure", "name_boundary",
              "clear_name_delivery")
             if has_entity else ("rephrase", "phrase_restructure"))
 
@@ -199,7 +199,7 @@ def phrase_parts(text, spoken_entity):
     return None
 
 
-def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None):
+def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None, allow_new_repair=True):
     """Try the original and saved alternate before one distinct repair input."""
     from .twitch_editor import DubVerificationError
 
@@ -237,7 +237,7 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
         try:
             return synthesize(turn, pronunciation_text=proposal, cache_only=True)
         except CachedTakeUnavailable:
-            if attempt or cache_only:
+            if attempt or cache_only or not allow_new_repair:
                 raise failure from None
         checkpoint["pronunciation_attempt"] = proposal
         persist(error=original, action="synthesize_corrected_pronunciation")

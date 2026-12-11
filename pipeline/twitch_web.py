@@ -1139,8 +1139,6 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 return manager.start_automatic(job, dubbing=options.dubbing, budget_usd=limit,
                                                river_confirmation=options.river_confirmation)
             if action == "assemble":
-                from .automation import Budget, current_batch_export
-                from .river_analysis_state import positive_env
 
                 if not state.get("source") or not job.source.is_file() or not state.get("source_info"):
                     raise media.EditError("Исходное видео недоступно.")
@@ -1149,20 +1147,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 if not requested or requested - selected.keys():
                     raise media.EditError("Подборка изменилась. Выберите клипы и повторите сборку.")
                 clips = [c for cid, c in selected.items() if cid in requested]
-                cap = state.get("prepare_budget_limit")
-                manifest = (editor.read_json(job.output / "manifest.json") or {}).get("clips", {})
-                remaining = {cid for cid in requested if not current_batch_export(
-                    job, state, selected[cid], manifest.get(cid))}
-                ongoing = (state.get("operation") == "assemble" and state["status"] in {"paused", "failed"}
-                           and remaining <= set(state.get("prepare_focus_ids") or []) and cap is not None)
-                if not ongoing:
-                    used = sum(row["usd"] for row in Budget(job.folder, None).entries().values())
-                    cap = used + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD", .30)
-                if state.get("budget_usd") is not None:
-                    cap = min(cap, state["budget_usd"])
                 layer_changes = project_overlay(state, options.overlay_mode, clips) if options.overlay_mode else {}
                 return manager.start(job, action, river_confirmation=options.river_confirmation, changes=dict(
-                    prepare_focus_ids=[c["id"] for c in clips], prepare_budget_limit=cap, prepare_defer_export=False,
+                    prepare_focus_ids=[c["id"] for c in clips], prepare_budget_limit=None, prepare_defer_export=False,
                     studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
                     batch_editorial_titles=not state.get("manual_mode") or state.get("dubbing",True),
                     translation_focus=None, preview_focus=None,
@@ -1171,9 +1158,6 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     **layer_changes,
                 ))
             if action == "prepare":
-                from .automation import Budget
-                from .river_analysis_state import positive_env
-
                 if not state.get("source") or not job.source.is_file() or not state.get("source_info"):
                     raise media.EditError("Исходное видео недоступно.")
                 selected = {clip["id"]: clip for clip in state["clips"] if clip["selected"]}
@@ -1187,12 +1171,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     raise media.EditError("У выбранных клипов есть дорожки. Для них доступна пересборка оформления.")
                 if options.retry_failed and len(ids) != 1:
                     raise media.EditError("Выберите один клип для повторной подготовки.")
-                accumulated = sum(row["usd"] for row in Budget(job.folder, None).entries().values())
-                cap = accumulated + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD", .30)
-                if state.get("budget_usd") is not None:
-                    cap = min(cap, state["budget_usd"])
                 return manager.start(job, action, river_confirmation=options.river_confirmation,
-                                     changes=dict(prepare_focus_ids=ids, prepare_budget_limit=cap,
+                                     changes=dict(prepare_focus_ids=ids, prepare_budget_limit=None,
                                                   prepare_defer_export=options.defer_export, studio_finalize=True,
                                                   repair_delivery=True, reuse_translations_only=False, river_deferred=None,
                                                   voices=(state.get("voices") or manager.reusable_voices(state))
@@ -1372,7 +1352,6 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     @app.post("/api/jobs/{job_id}/public-title/{clip_id}", dependencies=write)
     def public_title_variants(job_id: str, clip_id: str):
         from .automation import Budget, active_budget
-        from .river_analysis_state import positive_env
 
         job = manager.get(job_id)
         with manager.lock:
@@ -1387,11 +1366,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             raise media.EditError("Для вариантов заголовка настройте провайдера анализа.")
         used = {(row.get("overlay_title") or {}).get("text","").casefold()
                 for row in state["clips"] if row["id"] != clip_id}
-        accrued = sum(row["usd"] for row in Budget(job.folder,None).entries().values())
-        cap = accrued + positive_env("TWITCH_STUDIO_PREPARE_BUDGET_USD",.30)
         model = job.create_editor()
-        scope = active_budget.set(Budget(job.folder,min(cap,state["budget_usd"])
-                                         if state.get("budget_usd") is not None else cap))
+        scope = active_budget.set(Budget(job.folder, state.get("budget_usd")))
         try:
             reply = job.prepare_public_title({**clip,"overlay_title":previous or clip.get("overlay_title")},
                                              model,used,regenerate=True)

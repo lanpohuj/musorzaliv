@@ -122,6 +122,34 @@ class SpeechIntegrityTests(TestCase):
             self.assertEqual(fish._client.tts.convert.call_count, 1)
             self.assertEqual(budget.entries(), {})
 
+    def test_fish_429_respects_retry_after_and_leaves_river_available(self):
+        import httpx
+        from time import time
+
+        from pipeline.automation import Budget, FishUnavailable, active_budget
+
+        with TemporaryDirectory() as tmp:
+            budget = Budget(Path(tmp), None)
+            request = httpx.Request("POST", "https://api.fish.audio/v1/tts")
+            response = httpx.Response(429, request=request, headers={"Retry-After": "75"})
+            fish = editor.FishVoices()
+            fish.model = "s3-pro"
+            fish._client = Mock()
+            fish._client.tts.convert.side_effect = httpx.HTTPStatusError(
+                "rate limit", request=request, response=response)
+            scope = active_budget.set(budget)
+            try:
+                before = time()
+                for _ in range(2):
+                    with self.assertRaises(FishUnavailable) as stopped:
+                        fish.synthesize("voice", "Готовая реплика", "neutral")
+                    self.assertGreaterEqual(stopped.exception.retry_at, before + 75)
+                self.assertEqual(fish._client.tts.convert.call_count, 1)
+                self.assertEqual(budget.entries(), {})
+                self.assertTrue(budget.reserve("River", .005))
+            finally:
+                active_budget.reset(scope)
+
     def test_fish_credit_displays_only_finite_provider_value(self):
         response = Mock()
         with (patch.dict("os.environ", FISH_API_KEY="fixture"),

@@ -224,7 +224,10 @@ def confirm_boundary_agreement(original, retry, offset, start, end, retry_start)
 
 def confirm_contextual_coverage(original, alternate, offset, start, end):
     """Reconcile a short VAD edge when a complete independent read heard the same six words."""
-    if alternate.review["status"] != "success" or not 0 < end-start <= .7:
+    if alternate.review["status"] not in {"success", "uncertain"} or not 0 < end-start <= .7:
+        return False
+    if any(issue["source_start"] < end and issue["source_end"] > start
+           for issue in alternate.review.get("intervals", [])):
         return False
     lo, hi = start-offset, end-offset
     words = [word for row in original for word in row.get("words", []) if tokens(word["word"])]

@@ -54,8 +54,13 @@ def reference(text):
 
 
 def reference_variants(display, expected, source):
-    """A borrowed name can retain a written double consonant with one spoken release."""
+    """Offer exact pronunciation and orthographic variants for the same reference."""
+    from .speech_integrity import russian_fish_text
+
     yield expected
+    spoken = russian_fish_text(expected)
+    if spoken != expected:
+        yield spoken
     variant = expected
     if re.search(r"\b[A-Z][a-z]+([a-z])\1[a-z]*\b", source):
         for word in re.findall(r"\b[А-ЯЁ][а-яё]+\b", display):

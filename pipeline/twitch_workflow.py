@@ -20,7 +20,7 @@ from threading import Lock, RLock
 import traceback
 from uuid import uuid4
 
-from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, public_title, title_result
+from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, similar_editorial_title, specific_public_title, title_result
 from . import analysis_plan, full_story, story_analysis, editorial_preferences as pref, manual_annotations
 from .highlight_trace import SelectionTrace, remote_observer
 from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain, RiverUnavailable
@@ -1079,16 +1079,16 @@ class Job:
                     dict(bounds=[lo, hi], cache_name=retry.cache_name, asr=retry_provenance, method=method, **evidence)]
                 transcript = merged
         pending = transcript.review["intervals"]
-        if (verifier and 0 < len(pending) <= 4 and all(
-                row["reason"] == "vad_without_asr" and row["source_end"]-row["source_start"] <= .7
-                for row in pending)):
+        short_gaps = [row for row in pending
+                      if row["reason"] == "vad_without_asr" and row["source_end"]-row["source_start"] <= .7]
+        if verifier and short_gaps:
             language = transcript.review.get("language")
             provenance = verifier.provenance(language, False)
             alternate = self._reviewed_speech(
                 verifier, folder, True, clip["start"], clip["end"], language, False,
                 fingerprint=fingerprint, provenance=provenance,
             )
-            resolved = [row for row in pending if asr_review.confirm_contextual_coverage(
+            resolved = [row for row in short_gaps if asr_review.confirm_contextual_coverage(
                 transcript, alternate, clip["start"], row["source_start"], row["source_end"])]
             if resolved:
                 remaining = [row for row in pending if row not in resolved]
@@ -1422,11 +1422,12 @@ class Job:
                                                                        self.folder / clip["id"], used, trace=trace)
                             used.add(clip["overlay_title"]["text"].casefold())
                     clip.pop("manual_error", None)
-                except ProviderBalanceExhausted:
-                    self.update(clips=clips)
-                    raise
                 except BudgetExceeded as error:
+                    if isinstance(error, ProviderBalanceExhausted) and not data.get("studio_finalize"):
+                        self.update(clips=clips)
+                        raise
                     budget_stop = error
+                    clip["manual_error"] = str(error)
                 except (RiverUncertain, RiverUnavailable) as error:
                     if not data.get("studio_finalize"):
                         self.update(clips=clips)
@@ -1545,44 +1546,59 @@ class Job:
         if old.get("origin") == "manual" and not regenerate:
             return old
         if (not regenerate and old.get("bounds") == bounds and old.get("origin") == "ai"
-                and public_title(old.get("text")) and len(old.get("variants",[])) >= 3
-                and all(public_title(v) for v in old["variants"])):
+                and specific_public_title(old.get("text", ""))
+                and not any(similar_editorial_title(old["text"], title) for title in used)
+                and len(old.get("variants", [])) >= 3):
             return old
-        if callable(model):
-            model = model()
-        if model is None:
-            raise media.EditError("Заголовок ещё не подготовлен. Доступен ручной ввод.")
         state = self.read()
         part = next((row for row in (state.get("story_map") or {}).get("parts",[])
                      if row["story_id"] == clip.get("story_id")),{})
         rows = clip.get("translation_blocks") or []
+        if not rows and clip.get("transcript_file"):
+            rows = editor.read_json(self.folder / clip["id"] / Path(clip["transcript_file"]).name) or []
         if not rows:
             name = (state.get("story_map") or {}).get("evidence_file")
             evidence = editor.read_json(self.folder / Path(name).name) if name else {}
             rows = [row for row in (evidence or {}).get("speech",[])
                     if row["start"] < bounds[1] and row["end"] > bounds[0]]
+        if not rows:
+            review = clip.get("asr_review") or {}
+            cache = review.get("cache_name")
+            if cache and review.get("bounds") == bounds:
+                saved = editor.read_json(self.folder / clip["id"] / Path(cache).name) or {}
+                rows = saved.get("rows", [])
+        if not rows and state["source_info"].get("audio"):
+            # Titles can use local words even while the translation awaits coverage review.
+            _, _, _, _, rows, _ = self._clip_speech(clip, self.local_speech, True)
         context = dict(bounds=bounds, title=clip["title"], details=clip.get("evidence"),
+                       annotation={k: (clip.get("annotation") or {}).get(k) for k in ("hook", "payoff", "notes")},
+                       source_title=state.get("source_title"),
                        story={k:part.get(k) for k in ("title","narrative","payoff","recommendation_reason")},
                        speech=[row.get("source_text") or row.get("text") for row in rows][:100])
         generation = int(old.get("generation",0))+1 if regenerate else 0
         exclude = set(used)
         if regenerate:
             exclude.update(text.casefold() for text in old.get("variants",[]))
-        prompt = TITLE_PROMPT + "\nДай три коротких заголовка по сохранённым данным. Не выдумывай кадры. " + json.dumps(
-            dict(context,exclude=sorted(exclude)),ensure_ascii=False)
-        def generate():
-            response, usage = model.query(prompt,editor.OverlayTitles)
-            result = title_result(response.model_dump(),"",used=exclude,editorial=True)
-            if result["origin"] != "ai":
-                raise media.EditError("Заголовок ещё не подготовлен. Модель не вернула три пригодных варианта.")
-            return response,usage
-        trace = SelectionTrace(self.folder,source_hash(self.source),state["source_info"]["duration"],"editorial-title")
-        answer,_ = self._cloud_cache(["studio-public-title-v1",clip["id"],generation,context],
-                                     editor.OverlayTitles,generate,trace=trace)
-        result = title_result(answer.model_dump(),"",used=exclude,editorial=True)
-        if result["origin"] != "ai":
-            raise media.EditError("Заголовок ещё не подготовлен. Варианты повторяются в подборке.")
-        return dict(result,bounds=bounds,generation=generation)
+        trace = SelectionTrace(self.folder, source_hash(self.source), state["source_info"]["duration"], "editorial-title")
+        for attempt in range(2):
+            prompt = TITLE_PROMPT + "\nДай три коротких заголовка по сохранённым данным. Не выдумывай кадры. "
+            if attempt:
+                prompt += "Предыдущий ответ не прошёл проверку. Используй три разные конкретные детали. "
+            prompt += json.dumps(dict(context, exclude=sorted(exclude)), ensure_ascii=False)
+
+            def generate():
+                editor_model = model() if callable(model) else model
+                if editor_model is None:
+                    raise media.EditError("Заголовок ещё не подготовлен. Доступен ручной ввод.")
+                return editor_model.query(prompt, editor.OverlayTitles)
+
+            answer, _ = self._cloud_cache(["studio-public-title-v1", clip["id"], generation, context, attempt],
+                                          editor.OverlayTitles, generate, trace=trace,
+                                          request_scope=f"studio-title:{clip['id']}:{generation}:{attempt}")
+            result = title_result(answer.model_dump(), "", used=exclude, editorial=True)
+            if result["origin"] == "ai":
+                return dict(result, bounds=bounds, generation=generation)
+        raise media.EditError("Заголовок ещё не подготовлен. Нужны три конкретных варианта для эпизода.")
 
     def preview(self) -> None:
         data = self.read()
@@ -1612,6 +1628,8 @@ class Job:
             return model
 
         def render_one(clip):
+            from .automation import BudgetExceeded, FishUnavailable, ProviderBalanceExhausted
+
             nonlocal model, fish, repair_trace
             mode = render_mode(data, clip)
             corrections = []
@@ -1621,8 +1639,8 @@ class Job:
                 if corrections:
                     clip["source_entity_revision"] = editor.stable_id(corrections)
             captions_enabled, title_enabled = layers(mode)
-            if title_enabled and data.get("batch_editorial_titles") and clip.get("title_error"):
-                raise media.EditError(clip["title_error"])
+            missing_title = title_enabled and data.get("batch_editorial_titles") and (
+                clip.get("title_error") or not (clip.get("overlay_title") or {}).get("text"))
             self._ad(data, clip)
             if dubbing and clip.get("translation_status") == coverage.NEEDS_REVIEW:
                 raise coverage.ReviewRequired(f"«{clip['title']}»: подтвердите полный перевод и времена перед дубляжом.")
@@ -1648,7 +1666,7 @@ class Job:
             if data.get("repair_delivery") and self.repair_cached_gap(data, clip):
                 self.update(clips=clips)
             repairing_gap = bool(data.get("repair_delivery") and clip.get("dub_gaps"))
-            if not repairing_gap and self.reuse_appearance(data, clip):
+            if not missing_title and not repairing_gap and self.reuse_appearance(data, clip):
                 if clip.get("overlay_title"):
                     used_titles.add(clip["overlay_title"]["text"].casefold())
                 self.update(clips=clips)
@@ -1706,9 +1724,7 @@ class Job:
                 raise asr_review.ReviewRequired(f"Рекламная точка в клипе «{clip['title']}» попала в непроверенный участок речи.")
             if needs_ad_check and not dubbing and split is not None and any(row["start"] < split < row["end"] for row in transcript):
                 raise media.EditError(f"Реклама в клипе «{clip['title']}» прерывает исходную реплику.")
-            if title_enabled:
-                if data.get("batch_editorial_titles") and not clip.get("overlay_title",{}).get("text"):
-                    raise media.EditError(clip.get("title_error") or "Заголовок ещё не подготовлен.")
+            if title_enabled and not missing_title:
                 if trace and not original_manual and not clip.get("manual_content"):
                     self._manual_content(clip, speech, data["source_info"]["audio"], get_model, trace)
                 if not original_manual and not data.get("studio_finalize") and needs_title and model is None and editor.analysis_config()[2]:
@@ -1717,7 +1733,7 @@ class Job:
                                                            allow_remote=not original_manual and not data.get("studio_finalize"))
                 used_titles.add(clip["overlay_title"]["text"].casefold())
                 self.update(clips=clips)
-            title = clip["overlay_title"]["text"] if title_enabled else ""
+            title = clip["overlay_title"]["text"] if title_enabled and not missing_title else ""
             identity = self.preview_identity(data, clip)
             target = work / "preview.mp4"
             prepared = editor.read_json(work / "prepared.json")
@@ -1867,11 +1883,13 @@ class Job:
                                 turn, verified_english or turn["english"], synthesize_with_committed_take,
                                 checkpoint, checkpoint_attempt,
                                 cache_only=bool(data.get("reuse_translations_only")),
+                                allow_new_repair=not getattr(self, "defer_paid_dub_repairs", False),
                                 recheck=lambda: synthesize_turn(turn, cache_only=True, recheck_audio=True))
                         else:
                             path, spoken, captions = synthesize_turn(turn)
                     except editor.DubVerificationError as error:
-                        if repair_block is None or repair_block.get("manual_text") or data.get("reuse_translations_only"):
+                        if (repair_block is None or repair_block.get("manual_text") or data.get("reuse_translations_only")
+                                or getattr(self, "defer_paid_dub_repairs", False)):
                             raise
                         compact = error.timing_status == dub_timing.TIMING_REVIEW
                         repair_flag = "compact_dub_repaired" if compact else "pronunciation_dub_repaired"
@@ -1981,7 +1999,7 @@ class Job:
                                         for action in ("REBUILD_CAPTION_ALIGNMENT", "VERIFY_WITH_ALIGNMENT"):
                                             yield dict(local_action=action, explanation="Восстанавливаем границы слов"), True
                                         break
-                                    if not acoustic and "guided" not in tried:
+                                    if not compact and not acoustic and "guided" not in tried:
                                         tried.add("guided")
                                         if len(journal.get("revisions", [])) < limit:
                                             yield propose(), False
@@ -1993,12 +2011,14 @@ class Job:
                                     words = acoustic.get("words", [])
                                     diagnostics["disputed_words"] = [words[index] for index in acoustic.get("unsupported", [])]
                                     diagnostics["word_readings"] = error.word_evidence
+                                    if compact:
+                                        diagnostics = {"timing": error.timing_evidence}
                                     if journal.get("structured_failure"):
                                         diagnostics["structured_failure"] = journal["structured_failure"]
                                     strategies = dub_recovery.recovery_strategies(
                                         timing=compact, alignment=False, has_entity=has_entity,
                                         dispatches=0, limit=strategy_limit)
-                                    if source_labels and diagnostics["disputed_words"] and original_pronunciation:
+                                    if not compact and source_labels and diagnostics["disputed_words"] and original_pronunciation:
                                         strategies = (*strategies, "phonetic_component")
                                     remaining = [item for item in strategies if item not in tried]
                                     if not remaining:
@@ -2155,6 +2175,13 @@ class Job:
                                     path, spoken, captions = synthesize_turn(revised, pronunciation_text=tts_text)
                                 else:
                                     path, spoken, captions = synthesize_turn(revised)
+                            except (FishUnavailable, BudgetExceeded) as provider_error:
+                                if studio and (not isinstance(provider_error, ProviderBalanceExhausted)
+                                               or provider_error.provider == "Fish Audio"):
+                                    attempts.remove(revision)
+                                    rejected.remove(tts_text)
+                                    record("WAIT", reason="synthesis_not_dispatched_or_refused", revision=revision)
+                                raise
                             except editor.DubVerificationError as revised_error:
                                 failure = revised_error
                                 if studio:
@@ -2341,6 +2368,8 @@ class Job:
                 cues = [dict(c, start=c["start"]-shift, end=c["end"]-shift)
                         for t in resolved for c in t.get("output_captions", [])
                         for shift in (t["output_slot_start"]-t["start"],)]
+            if missing_title:
+                raise media.EditError(clip.get("title_error") or "Заголовок ещё не подготовлен.")
             voice = work / "voice.wav" if parts else None
             if voice and data.get("repair_delivery"):
                 track = editor.stable_id([(p["start"], p["end"], p["path"].name) for p in parts])
@@ -2392,7 +2421,9 @@ class Job:
         try:
             for n, clip in enumerate(selected, 1):
                 if data.get("studio_finalize") and data.get("prepare_progress"):
-                    self.progress("Озвучка и субтитры · " + clip["title"], *data["prepare_progress"])
+                    phase = ("Создаём русский дубляж" if getattr(self, "defer_paid_dub_repairs", False)
+                             else "Автоматически исправляем озвучку")
+                    self.progress(phase + " · " + clip["title"], *data["prepare_progress"])
                 else:
                     self.progress(f"Дубляж и предпросмотр · клип {n} из {len(selected)}", n - 1, len(selected))
                 try:
@@ -2933,6 +2964,8 @@ class Jobs:
         return [entry for _, entry in sorted(records, key=lambda pair: -pair[0])]
 
     def recover(self) -> None:
+        from .automation import LEGACY_BUDGET_MESSAGE
+
         for state in self.all(include_pending=True):
             if state["status"] == "automating":
                 job = self.get(state["id"])
@@ -2940,6 +2973,23 @@ class Jobs:
                 action = record.get("operation")
                 self.submit_job(job, action if action in {"automatic", "prepare", "assemble"} else "automatic")
                 continue
+            if state["status"] == "paused":
+                job = self.get(state["id"])
+                record = job.read()
+                # The old prepare/assemble routes were the sole writers of this
+                # field. Explicit user ceilings are persisted separately.
+                if (record.get("operation") in {"prepare", "assemble"}
+                        and record.get("studio_finalize") and record.get("prepare_focus_ids")
+                        and record.get("budget_usd") is None
+                        and record.get("prepare_budget_limit") is not None
+                        and record.get("production_status") == "waiting_for_resources"
+                        and record.get("error") == LEGACY_BUDGET_MESSAGE
+                        and not job.pause_marker.exists()):
+                    job.update(status="automating", production_status="recovering", auto_stage="script",
+                               prepare_budget_limit=None, error=None, progress=None,
+                               river_retry_confirmation=None, reuse_translations_only=False)
+                    self.submit_job(job, record["operation"])
+                    continue
             if state["status"] in {"source_ready", "loading"}:
                 job = self.get(state["id"])
                 record = job.read()
