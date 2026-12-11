@@ -1235,11 +1235,19 @@ class FishVoices:
     @property
     def client(self):
         if self._client is None:
+            import httpx
             from fishaudio import FishAudio
             key = os.environ.get("FISH_API_KEY")
             if not key:
                 raise EditError("Задайте FISH_API_KEY, чтобы выбрать голоса и синтезировать речь.")
-            self._client = FishAudio(api_key=key, timeout=90)
+            def preserve_rate_limit(response):
+                # The installed Fish SDK exception does not retain Retry-After.
+                if response.status_code == 429:
+                    response.raise_for_status()
+
+            transport = httpx.Client(base_url="https://api.fish.audio", timeout=90,
+                                     event_hooks={"response": [preserve_rate_limit]})
+            self._client = FishAudio(api_key=key, httpx_client=transport)
         return self._client
 
     def close(self):

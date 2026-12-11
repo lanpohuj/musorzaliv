@@ -128,15 +128,20 @@ class SpeechIntegrityTests(TestCase):
 
         from pipeline.automation import Budget, FishUnavailable, active_budget
 
-        with TemporaryDirectory() as tmp:
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(429, json={"detail": "rate limit"}, headers={"Retry-After": "75"})
+
+        http_client = httpx.Client
+        with (TemporaryDirectory() as tmp, patch.dict("os.environ", FISH_API_KEY="fixture"),
+              patch("httpx.Client", side_effect=lambda **options: http_client(
+                  **options, transport=httpx.MockTransport(respond)))):
             budget = Budget(Path(tmp), None)
-            request = httpx.Request("POST", "https://api.fish.audio/v1/tts")
-            response = httpx.Response(429, request=request, headers={"Retry-After": "75"})
             fish = editor.FishVoices()
             fish.model = "s3-pro"
-            fish._client = Mock()
-            fish._client.tts.convert.side_effect = httpx.HTTPStatusError(
-                "rate limit", request=request, response=response)
+            self.addCleanup(fish.close)
             scope = active_budget.set(budget)
             try:
                 before = time()
@@ -147,7 +152,8 @@ class SpeechIntegrityTests(TestCase):
                 restarted = Budget(Path(tmp), None)
                 with self.assertRaises(FishUnavailable):
                     restarted.reserve("Fish Audio", .001)
-                self.assertEqual(fish._client.tts.convert.call_count, 1)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0].headers["model"], "s3-pro")
                 self.assertEqual(budget.entries(), {})
                 self.assertTrue(budget.reserve("River", .005))
             finally:
