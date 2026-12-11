@@ -2033,7 +2033,7 @@ class Job:
                                 cache_only=bool(data.get("reuse_translations_only")),
                                 allow_new_repair=not getattr(self, "defer_paid_dub_repairs", False),
                                 recheck=lambda: synthesize_turn(turn, cache_only=True, recheck_audio=True),
-                                fallback_models=editor.FISH_RECOVERY_MODELS,
+                                fallback_models=editor.FISH_RECOVERY_MODELS, allow_paid_fallback=False,
                                 provider_recheck=lambda: synthesize_turn(
                                     turn, cache_only=True, verification_mode="provider_asr"))
                         else:
@@ -2415,7 +2415,19 @@ class Job:
                                     continue
                             break
                         else:
-                            raise failure
+                            if not studio or compact or failure.alignment:
+                                raise failure
+                            for reserve_model in editor.FISH_RECOVERY_MODELS:
+                                record("REPAIR", action="synthesize_reserve_model", model=reserve_model)
+                                try:
+                                    path, spoken, captions = synthesize_turn(turn, tts_model=reserve_model)
+                                except editor.DubVerificationError as reserve_error:
+                                    failure = reserve_error
+                                else:
+                                    kept_audio = True
+                                    break
+                            if not kept_audio:
+                                raise failure
                         if not kept_audio and phonetic:
                             canonical = phonetic["canonical_name"].casefold()
                             dictionary[canonical] = dict(

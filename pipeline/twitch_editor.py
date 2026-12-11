@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from datetime import date
+from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
 from functools import lru_cache
 import hashlib
@@ -1331,7 +1331,7 @@ class FishVoices:
             wav(video, audio, start, end)
             payload = audio.read_bytes()
         # Reserve the post-promotion rate to cover either pricing period.
-        amount = (end - start) * .16 / 3600
+        amount = math.ceil(end - start) * .16 / 3600
         reservation = budget.reserve("Fish Audio", amount, model=FISH_ASR_MODEL,
                                      operation=operation, reason="recovery")
         try:
@@ -1349,7 +1349,7 @@ class FishVoices:
             cause = error.__cause__
             response = getattr(cause, "response", None)
             status = getattr(cause, "status", None) or getattr(response, "status_code", None)
-            if status in {400, 401, 402, 403, 404, 413, 422, 429} or isinstance(
+            if (type(status) is int and 400 <= status < 600) or isinstance(
                     cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
                 budget.release(reservation)
                 pending.unlink(missing_ok=True)
@@ -1358,9 +1358,11 @@ class FishVoices:
                 budget.stop_provider("Fish Audio", deferred)
                 raise deferred from error
             raise
-        rate = .06 if date.today() <= date(2026, 12, 31) else .16
+        promotion_ends = datetime(2027, 1, 1, 8, tzinfo=timezone.utc)
+        rate = .06 if datetime.now(timezone.utc) < promotion_ends else .16
         reported = response.duration
-        budget.settle(reservation, (reported if math.isfinite(reported) and reported > 0 else end-start) * rate / 3600)
+        seconds = reported if math.isfinite(reported) and reported > 0 else end-start
+        budget.settle(reservation, math.ceil(seconds) * rate / 3600)
         saved = dict(provenance=provenance, request_id=response.request_id, duration=reported,
                      text=response.text, segments=[segment.model_dump() for segment in response.segments])
         write_json(path, saved)
