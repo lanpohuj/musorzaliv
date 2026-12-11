@@ -192,3 +192,14 @@ class StudioModelRecoveryTests(unittest.TestCase):
         model = self.connect(iter([malformed, None]))
         self.cached(model, 1)
         self.assertEqual(self.models, [river.RIVER_MODEL, "deepseek-ai/DeepSeek-V4.1-Flash"])
+
+    def test_disputed_source_identity_requires_stable_lexical_anchors(self):
+        from pipeline import translation_coverage as coverage
+
+        source = "I wish they'd let us meet Ralson at the show last year."
+        alternatives = ["They'd let us meet Ralson at the show last year.",
+                        "I wish they'd let us meet Ralston at the show last year."]
+        self.assertEqual(coverage.disputed_source_identity(source, alternatives), "Ralson")
+        self.assertIsNone(coverage.disputed_source_identity(source, [
+            "They'd let us meet Ralson at the show last year.",
+            "They'd never let us meet Ralson at all."]))

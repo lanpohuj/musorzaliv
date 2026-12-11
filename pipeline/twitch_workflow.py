@@ -1161,6 +1161,31 @@ class Job:
                         editor.write_json(path, results)
         return transcript
 
+    def _source_identity_readings(self, clip, turn, block, fingerprint):
+        source = block["source_text"]
+        if not re.search(r"\s[A-Z][a-z]{2,}\s", source) or self.source_verifier is None:
+            return []
+        start = clip["start"] + turn["start"]
+        end = clip["start"] + turn["end"]
+        if end-start > 8:
+            return []
+        duration = self.read()["source_info"]["duration"]
+        lo, hi = max(0, start-1.5), min(duration, end+1.5)
+        folder = self.folder / clip["id"]
+        readers = self.local_speech, self.source_verifier
+        proofs = [reader.provenance("en", False) for reader in readers]
+        if proofs[0].get("model") == proofs[1].get("model"):
+            return []
+        readings = []
+        for reader, proof in zip(readers, proofs, strict=True):
+            evidence = self._reviewed_speech(reader, folder, True, lo, hi, "en", False,
+                                             fingerprint=fingerprint, provenance=proof)
+            text = " ".join(row["text"].strip() for row in evidence
+                            if lo + row["start"] < end and lo + row["end"] > start)
+            if text:
+                readings.append(text)
+        return readings
+
     def _corroborate_cloud_speech(self, clip, transcript, fingerprint, language, windows):
         from .automation import BudgetExceeded, FishUnavailable, active_budget
 
@@ -2076,6 +2101,22 @@ class Job:
                                             cached_candidates[editor.stable_id(candidate)] = candidate
                                 for candidate in cached_candidates.values():
                                     yield candidate, True
+                                if not compact and repair_block.get("first_translation"):
+                                    readings = self._source_identity_readings(clip, turn, repair_block, fingerprint)
+                                    if name := coverage.disputed_source_identity(repair_block["source_text"], readings):
+                                        record("PLAN", strategy="neutral_source_reference", source_readings=readings)
+                                        try:
+                                            candidate = coverage.audit_neutral_source_reference(
+                                                repair_block, request, name=name, alternatives=readings,
+                                                previous=delivery[i-1]["english"] if i else "",
+                                                following=delivery[i+1]["english"] if i+1 < len(delivery) else "")
+                                        except RiverUncertain as pending:
+                                            self.update(river_uncertain=pending.pending)
+                                        except RiverUnavailable as unavailable:
+                                            self.defer_river_dependency(unavailable)
+                                        else:
+                                            if candidate and candidate not in rejected:
+                                                yield candidate, False
                                 from .source_ocr import collect
 
                                 evidence_source = verified_english or repair_block["source_text"]

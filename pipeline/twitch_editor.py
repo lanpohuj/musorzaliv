@@ -914,6 +914,12 @@ class EditingModel:
                 "Do not use stress marks or other combining marks. A change of stress alone repeats the "
                 "previous rejected sounds. Never offer an earlier rejected full synthesis text. "
                 "Preserve all source meaning. Use INSUFFICIENT_EVIDENCE when a safe edit cannot be supported."),
+            "audit-neutral-source-reference": (
+                "Use independent English readings as acoustic evidence. Audit the Russian candidate against "
+                "the shared English proposition, its neighboring dialogue, every fact, number and negation. "
+                "Only the disputed name may be expressed by an unambiguous neutral reference, and only if "
+                "its exact identity is not needed to preserve the speaker's point. Reject if any substantial "
+                "detail changes or the contextual evidence is insufficient. Return one verdict per exact ID."),
             "audit-source-name-semantics-v2": (
                 "Audit the English and Russian written meaning only. <ENTITY> stands for the same exact name "
                 "in both texts. Score semantic equivalence, including "

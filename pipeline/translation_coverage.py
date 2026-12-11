@@ -441,6 +441,44 @@ def evidence_grounded_compact(block, call, *, available_seconds, previous, follo
                                     previous=previous, following=following, readings=readings)
 
 
+def disputed_source_identity(source, alternatives):
+    """Find one disputed name between independently matched source words."""
+    original = list(re.finditer(r"[A-Za-z]+(?:'[A-Za-z]+)?", source))
+    words = [m[0].casefold() for m in original]
+    disputed = []
+    for index in range(3, len(words)-3):
+        name = original[index][0]
+        if not re.fullmatch(r"[A-Z][a-z]{2,}", name):
+            continue
+        left = " ".join(words[index-3:index])
+        after = index + 1 + (words[index+1] == "that")
+        right = " ".join(words[after:after+3])
+        if len(right.split()) != 3:
+            continue
+        pattern = r"(?:^| )" + re.escape(left) + r" ([a-z]+(?: [a-z]+){0,2}) " + re.escape(right) + r"(?:$| )"
+        readings = [match.group(1) for text in alternatives
+                    if (match := re.search(pattern, " ".join(tokens(text))))]
+        original_middle = " ".join(words[index:after])
+        if len(readings) >= 2 and any(reading != original_middle for reading in readings):
+            if not any(set(reading.split()) & {"no", "not", "never", "without", "neither", "nor"} for reading in readings):
+                disputed.append(name)
+    return disputed[0] if len(disputed) == 1 else None
+
+
+def audit_neutral_source_reference(block, call, *, name, alternatives, previous, following):
+    candidate = (block.get("first_translation") or "").strip()
+    current = block["adapted_text"]
+    from .dub_recovery import critical_tokens
+    if (not usable_text(candidate) or tokens(candidate) == tokens(current)
+            or critical_tokens(candidate) != critical_tokens(current)):
+        return None
+    row = dict(id=block["id"], source=block["source_text"], full=block["translated_text"], russian=candidate)
+    context = dict(disputed_source_identity=name, source_readings=alternatives, previous=previous, following=following)
+    audit = unique_lines(call("audit-neutral-source-reference", [row], context, AuditBatch).lines, {row["id"]})
+    return candidate if coverage(dict(block, adapted_text=candidate), audit.get(row["id"]))[
+        "coverage_status"] == "equivalent" else None
+
+
 def evidence_grounded_repair(block, call, *, issue, available_seconds, previous, following, readings,
                               rejected=(), synthesis_text=None, known_entities=(), audio_recheck=None,
                               timing_evidence=None, strategy=None, acoustics=None, source_labels=()):
