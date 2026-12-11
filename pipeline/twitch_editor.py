@@ -1674,7 +1674,8 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
             limit_for_part = limit + min(1., max(0., (available_end or turn["end"]) - turn["end"]))
             parts = []
             for phrase in delivery_parts:
-                part = dict(start=0., end=limit_for_part, english="", russian=phrase,
+                part = dict(start=0., end=limit_for_part,
+                            english=result.get("verified_english") or turn["english"], russian=phrase,
                             role=turn["role"], emotion=turn["emotion"])
                 phonetic = turn.get("phonetic_repair") or {}
                 name = phonetic.get("spoken_form", "")

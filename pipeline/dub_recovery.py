@@ -199,6 +199,21 @@ def phrase_parts(text, spoken_entity):
     return None
 
 
+def sentence_delivery_parts(text):
+    """Choose one balanced sentence boundary while preserving the full script."""
+    candidates = []
+    for boundary in re.finditer(r"[.!?]\s+", text):
+        left = text[:boundary.end()].strip()
+        right = text[boundary.end():].strip()
+        lengths = [len(tokens(left)), len(tokens(right))]
+        if min(lengths) >= 8 and right[:1].isupper():
+            candidates.append((abs(lengths[0] - lengths[1]), left, right))
+    if not candidates:
+        return None
+    _, left, right = min(candidates)
+    return left, right
+
+
 def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None, allow_new_repair=True):
     """Try the original and saved alternate before one distinct repair input."""
     from .twitch_editor import DubVerificationError

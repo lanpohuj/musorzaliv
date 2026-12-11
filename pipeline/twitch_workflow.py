@@ -1969,6 +1969,12 @@ class Job:
                                 journal.update(job_id=self.id, clip_id=clip["id"], block_id=repair_block["id"],
                                                source_fingerprint=editor.stable_id(repair_block["source_text"]),
                                                translation_fingerprint=editor.stable_id(repair_block["adapted_text"]))
+                                original_acoustics = error.acoustic_evidence or {}
+                                if not compact and len(original_acoustics.get("unsupported", [])) >= 2:
+                                    spoken_text = error.synthesis_text or turn["russian"]
+                                    parts = dub_recovery.sentence_delivery_parts(spoken_text)
+                                    if parts:
+                                        yield dict(split_text=spoken_text, split_parts=parts), False
                                 original_pronunciation = turn.get("phonetic_repair")
                                 if original_pronunciation and not compact and error.acoustic_evidence:
                                     recorded_forms = list(reversed(list(cached_candidates.values())))
@@ -2087,6 +2093,24 @@ class Job:
                         for candidate, cached_only in candidates:
                             if not candidate:
                                 continue
+                            if isinstance(candidate, dict) and candidate.get("split_parts"):
+                                split_text = candidate["split_text"]
+                                split_parts = candidate["split_parts"]
+                                split_id = editor.stable_id([split_text, split_parts, data["voices"][role], fish.model])
+                                prior_split = journal.get("sentence_split")
+                                if prior_split is not None and prior_split != split_id:
+                                    continue
+                                journal["sentence_split"] = split_id
+                                record("REPAIR", strategy="sentence_split", revision=split_id)
+                                try:
+                                    path, spoken, captions = synthesize_turn(
+                                        turn, pronunciation_text=split_text, delivery_parts=split_parts)
+                                except editor.DubVerificationError as split_error:
+                                    record("VERIFY", result="blocked", strategy="sentence_split",
+                                           reason=str(split_error), acoustic_evidence=split_error.acoustic_evidence)
+                                    continue
+                                kept_audio = True
+                                break
                             if isinstance(candidate, dict) and candidate.get("local_action"):
                                 action = candidate["local_action"]
                                 record("RECHECK", action=action, reason=candidate["explanation"])

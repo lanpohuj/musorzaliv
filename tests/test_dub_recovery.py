@@ -162,6 +162,15 @@ class DubRecoveryTests(unittest.TestCase):
 
 
 class StructuredRecoveryTests(unittest.TestCase):
+    def test_long_take_can_be_split_at_a_complete_sentence_without_changing_words(self):
+        from pipeline.dub_recovery import sentence_delivery_parts
+
+        first = "Сначала нужно выключить двигатель и медленно отпустить рычаг до упора."
+        second = "Затем проверьте приборы и убедитесь что давление больше не растёт."
+        self.assertEqual(sentence_delivery_parts(f"{first} {second}"), (first, second))
+        self.assertIsNone(sentence_delivery_parts("Давление ещё не падает."))
+        self.assertIsNone(sentence_delivery_parts(f"{first[:-1]}, {second}"))
+
     def test_splits_intact_entity_at_natural_boundary(self):
         from pipeline.dub_recovery import phrase_parts
 
