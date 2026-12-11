@@ -265,7 +265,7 @@ function apply(job, keepDraft = false, fromPoll = false) {
   $("phase").textContent = (scheduledRetry ? "Ожидаем автоматического продолжения" :
     job.production_status === "partial_result" ? "Часть клипов готова" :
     job.production_status === "waiting_for_resources" ? "Достигнут бюджет проекта" : null)
-    || (job.automatic_mode && automaticLabel) || (job.status === "analyzing" && job.analysis_mode === "stories"
+    || ((job.automatic_mode || job.operation === "assemble") && automaticLabel) || (job.status === "analyzing" && job.analysis_mode === "stories"
     ? "Построение сюжетной карты" : phases[job.status] || job.status);
   $("title").textContent = shortJobLabel(job.source_title || job.label);
   const progress = job.progress;

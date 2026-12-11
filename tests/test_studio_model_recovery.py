@@ -121,3 +121,28 @@ class StudioModelRecoveryTests(unittest.TestCase):
                 self.assertEqual(result is not None, accepted)
                 if result:
                     self.assertEqual(result[0]["words"], words)
+
+    def test_cloud_word_segments_can_corroborate_local_words(self):
+        from pipeline import asr_review as asr
+
+        issue = {"source_start": 11., "source_end": 12., "reason": "vad_without_asr"}
+        original = asr.SpeechRows([], dict(status="uncertain", intervals=[issue], attempts=1))
+        words = [{"word": "stay", "start": 1., "end": 1.35, "probability": .94},
+                 {"word": "down", "start": 1.4, "end": 1.95, "probability": .96}]
+        local = asr.SpeechRows([dict(start=1., end=1.95, text="stay down", words=words)],
+                               dict(status="success", attempts=1, intervals=[], vad_spans=[(11., 12.)]))
+        cloud = [{"start": .99, "end": 1.3, "text": "Stay"}, {"start": 1.35, "end": 1.93, "text": "down"}]
+        self.assertIsNotNone(asr.corroborate_cloud_segment(original, local, cloud, 10., 10., 11., 12.))
+
+    def test_supplies_cloud_timings_only_for_a_phrase_heard_by_both_local_models(self):
+        from pipeline import asr_review as asr
+
+        issue = {"source_start": 11., "source_end": 12.5, "reason": "vad_without_asr"}
+        original = asr.SpeechRows([], dict(status="uncertain", intervals=[issue], attempts=1))
+        left = asr.SpeechRows([], {"intervals": [dict(issue, alternatives=["Run away"])]})
+        right = asr.SpeechRows([], {"intervals": [dict(issue, alternatives=["Run away!"])]})
+        cloud = [{"start": 1.02, "end": 1.38, "text": "Run"}, {"start": 1.41, "end": 1.92, "text": "away"}]
+        self.assertIsNone(asr.cross_checked_cloud_words(original, left, left, cloud, 10., 10., 11., 12.5))
+        found = asr.cross_checked_cloud_words(original, left, right, cloud, 10., 10., 11., 12.5)
+        self.assertEqual(found[0]["text"], "Run away")
+        self.assertEqual(found.review["intervals"][0]["source_start"], 11.92)

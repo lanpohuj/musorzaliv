@@ -1183,15 +1183,21 @@ class Job:
                     evidence["cloud_error"] = type(error).__name__
                     continue
                 evidence["cloud_cache"] = path.name
-                for local in (primary, alternate):
+                merged = asr_review.corroborate_cloud_segment(
+                    transcript, primary, response["segments"], clip["start"], start, lo, hi)
+                if merged is None:
                     merged = asr_review.corroborate_cloud_segment(
-                        transcript, local, response["segments"], clip["start"], start, lo, hi)
-                    if merged is not None:
-                        evidence["method"] = "cloud_corroborated_local_words"
-                        merged.cache_name = transcript.cache_name
-                        merged.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []), evidence]
-                        transcript = merged
-                        break
+                        transcript, alternate, response["segments"], clip["start"], start, lo, hi)
+                method = "cloud_corroborated_local_words"
+                if merged is None:
+                    merged = asr_review.cross_checked_cloud_words(
+                        transcript, primary, alternate, response["segments"], clip["start"], start, lo, hi)
+                    method = "cloud_timed_phrase_confirmed_by_two_local_models"
+                if merged is not None:
+                    evidence["method"] = method
+                    merged.cache_name = transcript.cache_name
+                    merged.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []), evidence]
+                    transcript = merged
         finally:
             fish.close()
         return transcript

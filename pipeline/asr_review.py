@@ -285,10 +285,69 @@ def corroborate_cloud_segment(original, local, segments, clip_start, window_star
     expected = tokens(" ".join(word["word"] for word in words))
     lo = clip_start + words[0]["start"] - window_start
     hi = clip_start + words[-1]["end"] - window_start
-    matching = [segment for segment in segments
-                if abs(segment["start"] - lo) <= .35 and abs(segment["end"] - hi) <= .35
-                and tokens(segment["text"]) == expected]
-    return repaired if len(matching) == 1 else None
+    nearby = [segment for segment in segments if lo - .35 <= segment["start"] < hi + .35
+              and tokens(segment["text"])]
+    matches = 0
+    for index, beginning in enumerate(nearby):
+        if abs(beginning["start"] - lo) > .35:
+            continue
+        collected = []
+        last_end = beginning["start"]
+        for segment in nearby[index:]:
+            if segment["start"] - last_end > .45 or segment["end"] > hi + .35:
+                break
+            collected.extend(tokens(segment["text"]))
+            if collected != expected[:len(collected)]:
+                break
+            last_end = segment["end"]
+            if collected == expected:
+                matches += abs(last_end - hi) <= .35
+                break
+    return repaired if matches == 1 else None
+
+
+def cross_checked_cloud_words(original, primary, alternate, segments, clip_start, window_start, start, end):
+    """Materialize a phrase heard by both local models when only Fish could time it."""
+    if primary is alternate:
+        return None
+
+    def readings(local):
+        return {tuple(tokens(text)) for row in local.review.get("intervals", [])
+                if row["source_start"] < end and row["source_end"] > start
+                for text in [*row.get("alternatives", []), row.get("alternative", "")]
+                if len(tokens(text)) >= 2}
+
+    agreed = readings(primary) & readings(alternate)
+    if not agreed:
+        return None
+    pieces = [segment for segment in segments if len(tokens(segment["text"])) == 1
+              and start-.035 <= segment["start"] + window_start < end
+              and segment["start"] < segment["end"] <= end-window_start+.035]
+    matches = []
+    for index in range(len(pieces)):
+        for length in {len(words) for words in agreed}:
+            phrase = pieces[index:index+length]
+            if tuple(word for piece in phrase for word in tokens(piece["text"])) in agreed and all(
+                    -.02 <= b["start"] - a["end"] <= .55 for a, b in zip(phrase, phrase[1:])):
+                matches.append(phrase)
+    if len(matches) != 1:
+        return None
+    shift = window_start - clip_start
+    words = [dict(word=item["text"], start=round(item["start"]+shift, 3),
+                  end=round(item["end"]+shift, 3)) for item in matches[0]]
+    lo, hi = words[0]["start"], words[-1]["end"]
+    if lo < 0 or any(row["start"] < hi and row["end"] > lo for row in original):
+        return None
+    line = dict(start=lo, end=hi, words=words, text=" ".join(word["word"].strip() for word in words),
+                timing_evidence="fish-word-segments-two-local-readings")
+    issues = [row for row in original.review["intervals"]
+              if (row["source_start"], row["source_end"]) != (start, end)]
+    issues.extend(_issue(a, b, clip_start, "vad_without_asr") for a, b in
+                  _gaps([(start-clip_start, end-clip_start)], [line]))
+    rows = sorted([*original, line], key=lambda row: row["start"])
+    spans = _coverage(rows)
+    return SpeechRows(rows, dict(original.review, status="uncertain" if issues else "success", intervals=issues,
+                                 confirmed_seconds=_duration(spans), confirmed_spans=_absolute(spans, clip_start)))
 
 
 def confirm_contextual_tail(original, primary, alternate, clip_start, window_start, start, end):
