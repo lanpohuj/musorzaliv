@@ -470,10 +470,13 @@ def run(job):
                                 auto_stage="script", files=files, auto_issues=issues, export_focus_ids=None,
                                 reuse_translations_only=False, river_resume_stage=None)
                 return
+            reason = (str(RiverUncertain(pending, pending.get("error_type")))
+                      if pending and not isinstance(blocked, BudgetExceeded)
+                      else state.get("river_deferred") or str(blocked))
             job.update(status="paused", files=files, export_focus_ids=None,
                        production_status=("waiting_for_resources" if type(blocked) is BudgetExceeded
                                           else "partial_result" if files else "unresolved"),
-                       error=state.get("river_deferred") or str(blocked), progress=None,
+                       error=reason, progress=None,
                        **({"auto_issues": issues} if state.get("studio_finalize") and focus is not None else {}),
                        **({"auto_stage": state.get("river_resume_stage") or "script",
                            "reuse_translations_only": False, "river_resume_stage": None} if local_pending else {}),

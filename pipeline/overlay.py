@@ -64,8 +64,10 @@ def similar_editorial_title(left, right):
 
 
 def specific_public_title(title):
+    if not public_title(title):
+        return False
     normalized = " ".join(re.findall(r"\w+", title.casefold()))
-    return public_title(title) and not re.match(
+    return not re.match(
         r"^(?:он|она) (?:рискнул\w*|пош[её]л\w* на риск)\b|"
         r"^(?:что он сделал|один поступок меняет)", normalized
     )
