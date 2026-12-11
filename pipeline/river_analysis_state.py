@@ -79,7 +79,7 @@ class RiverAnalysisState:
             return next((pending[key] for key in reversed(pending)
                          if not (self.path.parent / f"ai-{key}.json").is_file()), None)
 
-    def check(self, cache_id, confirmed, request_scope=None, *, allow_recovery=False):
+    def check(self, cache_id, confirmed, request_scope=None, *, allow_recovery=False, independent_recovery=False):
         with self.lock:
             state = self._read()
             pending = state["pending"]
@@ -97,7 +97,8 @@ class RiverAnalysisState:
                     or (request_scope and row.get("request_scope") == request_scope)):
                 raise RiverUncertain(dict(row, recovered_from=row["token"]), row.get("error_type"))
         deferred = state.get("provider_backoff", {})
-        if deferred.get("until", 0) > time():
+        if deferred.get("until", 0) > time() and not (
+                independent_recovery and recovery and recovery.get("http_status") in {429, 503}):
             raise RiverUnavailable(deferred["status"], retry_at=deferred["until"])
         return recovery
 
@@ -157,7 +158,7 @@ class RiverAnalysisState:
                 elif decision == "response":
                     previous = pending[cache_id]["projected_usd"]
                     state["spent"] += metrics.get("estimated_usd", previous) - previous
-                    pending[cache_id].update(request_id=metrics.get("request_id"), response_received=True)
+                    pending[cache_id].update(request_id=metrics.get("generation_id") or metrics.get("request_id"), response_received=True)
                 else:
                     pending[cache_id].update(error_type=metrics.get("error_type"), request_id=metrics.get("request_id"),
                                              http_status=status)

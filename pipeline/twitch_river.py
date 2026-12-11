@@ -41,6 +41,7 @@ RIVER_RATES = {
     RIVER_VISION: (.15, .02, .45),
 }
 RIVER_DATA = Path(os.environ.get("TWITCH_RIVER_AUDIT_DIR") or Path(__file__).resolve().parents[1] / ".local-data")
+OPENROUTER_RECOVERY_MODEL = "deepseek/deepseek-v4.1-flash"
 RIVER_DENSE_FPS = 3
 RIVER_TIMEOUT_SECONDS = {"TEXT": 45., "SCAN": 120., "REVIEW": 90.}
 BOARD_COLUMNS = 3
@@ -294,6 +295,9 @@ class RiverEditor(EditingModel):
                                    headers={"Authorization": f"Bearer {key}"})
         self._available = frozenset()
         self._refresh_catalog_at = 0.
+        reserve_key = os.environ.get("TWITCH_OPENROUTER_RECOVERY_KEY", "").strip()
+        self.independent = (httpx.Client(base_url="https://openrouter.ai/api/v1/",
+                                         headers={"Authorization": f"Bearer {reserve_key}"}) if reserve_key else None)
 
     def fallback(self, requested, images, estimate):
         candidates = (RIVER_FLASH, RIVER_VISION) if images else (RIVER_FLASH, RIVER_GLM)
@@ -313,6 +317,74 @@ class RiverEditor(EditingModel):
 
     def close(self):
         self.client.close()
+        if getattr(self, "independent", None) is not None:
+            self.independent.close()
+
+    def query_independent(self, payload, estimate, schema, timeout):
+        from .automation import active_budget
+
+        budget = active_budget.get()
+        model = OPENROUTER_RECOVERY_MODEL
+        provider = "OpenRouter"
+        outbound = {key: value for key, value in payload.items() if key not in ("model", "reasoning_effort")}
+        outbound.update(model=model, reasoning={"effort": "none"},
+                        provider=dict(require_parameters=True, allow_fallbacks=False, ignore=["river"],
+                                      max_price=dict(prompt=.12, completion=.48, request=0, image=0)))
+
+        def request():
+            reservation = budget.reserve(provider, estimate, model=model,
+                                         operation=schema.__name__, reason="provider_fallback")
+            try:
+                record_remote("ai_dispatch", "started", method="POST", projected_usd=estimate,
+                              requested_model=model, provider=provider)
+            except Exception:
+                budget.release(reservation)
+                raise
+            try:
+                response = self.independent.post("chat/completions", json=outbound, timeout=timeout)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                budget.release(reservation)
+                raise
+            data = _response_json(response)
+            cost = data.get("usage", {}).get("cost") if isinstance(data.get("usage"), dict) else None
+            if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
+                budget.settle(reservation, cost)
+            elif response.status_code in {400, 401, 402, 403, 404, 413, 422, 429} and not data.get("id"):
+                budget.release(reservation)
+            if response.is_error:
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as error:
+                    error.river_request_id = generation_id(response)
+                    raise
+            return response
+
+        def generation_id(response):
+            candidate = _response_json(response).get("id")
+            return candidate if isinstance(candidate, str) and re.fullmatch(r"gen-[A-Za-z0-9_-]{1,160}", candidate) else None
+
+        def reported_usage(response):
+            data = _response_json(response)
+            usage = _usage(data)
+            cost = data.get("usage", {}).get("cost") if usage else None
+            if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
+                usage["estimated_usd"] = cost
+            return dict(usage, requested_model=model, generation_id=generation_id(response))
+
+        response = remote_call(provider, request, usage_from_response=reported_usage,
+                               endpoint="chat_completions", max_attempts=1, river_post=True,
+                               before_attempt=self.analysis_checkpoint)
+        try:
+            data = response.json()
+            choice = data["choices"][0]
+            if data.get("model") != model or choice.get("finish_reason") == "length":
+                raise ValueError("model mismatch or truncated output")
+            result = schema.model_validate_json(choice["message"]["content"])
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise InvalidRiverResponse("Резервный провайдер вернул неподтверждённый ответ.") from None
+        tokens = _usage(data)
+        return result, dict(input=tokens.get("input_tokens", 0), output=tokens.get("output_tokens", 0),
+                            cached=tokens.get("cached_tokens", 0), provider=provider, model=model)
 
     def query(self, prompt: str, schema: type[BaseModel], video: Path | None = None,
               *, fps: float = SCAN_FPS, focus=None, focus_fps=None) -> tuple[BaseModel, dict]:
@@ -374,7 +446,13 @@ class RiverEditor(EditingModel):
             return dict(input_tokens=image_count * 1600 + text_bytes + 1500,
                         output_tokens=payload["max_completion_tokens"])
 
+        from .automation import active_budget
+        independent = (routing is not None and not image_count and getattr(self, "independent", None) is not None
+                       and active_budget.get() is not None)
         if routing:
+            if (independent and routing.get("http_status") in {429, 503}
+                    and routing.get("requested_model") != OPENROUTER_RECOVERY_MODEL):
+                return self.query_independent(payload, river_cost(projected_tokens()), schema, timeout)
             previous = routing.get("requested_model", RIVER_MODEL)
             fallback = self.fallback(previous, image_count, projected_tokens())
             if fallback is None:
@@ -475,6 +553,8 @@ class RiverEditor(EditingModel):
                                        endpoint="chat_completions", max_attempts=1 if routing else 2,
                                        river_post=True, before_attempt=self.analysis_checkpoint)
             except EditError as error:
+                if independent and not routing and isinstance(error, RiverUnavailable):
+                    return self.query_independent(payload, river_cost(projected_tokens()), schema, timeout)
                 rejected = getattr(error.__cause__, "response", None)
                 detail = _response_json(rejected).get("error") if rejected is not None else None
                 if (attempt == 0 and routing == {} and payload["model"] == self.model

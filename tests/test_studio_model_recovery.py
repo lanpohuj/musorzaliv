@@ -219,3 +219,36 @@ class StudioModelRecoveryTests(unittest.TestCase):
         for bad in ("Два самолёта готовы.", "Три самолёта не готовы."):
             with self.subTest(bad=bad), self.assertRaises(editor.DubVerificationError):
                 editor.cloud_dub_anchors(expected, 2., local, segments(bad), True)
+
+    def test_analysis_estimate_uses_the_output_rate_for_uncached_requests(self):
+        self.assertEqual(editor.estimate(400)["usd"], .019)
+
+    def test_configured_independent_provider_recovers_an_ambiguous_503(self):
+        from pipeline.automation import Budget, active_budget
+
+        model = self.connect(iter([httpx.Response(503, headers={"x-river-request-id": "delayed"})]))
+        requests = []
+
+        def independent(request):
+            requests.append(request)
+            sent = json.loads(request.content)
+            self.assertTrue(sent["provider"]["require_parameters"])
+            self.assertEqual(sent["provider"]["max_price"]["completion"], .48)
+            return httpx.Response(200, json={"id": "gen-test", "model": sent["model"],
+                "choices": [{"message": {"content": '{"events":[]}'}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 2, "cost": .000002}})
+
+        scope = active_budget.set(Budget(self.job.folder, .02))
+        try:
+            with self.assertRaises(RiverUncertain):
+                self.cached(model, 1)
+            with (patch.dict("os.environ", {"TWITCH_OPENROUTER_RECOVERY_KEY": "fixture-reserve"}),
+                  httpx.Client(base_url="https://openrouter.ai/api/v1/", transport=httpx.MockTransport(independent)) as client):
+                model.independent = client
+                self.cached(model, 1)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(self.models, [river.RIVER_MODEL])
+            self.assertEqual({r["provider"]: r["status"] for r in active_budget.get().entries().values()},
+                             {"River": "reserved", "OpenRouter": "estimated"})
+        finally:
+            active_budget.reset(scope)

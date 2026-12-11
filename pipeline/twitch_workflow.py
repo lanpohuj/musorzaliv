@@ -207,13 +207,14 @@ class Job:
         if paid_analysis:
             state = self.read()
             has_source = bool(state.get("source")) and (self.folder / state["source"]).is_file()
-            previous = self.river_state.check(cache_id, state.get("river_retry_confirmation"), request_scope,
-                                              allow_recovery=has_source)
+            previous = self.river_state.check(
+                cache_id, state.get("river_retry_confirmation"), request_scope, allow_recovery=has_source,
+                independent_recovery=bool(os.environ.get("TWITCH_OPENROUTER_RECOVERY_KEY", "").strip()))
             recovery = (previous or {}) if has_source else None
         if trace is None:
             result, usage = create()
         else:
-            from .twitch_river import RIVER_MODEL, river_cost
+            from .twitch_river import RIVER_MODEL, RIVER_RATES, river_cost
 
             dispatched = False
             responded = False
@@ -223,7 +224,9 @@ class Job:
                 nonlocal dispatched, responded, uncertain_error
                 if (provider == "River" and model == RIVER_MODEL and not metrics.get("model_mismatch")
                         and "input_tokens" in metrics and "output_tokens" in metrics):
-                    metrics["estimated_usd"] = round(river_cost(metrics, metrics.get("requested_model", model)), 8)
+                    actual_model = metrics.get("requested_model", model)
+                    if actual_model in RIVER_RATES:
+                        metrics["estimated_usd"] = round(river_cost(metrics, actual_model), 8)
                 if paid_analysis:
                     if stage == "ai_dispatch":
                         self.river_state.event(cache_id, stage, decision,
@@ -262,8 +265,8 @@ class Job:
             finally:
                 river_recovery.reset(routing)
                 remote_observer.reset(scope)
-        editor.write_json(path, {"data": result.model_dump(), "usage": usage, "provider": provider,
-                                 "model": usage.get("model", model)})
+        editor.write_json(path, {"data": result.model_dump(), "usage": usage,
+                                 "provider": usage.get("provider", provider), "model": usage.get("model", model)})
         if paid_analysis:
             self.river_state.complete(cache_id)
             pending = self.read().get("river_uncertain") or {}

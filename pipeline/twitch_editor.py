@@ -228,16 +228,15 @@ def estimate(duration: float, *, twitch_vod: bool = False) -> dict:
     # The number of dense windows and editorial reviews is unknown before discovery.
     output_tokens = len(windows) * 1150
     if provider == "River":
-        from .twitch_river import RIVER_RATES
+        from .twitch_river import RIVER_RATES, river_cost
         # Estimate image and transcript tokens at the uncached rate before provider usage is known.
-        rates = RIVER_RATES.get(model)
-        input_tokens = (media_seconds * SCAN_FPS * 130
-                        + len(windows) * 1200)
+        input_tokens = media_seconds * SCAN_FPS * 130 + len(windows) * 1200
+        usd = river_cost(dict(input_tokens=input_tokens, output_tokens=output_tokens), model) if model in RIVER_RATES else None
     else:
         year_factor = 2 if date.today().year >= 2027 else 1
         rates = (0.75 * year_factor, 3.75 * year_factor) if model == GEMINI_MODEL else None
         input_tokens = media_seconds * (258 * SCAN_FPS + 32) + len(windows) * 550
-    usd = (input_tokens * rates[0] + output_tokens * rates[1]) / 1_000_000 if rates else None
+        usd = (input_tokens * rates[0] + output_tokens * rates[1]) / 1_000_000 if rates else None
     return {"windows": len(windows), "usd": round(usd, 3) if usd is not None else None,
             "provider": provider, "model": model}
 

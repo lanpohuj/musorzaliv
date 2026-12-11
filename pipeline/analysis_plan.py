@@ -100,15 +100,14 @@ def analysis_estimate(duration, quality, provider, model, coarse_windows):
                   reviews=limits["reviews"])
     if provider != "River":
         return bounds
-    from .twitch_river import RIVER_RATES
-    rates = RIVER_RATES.get(model)
-    if rates:
+    from .twitch_river import RIVER_RATES, river_cost
+    if model in RIVER_RATES:
         # Input/output per logical call based on the observed 981 s source.
         # Each deep candidate can use one refinement and two exact-cut checks.
         base, dense, review = coarse_windows, limits["dense"], limits["reviews"]
         logic = base+ dense + review*3 + math.ceil(review/RANK_BATCH_SIZE)+2
-        central = ((base*45_000+dense*10_000+review*62_000)*rates[0]
-                   +(base*2200+dense*1100+review*3400)*rates[1])/1e6
+        central = river_cost(dict(input_tokens=base*45_000+dense*10_000+review*62_000,
+                                  output_tokens=base*2200+dense*1100+review*3400), model)
         bounds.update(estimated_usd=round(central, 3), approximate_upper_usd=round(central*1.7, 3),
                       planned_generation_slots=logic)
     return bounds
