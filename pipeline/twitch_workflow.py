@@ -1111,6 +1111,7 @@ class Job:
                 candidates = [row for row in transcript.review["intervals"]
                               if row["reason"] in {"vad_without_asr", "unconfirmed_retry", "retry_failed"}
                               and 0 < row["source_end"] - row["source_start"] <= 8.]
+                outcomes = []
                 for issue in candidates[:12]:
                     lo, hi = issue["source_start"], issue["source_end"]
                     start, end = max(clip["start"], lo - 4.), min(clip["end"], hi + 4.)
@@ -1127,13 +1128,21 @@ class Job:
                         merged = asr_review.SpeechRows(transcript, dict(
                             transcript.review, intervals=remaining, status="uncertain" if remaining else "success"))
                         method = "contextual_vad_tail"
+                    evidence = dict(bounds=[lo, hi], context_bounds=[start, end],
+                                    method=method if merged is not None else "unresolved",
+                                    context_cache=[primary.cache_name, alternate.cache_name],
+                                    asr=[primary_proof, alternate_proof])
+                    outcomes.append(evidence)
                     if merged is not None:
-                        evidence = dict(bounds=[lo, hi], context_bounds=[start, end], method=method,
-                                        context_cache=[primary.cache_name, alternate.cache_name],
-                                        asr=[primary_proof, alternate_proof])
                         merged.cache_name = transcript.cache_name
                         merged.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []), evidence]
                         transcript = merged
+                if outcomes:
+                    results = dict(source_sha256=fingerprint, clip_bounds=[clip["start"], clip["end"]],
+                                   time_reference="source_video_s", intervals=outcomes)
+                    path = folder / "source-context-review.json"
+                    if editor.read_json(path) != results:
+                        editor.write_json(path, results)
         return transcript
 
     def _reviewed_speech(self, speech, folder, has_audio, start, end, language, vad, *,
