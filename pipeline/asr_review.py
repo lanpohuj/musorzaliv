@@ -250,6 +250,70 @@ def confirm_contextual_coverage(original, alternate, offset, start, end):
     return matching == 1
 
 
+def corroborated_context_words(original, primary, alternate, clip_start, window_start, start, end):
+    """Use timed words from one model only when another one confirms their text."""
+    candidate = merge_verified_retry(original, alternate, clip_start, start, end, retry_start=window_start)
+    if candidate is None:
+        return None
+    new = [row for row in candidate if row not in original]
+    text = tokens(" ".join(row["text"] for row in new))
+    if not text:
+        return None
+    primary_words = [word for row in primary for word in row.get("words", [])
+                     if start <= window_start + (word["start"] + word["end"]) / 2 < end
+                     and tokens(word["word"])]
+    if (primary_words and all(word.get("probability", 0.) >= .75 for word in primary_words)
+            and tokens(" ".join(word["word"] for word in primary_words)) == text):
+        return candidate
+    # A text-only retry can corroborate a multiword phrase. Timings still come
+    # from the independent model with word boundaries and validated VAD support.
+    if len(text) >= 2 and any(
+        issue["source_start"] < end and issue["source_end"] > start
+        and any(tokens(value) == text for value in [*issue.get("alternatives", []), issue.get("alternative", "")])
+        for issue in primary.review.get("intervals", [])
+    ):
+        return candidate
+    return None
+
+
+def confirm_contextual_tail(original, primary, alternate, clip_start, window_start, start, end):
+    """Corroborate a short VAD tail after the same complete sentence in both reads."""
+    if not .12 <= end - start <= .65:
+        return False
+    anchors = [word for row in original for word in row.get("words", [])
+               if tokens(word["word"]) and start - 1.8 <= clip_start + word["end"] <= start + .03][-3:]
+    if len(anchors) != 3 or start - (clip_start + anchors[-1]["end"]) > .09:
+        return False
+    expected = [tokens(word["word"]) for word in anchors]
+    sentence_endings = 0
+    for context in (primary, alternate):
+        if any(row["source_start"] < end and row["source_end"] > start
+               for row in context.review["intervals"]):
+            return False
+        words = [word for row in context for word in row.get("words", []) if tokens(word["word"])]
+        matches = [words[index:index+3] for index in range(len(words)-2)
+                   if [tokens(word["word"]) for word in words[index:index+3]] == expected
+                   and sum(word.get("probability", 0.) >= .9 for word in words[index:index+3]) >= 2
+                   and all(word.get("probability", 0.) >= .8
+                           and abs(window_start + word["end"] - clip_start - anchor["end"]) <= .19
+                           for word, anchor in zip(words[index:index+3], anchors, strict=True))]
+        if len(matches) != 1:
+            return False
+        last = matches[0][-1]
+        last_end = window_start + last["end"]
+        if abs(last_end - start) > .10 or any(
+                word["end"] > last["end"] and window_start + word["start"] < end + .12 for word in words):
+            return False
+        trailing = [(lo, hi) for lo, hi in context.review.get("vad_spans", []) if lo < end and hi > start]
+        if len(trailing) != 1:
+            return False
+        speech_start, speech_end = trailing[0]
+        if not (speech_start < last_end and speech_end <= end and speech_end - last_end <= .4):
+            return False
+        sentence_endings += last["word"].rstrip().endswith((".", "!", "?"))
+    return sentence_endings > 0
+
+
 def confirmed_next_section_cut(original, primary, alternate, clip_start, window_start, gap_start, clip_end):
     """Confirm a clipped opening marker without deleting or inventing a full word."""
     def words(rows):

@@ -30,7 +30,8 @@ class RiverUncertain(RiverAnalysisStop):
 
 
 class RiverUnavailable(RiverAnalysisStop):
-    def __init__(self, status):
+    def __init__(self, status, *, retry_at=None):
+        self.retry_at = retry_at
         reason = "ограничил частоту запросов" if status == 429 else "временно недоступен"
         super().__init__(f"River {reason}. Проверенные результаты и очередь сохранены.")
 
@@ -80,7 +81,7 @@ class RiverAnalysisState:
                 raise RiverUncertain(row, row.get("error_type"))
         deferred = state.get("provider_backoff", {})
         if deferred.get("until", 0) > time():
-            raise RiverUnavailable(deferred["status"])
+            raise RiverUnavailable(deferred["status"], retry_at=deferred["until"])
 
     def safe_retry_at(self):
         with self.lock:

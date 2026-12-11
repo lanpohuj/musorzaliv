@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from typing import Literal
 import re
 
-from .river_analysis_state import RiverAnalysisStop
+from .river_analysis_state import RiverAnalysisStop, RiverUncertain
 from .dub_timing import TIMING_REVIEW
 from .speech_integrity import RUSSIAN_CARDINAL_TOKENS, THOUSAND_FORMS, tokens
 from .twitch_media import EditError
@@ -481,7 +481,7 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
     if not item or item.repair_type not in allowed:
         return None
     structured_rephrase = strategy in {"phrase_restructure", "name_boundary", "clear_name_delivery"}
-    if (structured_rephrase or strategy in {"rephrase", "spoken_name_rephrase", "translate_common_term"}) and item.repair_type in {
+    if (structured_rephrase or strategy in {"rephrase", "spoken_name_rephrase", "translate_common_term", "plain_clauses"}) and item.repair_type in {
             "CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
         return None
     if strategy in {"pronunciation", "phonetic_component"} and item.repair_type not in {
@@ -501,7 +501,7 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
     if not usable_text(item.text):
         return None
     revised = item.text.strip()
-    if structured_rephrase:
+    if structured_rephrase or strategy == "plain_clauses":
         original_words = tokens(row["russian"])
         revised_words = tokens(revised)
         if SequenceMatcher(None, original_words, revised_words, autojunk=False).ratio() >= .84:
@@ -686,7 +686,7 @@ def reuse_trimmed_translation(blocks, previous):
     return result
 
 
-def process(blocks, previous, call, *, before="", after="", narration_style=None):
+def process(blocks, previous, call, *, before="", after="", narration_style=None, defer_optional=None):
     """Use exact IDs for completeness and bounded repairs; semantic findings remain reviewable evidence."""
     previous = {b["id"]: b for b in previous}
     for block in blocks:
@@ -766,7 +766,19 @@ def process(blocks, previous, call, *, before="", after="", narration_style=None
             # Adaptation is optional. It cannot erase the original full translation.
             new = [b for b in available if not b.get("manual_text") and not b.get("adaptation_done")]
             if new:
-                adapted = request("adapt", [texts(b) for b in new], context_for(batch, new), AdaptedBatch)
+                try:
+                    adapted = request("adapt", [texts(b) for b in new], context_for(batch, new), AdaptedBatch)
+                except RiverUncertain as error:
+                    if defer_optional is None or any(
+                        not usable_text(b["translated_text"]) or b["adapted_text"] != b["translated_text"] for b in new
+                    ):
+                        raise
+                    # The independent semantic audit can certify the intact full
+                    # translation. Keep the paid adaptation dispatch unresolved.
+                    defer_optional(error)
+                    for b in new:
+                        b["adaptation_request_id"] = error.pending.get("request_id")
+                    adapted = {}
                 for b in new:
                     line = adapted.get(b["id"])
                     if line and usable_text(line.text):

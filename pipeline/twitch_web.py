@@ -1154,7 +1154,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
                     batch_editorial_titles=not state.get("manual_mode") or state.get("dubbing",True),
                     translation_focus=None, preview_focus=None,
-                    reuse_translations_only=False, river_deferred=None,
+                    reuse_translations_only=False, river_deferred=None, river_deferred_until=None,
                     voices=(state.get("voices") or manager.reusable_voices(state)) if state.get("dubbing") else state.get("voices"),
                     **layer_changes,
                 ))
@@ -1175,7 +1175,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 return manager.start(job, action, river_confirmation=options.river_confirmation,
                                      changes=dict(prepare_focus_ids=ids, prepare_budget_limit=None,
                                                   prepare_defer_export=options.defer_export, studio_finalize=True,
-                                                  repair_delivery=True, reuse_translations_only=False, river_deferred=None,
+                                                  repair_delivery=True, reuse_translations_only=False, river_deferred=None, river_deferred_until=None,
                                                   voices=(state.get("voices") or manager.reusable_voices(state))
                                                   if state.get("dubbing") else state.get("voices"),
                                                   auto_stage="script", auto_retry_clip=ids[0] if options.retry_failed else None,

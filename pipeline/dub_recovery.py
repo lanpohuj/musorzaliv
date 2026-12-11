@@ -169,7 +169,7 @@ def recovery_strategies(*, timing, alignment, has_entity, dispatches, limit):
         return ()
     if timing:
         return ("compact", "compact_facts")
-    return (("pronunciation", "rephrase", "spoken_name_rephrase", "translate_common_term", "phrase_restructure", "name_boundary",
+    return (("pronunciation", "rephrase", "spoken_name_rephrase", "translate_common_term", "plain_clauses", "phrase_restructure", "name_boundary",
              "clear_name_delivery")
             if has_entity else ("rephrase", "phrase_restructure"))
 

@@ -886,6 +886,11 @@ class EditingModel:
                 "For recovery_strategy translate_common_term, replace disputed common technical terms and "
                 "controller abbreviations with their standard idiomatic Russian equivalents. Retain every "
                 "specific control, direction and action. Never translate away or replace a proper name. "
+                "For recovery_strategy plain_clauses, produce an independent REPHRASE_WITH_SAME_MEANING. "
+                "Rebuild the spoken line as plain clauses, each with a clear subject and verb. Replace a disputed "
+                "construction rather than correcting spelling, and keep verified names as ordinary, inflected "
+                "Russian words. Retain the order and meaning of every fact and preserve each explicit negation, "
+                "number and unit. Keep an unfinished end unfinished if it continues in the following line. "
                 "When recovery_strategy is compact or compact_facts, use the measured duration and slot. "
                 "For compact_facts, use the shortest natural wording that preserves every proposition, number, "
                 "negation, name, speaker intent and meaningful emphasis. Avoid the rejected formulations. "
@@ -1652,7 +1657,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     if assemble_dub_verification.get():
         from . import dub_acoustics
         from .dub_recovery import ENTITY_READING_VERSION
-        proof_version = "phonetic-proof-v8" if turn.get("phonetic_repair") else "dub-proof-v4"
+        proof_version = "phonetic-proof-v9" if turn.get("phonetic_repair") else "dub-proof-v5"
         failure_key = [ENTITY_READING_VERSION, proof_version, verified_english,
                        str(dub_verifier_path() or cached_dub_verifier() or "")]
         acoustic_model = dub_acoustics.provenance()

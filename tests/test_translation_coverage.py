@@ -106,6 +106,30 @@ class TranslationCoverageTests(unittest.TestCase):
         tc.process(tc.source_blocks("clip", rows), blocks,
                    lambda *args: self.fail("Verified blocks should not request more translation"))
 
+    def test_uncertain_optional_adaptation_can_audit_the_saved_full_translation(self):
+        from pipeline.river_analysis_state import RiverUncertain
+
+        blocks = tc.source_blocks("clip", [dict(start=0., end=3., text="I do not like her.")])
+        pending = dict(token="test", request_id="fixture", http_status=429)
+        missed = []
+        calls = []
+
+        def provider(stage, rows, context, schema):
+            calls.append(stage)
+            if stage == "full":
+                return schema(lines=[dict(id=rows[0]["id"], text="Она мне не нравится.",
+                                          speaker="streamer", emotion="neutral")])
+            if stage == "adapt":
+                raise RiverUncertain(pending)
+            self.assertEqual(rows[0]["russian"], "Она мне не нравится.")
+            return schema(lines=[dict(id=rows[0]["id"], status="equivalent", source_quote="", reason="")])
+
+        tc.process(blocks, [], provider, defer_optional=missed.append)
+        self.assertEqual(calls, ["full", "adapt", "audit"])
+        self.assertEqual(missed[0].pending, pending)
+        self.assertEqual(blocks[0]["coverage_status"], "equivalent")
+        self.assertEqual(blocks[0]["adaptation_request_id"], "fixture")
+
     def test_trailing_response_gap_stays_missing_and_prevents_a_complete_script(self):
         source = [dict(start=i, end=i+1.3, text=f"Sentence {i}.") for i in range(0, 126, 2)]
         blocks = tc.source_blocks("long", source)

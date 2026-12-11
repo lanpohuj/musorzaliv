@@ -881,3 +881,39 @@ class LegacyProductionBudgetTests(unittest.TestCase):
                     self.assertEqual(len(completed), count if limit is None else 0)
                     if limit is not None:
                         self.assertIn("бюджет проекта", job.read()["error"])
+
+
+class ContextualSourceRecoveryTests(unittest.TestCase):
+    def test_independent_sentence_tail_rejects_new_word_or_sustained_vad(self):
+        from pipeline import asr_review
+
+        words = [dict(word=text, start=start, end=end, probability=.98)
+                 for text, start, end in [("we", .2, .35), ("know", .37, .66), ("that.", .66, 1.)]]
+        original = [dict(words=words)]
+        primary = asr_review.SpeechRows([dict(words=words.copy())],
+                                       dict(intervals=[], vad_spans=[[100.1, 101.31]]))
+        alternate = asr_review.SpeechRows([dict(words=words.copy())],
+                                         dict(intervals=[], vad_spans=[[100.1, 101.31]]))
+        args = (original, primary, alternate, 100., 100., 101., 101.47)
+        self.assertTrue(asr_review.confirm_contextual_tail(*args))
+        alternate[0]["words"].append(dict(word="now", start=1.15, end=1.29, probability=.85))
+        self.assertFalse(asr_review.confirm_contextual_tail(*args))
+        alternate[0]["words"].pop()
+        alternate.review["vad_spans"] = [[100.1, 101.55]]
+        self.assertFalse(asr_review.confirm_contextual_tail(*args))
+
+    def test_contextual_words_require_independent_corroboration(self):
+        from pipeline import asr_review as ar
+
+        issue = dict(source_start=101., source_end=101.8, reason="unconfirmed_retry")
+        original = ar.SpeechRows([], dict(intervals=[issue], attempts=1))
+        words = [dict(word="Look", start=1.02, end=1.4, probability=.95),
+                 dict(word="out!", start=1.4, end=1.76, probability=.96)]
+        alternate = ar.SpeechRows([dict(text="Look out!", words=words)],
+                                   dict(status="success", vad_spans=[[101., 101.8]], attempts=1))
+        primary = ar.SpeechRows([], dict(intervals=[dict(issue, alternatives=["Look out!"])]))
+        merged = ar.corroborated_context_words(original, primary, alternate, 100., 100., 101., 101.8)
+        self.assertEqual([row["text"] for row in merged], ["Look out!"])
+        self.assertEqual(merged.review["intervals"], [])
+        primary.review["intervals"][0]["alternatives"] = ["No doubt."]
+        self.assertIsNone(ar.corroborated_context_words(original, primary, alternate, 100., 100., 101., 101.8))

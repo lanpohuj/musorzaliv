@@ -284,7 +284,9 @@ def assess(logits, vocab, text, duration, *, independent_readings=(), strong_wor
                                  autojunk=False).ratio()
     verified = bool(words) and not unsupported and free_critical == expected_critical and similarity >= .87
     return dict(verified=verified, words=words, free_reading=greedy, score=round(fit["score"], 3),
-                unsupported=unsupported, similarity=round(similarity, 3))
+                unsupported=unsupported, similarity=round(similarity, 3),
+                **({"critical_mismatch": {"reference": expected_critical, "free": free_critical}}
+                   if free_critical != expected_critical else {}))
 
 
 def model_folder():

@@ -172,7 +172,7 @@ def preview_selected(worker, *, only=None):
                 if not current.get("river_uncertain"):
                     worker.update(river_uncertain=error.pending)
             else:
-                worker.update(river_deferred=str(error))
+                worker.defer_river_dependency(error)
             item = next(c for c in current["clips"] if c["id"] == clip["id"])
             item.update(manual_error=str(error), preview_key=None)
             worker.update(clips=current["clips"])
@@ -299,7 +299,7 @@ def run(job):
                             if not worker.read().get("river_uncertain"):
                                 worker.update(river_uncertain=error.pending)
                         else:
-                            worker.update(river_deferred=str(error))
+                            worker.defer_river_dependency(error)
                     except RiverAnalysisStop as error:
                         blocked = error
                         break
@@ -398,7 +398,8 @@ def run(job):
                     kind, reason, retry_at = provider_retry
                     job.defer_retry(kind, reason, not_before=retry_at, auto_stage="script")
                     return
-                safe_retry = worker.river_state.safe_retry_at() if deferred or isinstance(blocked, RiverUnavailable) else None
+                safe_retry = (job.read().get("river_deferred_until") or worker.river_state.safe_retry_at()
+                              if deferred or isinstance(blocked, RiverUnavailable) else None)
                 if safe_retry is not None and not isinstance(blocked, BudgetExceeded):
                     job.defer_retry("river", deferred or str(blocked), not_before=safe_retry, auto_stage="script")
                 else:
@@ -464,7 +465,8 @@ def run(job):
                                 auto_stage="script", files=files, auto_issues=issues, export_focus_ids=None,
                                 reuse_translations_only=False, river_resume_stage=None)
                 return
-            safe_retry = worker.river_state.safe_retry_at() if deferred or isinstance(blocked, RiverUnavailable) else None
+            safe_retry = (job.read().get("river_deferred_until") or worker.river_state.safe_retry_at()
+                              if deferred or isinstance(blocked, RiverUnavailable) else None)
             if safe_retry is not None and not isinstance(blocked, BudgetExceeded):
                 job.defer_retry("river", deferred or str(blocked), not_before=safe_retry,
                                 auto_stage="script", files=files, auto_issues=issues, export_focus_ids=None,

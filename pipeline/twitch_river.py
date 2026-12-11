@@ -6,15 +6,17 @@ import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+from hashlib import sha256
 from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path
 import re
+from random import uniform
 import subprocess
 from tempfile import gettempdir
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from uuid import uuid4
 
 import httpx
@@ -22,8 +24,8 @@ from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ValidationError
 
 from .highlight_trace import record_remote
-from .twitch_editor import CameraReview, EditingModel, SCAN_FPS, DENSE_FPS, remote_call, river_request_id, write_json
-from .river_analysis_state import RiverAnalysisStop, positive_env
+from .twitch_editor import CameraReview, EditingModel, SCAN_FPS, DENSE_FPS, read_json, remote_call, river_request_id, river_retry_after, write_json
+from .river_analysis_state import RiverAnalysisStop, RiverUnavailable, positive_env
 from .twitch_media import EditError, executable, probe
 
 RIVER_URL = "https://api.river.ai/v1"
@@ -42,20 +44,30 @@ class InvalidRiverResponse(EditError):
 
 
 @contextmanager
-def generation_slot(timeout, checkpoint):
-    # Local Studio HTTP, analysis workers and LIVE share two advisory locks.
+def generation_slot(timeout, checkpoint, rate_file=None):
+    # A shared lock coordinates the native backend, isolated analysis and LIVE.
     deadline = monotonic() + timeout
+    path = Path(gettempdir()) / f"musorzaliv-river-{os.getuid()}-0.lock"
     while True:
         if checkpoint is not None:
             checkpoint()
-        for index in range(2):
-            path = Path(gettempdir()) / f"musorzaliv-river-{os.getuid()}-{index}.lock"
-            with path.open("a") as handle:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                yield
+        with path.open("a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                rate = (read_json(rate_file) or {}) if rate_file else {}
+                if rate.get("cooldown_until", 0.) > time():
+                    raise RiverUnavailable(429, retry_at=rate["cooldown_until"])
+                pause = rate.get("next_dispatch", 0.) - time()
+                if pause > 0:
+                    if pause > deadline - monotonic():
+                        raise RiverUnavailable(429, retry_at=rate["next_dispatch"])
+                    sleep(pause)
+                if checkpoint is not None:
+                    checkpoint()
+                yield rate
                 return
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -269,6 +281,7 @@ class RiverEditor(EditingModel):
         key = os.environ.get("RIVER_API_KEY", "").strip()
         if not key:
             raise EditError("Задайте RIVER_API_KEY, чтобы запустить анализ Twitch через River.")
+        self.rate_key = sha256(key.encode()).hexdigest()[:20]
         self.client = httpx.Client(base_url=RIVER_URL + "/",
                                    headers={"Authorization": f"Bearer {key}"})
 
@@ -327,7 +340,9 @@ class RiverEditor(EditingModel):
         image_count = sum(part["type"] == "image_url" for part in content)
 
         def request():
-            with generation_slot(timeout.pool, self.analysis_checkpoint):
+            rate_key = getattr(self, "rate_key", None)
+            rate_file = RIVER_DATA / f"river-rate-{rate_key}.json" if rate_key else None
+            with generation_slot(timeout.pool, self.analysis_checkpoint, rate_file) as rate:
                 if payload.get("model") != model_name():
                     raise RiverAnalysisStop(f"Запрос River заблокирован. Разрешена только {RIVER_MODEL}.")
                 body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
@@ -356,6 +371,15 @@ class RiverEditor(EditingModel):
                         budget.release(reservation)
                     _audit("transport_error", **audit, error_type=type(error).__name__)
                     raise
+                retry_after = river_retry_after(response)
+                if rate_file and response.status_code == 429:
+                    interval = min(15., max(1., 2 * rate.get("interval", .5)))
+                    cooldown = time() + max(interval, retry_after or 0.)
+                    write_json(rate_file, dict(interval=interval, cooldown_until=cooldown,
+                                               next_dispatch=cooldown))
+                elif rate_file and rate and response.is_success:
+                    interval = max(.25, rate["interval"] * .85)
+                    write_json(rate_file, dict(interval=interval, next_dispatch=time() + interval + uniform(0., .1)))
                 data = _response_json(response)
                 returned = data.get("model")
                 mismatch = returned is not None and returned != RIVER_MODEL
@@ -376,7 +400,7 @@ class RiverEditor(EditingModel):
                                dict(request_id=request_id, requested_model=RIVER_MODEL, returned_model=safe_model))
                 _audit("model_mismatch" if mismatch else "response", **audit, **usage,
                        request_id=request_id, returned_model=safe_model, estimated_cost=cost,
-                       http_status=response.status_code)
+                       http_status=response.status_code, retry_after_seconds=retry_after)
                 if mismatch:
                     return response
             if response.is_error:

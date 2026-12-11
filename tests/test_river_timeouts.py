@@ -13,6 +13,9 @@ from pipeline.twitch_workflow import Jobs
 
 
 class RiverTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(river, "RIVER_DATA", Path(self.enterContext(TemporaryDirectory()))))
+
     def editor(self, handler, url=river.RIVER_URL):
         with patch.dict("os.environ", {"RIVER_API_KEY": "fixture"}):
             model = river.RiverEditor()
@@ -73,7 +76,7 @@ class RiverTimeoutTests(unittest.TestCase):
 
     def test_respects_retry_after_or_stops_without_early_retry(self):
         for retry_after, expected_requests in (("2", 2), ("60", 1)):
-            with self.subTest(retry_after=retry_after):
+            with self.subTest(retry_after=retry_after), TemporaryDirectory() as tmp, patch.object(river, "RIVER_DATA", Path(tmp)):
                 requests = []
 
                 def reply(request):
@@ -83,7 +86,11 @@ class RiverTimeoutTests(unittest.TestCase):
                     return self.response()
 
                 model = self.editor(reply)
-                with patch.object(editor.time, "sleep") as sleep:
+                clock = [100.]
+                def advance(seconds):
+                    clock[0] += seconds
+                with (patch.object(editor.time, "sleep", side_effect=advance) as sleep,
+                      patch.object(river, "time", side_effect=lambda: clock[0])):
                     if expected_requests == 2:
                         self.assertEqual(model.query("fixture", editor.Scan)[1], {"input": 10, "output": 2})
                         self.assertGreaterEqual(sleep.call_args.args[0], 2)
@@ -115,11 +122,35 @@ class RiverTimeoutTests(unittest.TestCase):
                     with self.assertRaises(RiverUncertain):
                         job._cloud_cache(["repair", evidence], editor.Scan, lambda: model.query("one", editor.Scan),
                                          trace=trace, request_scope="block-one")
-                with patch("pipeline.river_analysis_state.time", return_value=float("inf")):
+                with (patch("pipeline.river_analysis_state.time", return_value=float("inf")),
+                      patch.object(river, "time", return_value=10**10)):
                     job._cloud_cache(["repair", "different"], editor.Scan, lambda: model.query("two", editor.Scan),
                                      trace=trace, request_scope="block-two")
                 self.assertEqual(job.river_state.latest_uncommitted()["request_id"], "pending-repair")
                 self.assertEqual(len(calls), 2)
+
+    def test_rate_delay_is_shared_across_clients_without_replaying_accepted_request(self):
+        from pipeline.river_analysis_state import RiverUnavailable
+
+        calls = []
+        with TemporaryDirectory() as tmp, patch.object(river, "RIVER_DATA", Path(tmp)):
+            def reply(request):
+                calls.append(request)
+                if len(calls) == 1:
+                    return httpx.Response(429, headers={"Retry-After": "25", "x-river-request-id": "accepted"})
+                return self.response()
+
+            first, second = self.editor(reply), self.editor(reply)
+            with patch.object(river, "time", return_value=100.):
+                with self.assertRaises(EditError):
+                    first.query("one", editor.Scan)
+                with self.assertRaises(RiverUnavailable) as deferred:
+                    second.query("two", editor.Scan)
+                self.assertGreaterEqual(deferred.exception.retry_at, 125.)
+                self.assertEqual(len(calls), 1)
+            with patch.object(river, "time", return_value=130.):
+                second.query("two", editor.Scan)
+            self.assertEqual(len(calls), 2)
 
     def test_real_http_slow_timeout_and_confirmed_studio_resume(self):
         from dataclasses import asdict

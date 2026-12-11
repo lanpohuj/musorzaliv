@@ -119,6 +119,10 @@ class Job:
         return self.update(status="paused", production_status=status, provider_retry=retry,
                            error=reason, progress=None, **changes)
 
+    def defer_river_dependency(self, error):
+        self.update(river_deferred=str(error),
+                    river_deferred_until=error.retry_at or self.river_state.safe_retry_at())
+
     def progress(self, message: str, done: int, total: int) -> None:
         self.update(progress={"message": message, "done": done, "total": total})
 
@@ -1099,6 +1103,37 @@ class Job:
                     transcript.review, intervals=remaining, status="uncertain" if remaining else "success",
                     automatic_retries=[*transcript.review.get("automatic_retries", []), *evidence]))
                 transcript.cache_name = cache_name
+        if verifier and self.read().get("studio_finalize"):
+            language = transcript.review.get("language")
+            primary_proof = speech.provenance(language, False)
+            alternate_proof = verifier.provenance(language, False)
+            if primary_proof.get("model") != alternate_proof.get("model"):
+                candidates = [row for row in transcript.review["intervals"]
+                              if row["reason"] in {"vad_without_asr", "unconfirmed_retry", "retry_failed"}
+                              and 0 < row["source_end"] - row["source_start"] <= 8.]
+                for issue in candidates[:12]:
+                    lo, hi = issue["source_start"], issue["source_end"]
+                    start, end = max(clip["start"], lo - 4.), min(clip["end"], hi + 4.)
+                    primary = self._reviewed_speech(speech, folder, True, start, end, language, False,
+                                                    fingerprint=fingerprint, provenance=primary_proof)
+                    alternate = self._reviewed_speech(verifier, folder, True, start, end, language, False,
+                                                      fingerprint=fingerprint, provenance=alternate_proof)
+                    merged = asr_review.corroborated_context_words(
+                        transcript, primary, alternate, clip["start"], start, lo, hi)
+                    method = "corroborated_context_words"
+                    if merged is None and asr_review.confirm_contextual_tail(
+                            transcript, primary, alternate, clip["start"], start, lo, hi):
+                        remaining = [row for row in transcript.review["intervals"] if row is not issue]
+                        merged = asr_review.SpeechRows(transcript, dict(
+                            transcript.review, intervals=remaining, status="uncertain" if remaining else "success"))
+                        method = "contextual_vad_tail"
+                    if merged is not None:
+                        evidence = dict(bounds=[lo, hi], context_bounds=[start, end], method=method,
+                                        context_cache=[primary.cache_name, alternate.cache_name],
+                                        asr=[primary_proof, alternate_proof])
+                        merged.cache_name = transcript.cache_name
+                        merged.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []), evidence]
+                        transcript = merged
         return transcript
 
     def _reviewed_speech(self, speech, folder, has_audio, start, end, language, vad, *,
@@ -1279,8 +1314,13 @@ class Job:
                     block["timing_status"] = "ready"
                     block.pop("timing_reason", None)
                     block.pop("tts_recognized", None)
+        def defer_optional(error):
+            if not self.read().get("river_uncertain"):
+                self.update(river_uncertain=error.pending)
+
         try:
-            coverage.process(blocks, previous, call, before=before, after=after, narration_style=style)
+            coverage.process(blocks, previous, call, before=before, after=after, narration_style=style,
+                             defer_optional=defer_optional if state.get("studio_finalize") else None)
         finally:
             # Persist the review draft independently from the approved script and audio.
             coverage.publish(clip, blocks)
@@ -1438,7 +1478,7 @@ class Job:
                         if not self.read().get("river_uncertain"):
                             self.update(river_uncertain=error.pending)
                     else:
-                        self.update(river_deferred=str(error))
+                        self.defer_river_dependency(error)
                 except RiverAnalysisStop:
                     self.update(clips=clips)
                     raise
@@ -2025,6 +2065,8 @@ class Job:
                                     strategies = dub_recovery.recovery_strategies(
                                         timing=compact, alignment=False, has_entity=has_entity,
                                         dispatches=0, limit=strategy_limit)
+                                    if not (diagnostics.get("disputed_words") or acoustic.get("critical_mismatch")) or len(tokens(turn["russian"])) < 14:
+                                        strategies = tuple(strategy for strategy in strategies if strategy != "plain_clauses")
                                     if not compact and source_labels and diagnostics["disputed_words"] and original_pronunciation:
                                         strategies = (*strategies, "phonetic_component")
                                     remaining = [item for item in strategies if item not in tried]
@@ -2032,6 +2074,8 @@ class Job:
                                         break
                                     strategy = remaining[0]
                                     tried.add(strategy)
+                                    if strategy == "plain_clauses" and acoustic.get("critical_mismatch"):
+                                        diagnostics["critical_mismatch"] = acoustic["critical_mismatch"]
                                     evidence_id = editor.stable_id([
                                         repair_block["id"], evidence_source, repair_block["adapted_text"],
                                         error.synthesis_text, error.wav_sha256, data["voices"][role], fish.model,
@@ -2064,7 +2108,7 @@ class Job:
                                             deferred.append(strategy)
                                             continue
                                         except RiverUnavailable as unavailable:
-                                            self.update(river_deferred=str(unavailable))
+                                            self.defer_river_dependency(unavailable)
                                             record("WAIT", diagnosis="RIVER_UNAVAILABLE", strategy=strategy)
                                             deferred.append(strategy)
                                             continue
@@ -2974,7 +3018,7 @@ class Jobs:
             state = editor.read_json(record)
             if state and (include_pending or not state.get("live_pending") or state["status"] == "failed"):
                 created = state.get("created_at") or getattr(folder_info, "st_birthtime", folder_info.st_mtime)
-                summary = {field: state.get(field) for field in ("id", "label", "status")}
+                summary = {field: state.get(field) for field in ("id", "label", "status", "operation", "production_status")}
                 if state.get("source_title"):
                     summary["source_title"] = state["source_title"]
                 output = self.outputs / f"twitch-{state['id']}"
@@ -3077,7 +3121,7 @@ class Jobs:
                 if job.pause_marker.exists() or job.id in self.uploading or job.id in self.analysis_jobs:
                     continue
                 job.update(status=BUSY[action], error=None, source_error=None,
-                           river_deferred=None, river_retry_confirmation=None,
+                           river_deferred=None, river_deferred_until=None, river_retry_confirmation=None,
                            production_status="recovering", provider_retry=dict(
                                retry, next_retry_at=None, attempts=retry["attempts"] + 1))
                 self.submit_job(job, action)
@@ -3330,7 +3374,7 @@ class Jobs:
         except RiverUncertain as error:
             job.update(status="failed", error=str(error), progress=None, river_uncertain=error.pending)
         except RiverUnavailable as error:
-            not_before = job.river_state.safe_retry_at()
+            not_before = error.retry_at or job.river_state.safe_retry_at()
             if not_before is not None:
                 job.defer_retry("river", str(error), not_before=not_before)
             else:
