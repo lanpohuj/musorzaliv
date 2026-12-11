@@ -313,6 +313,8 @@ function studioEditor(clip, presets) {
   let captionEdits = [];
   let editedCaptionWords = {base:null, edits:null, words:null};
   let config, generation = 0, queued = false, frameBusy = false, drawing = 0;
+  let presentedFrame = false;
+  const clipPoster = new Image();
   let playingDraft = true, sampleStart = 0;
   let past = draft?.past || [], future = draft?.future || [], lastEdit = null;
   const lifetime = new AbortController();
@@ -499,7 +501,7 @@ function studioEditor(clip, presets) {
     const ctx = draftBuffer.getContext("2d");
     ctx.save();
     try {
-      const next = studioLiveCanvas(draftBuffer, video, config && {...config,showingAd,outputTime,captions:previewWords()},
+      const next = studioLiveCanvas(draftBuffer, presentedFrame ? video : clipPoster, config && {...config,showingAd,outputTime,captions:previewWords()},
         values, title.value, seconds);
       if (!next) return false;
       canvas.getContext("2d").drawImage(draftBuffer,0,0);
@@ -771,8 +773,11 @@ function studioEditor(clip, presets) {
     loop.setAttribute("aria-pressed","false");
     canvas.hidden = false;
     image.hidden = true;
-    const url = "/api" + route("/source") + "#t=" + rangeStart + "," + rangeEnd;
-    if (video.getAttribute("src") !== url) video.src = url;
+    const url = "/api" + route("/source");
+    if (video.getAttribute("src") !== url) {
+      presentedFrame = false;
+      video.src = url;
+    }
     video.muted = Boolean(config?.voice);
     if (config?.voice && !voiceAudio.getAttribute("src"))
       voiceAudio.src = "/api" + route("/appearance/"+clip.id+"/voice");
@@ -835,9 +840,7 @@ function studioEditor(clip, presets) {
       frameUrl = url;
       image.src = frameUrl;
       if (previous) URL.revokeObjectURL(previous);
-      const sampleCaption = values.captions.enabled && config &&
-        (config.caption_source_preview || !config.captions.length && !config.cues.length);
-      image.hidden = sampleCaption || !video.paused || !playingDraft || workspace.tab !== "editor";
+      image.hidden = !video.paused || !playingDraft || workspace.tab !== "editor";
       status.textContent = "Контрольный кадр · " + Math.round(capturedPoint) + "%";
     } catch (error) {
       if (wanted === generation && !lifetime.signal.aborted) {
@@ -1317,7 +1320,7 @@ function studioEditor(clip, presets) {
     if (!playingDraft) return;
     const seconds = Math.max(0,sourceTime(duration()*point/100));
     for (const {style,thumb} of layouts) {
-      try { studioLiveCanvas(thumb,video,config,style,title.value,seconds); }
+      try { studioLiveCanvas(thumb,presentedFrame ? video : clipPoster,config,style,title.value,seconds); }
       catch { /* The next decoded source frame will populate the gallery. */ }
     }
   }
@@ -1382,6 +1385,10 @@ function studioEditor(clip, presets) {
         video.pause();
         return;
       }
+      if (!presentedFrame && playingDraft) {
+        presentedFrame = true;
+        paintGallery();
+      }
       point = studioClamp(100*previewClock(metadata?.mediaTime)/duration(),0,100);
       syncVoice(metadata?.mediaTime);
       positionControl();
@@ -1419,6 +1426,7 @@ function studioEditor(clip, presets) {
     updateGallery();
     paint();
     paintGallery();
+    if (video.paused) schedule(0);
   }).catch(error => { if (!lifetime.signal.aborted) status.textContent = error.message; });
   document.fonts?.ready.then(() => { if (!lifetime.signal.aborted) { paint(); paintGallery(); } });
   const galleryPanel = element("details",{className:"studio-property-group studio-gallery",open:draft?.gallery ?? true},[
@@ -1439,6 +1447,13 @@ function studioEditor(clip, presets) {
       schedule();
     }
   }
+  clipPoster.onload = () => {
+    if (!lifetime.signal.aborted) {
+      paint();
+      paintGallery();
+    }
+  };
+  clipPoster.src = studioThumb(clip.id);
   showSource();
   positionControl();
   markDraft();

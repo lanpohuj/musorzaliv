@@ -10,7 +10,8 @@ try {
   const page = await browser.newPage({viewport:{width:1280,height:820}});
   page.setDefaultTimeout(15000);
   const data = await (await page.request.get(url+"/api/jobs/"+job)).json();
-  const clip = data.clips.find(c => !c.restyle_ready && c.selected) || data.clips.find(c => c.selected);
+  const clip = data.clips.find(c => c.id === process.env.STUDIO_UI_CLIP)
+    || data.clips.find(c => !c.restyle_ready && c.selected) || data.clips.find(c => c.selected);
   await page.goto(url+"/?job="+job);
   await page.getByRole("button",{name:"Редактор",exact:true}).click();
   await page.locator('[data-editor-clip="'+clip.id+'"]').click();
@@ -20,11 +21,20 @@ try {
   const field = page.getByRole("textbox",{name:"Текст заголовка"});
   const pixels = () => canvas.evaluate(c => c.toDataURL());
   const before = await pixels();
-  // Reproduce a transient WebKit canvas draw error after the renderer clears its surface.
+  // Paused WebKit may expose dimensions while its decoded video surface is blank.
+  // The loaded poster should supply live pixels for both canvas and layout gallery.
+  await page.waitForFunction(() => Array.from(document.querySelectorAll("#workspace-style canvas")).some(canvas => {
+    const ctx = canvas.getContext("2d");
+    const row = ctx.getImageData(0, Math.floor(canvas.height / 2), canvas.width, 1).data;
+    const pixels = new Set();
+    for (let i = 0; i < row.length; i += 4) pixels.add(row[i] + 256 * row[i+1] + 65536 * row[i+2]);
+    return pixels.size >= 12;
+  }));
+  // Reproduce a transient canvas draw error after the renderer clears its surface.
   await page.evaluate(() => {
     const draw = CanvasRenderingContext2D.prototype.drawImage;
     CanvasRenderingContext2D.prototype.drawImage = function(source, ...args) {
-      if (source instanceof HTMLVideoElement) throw new DOMException("Frame temporarily unavailable","InvalidStateError");
+      if (source instanceof HTMLVideoElement || source instanceof HTMLImageElement) throw new DOMException("Frame temporarily unavailable","InvalidStateError");
       return draw.call(this,source,...args);
     };
     window.restoreDraw = () => { CanvasRenderingContext2D.prototype.drawImage = draw; };
@@ -46,7 +56,8 @@ try {
   const exact = page.waitForResponse(r => r.url().endsWith("/frame"));
   const frameStarted = Date.now();
   releaseFrame();
-  assert.equal((await exact).status(), 200);
+  const exactResponse = await exact;
+  assert.equal(exactResponse.status(), 200, exactResponse.ok() ? undefined : await exactResponse.text());
   await page.locator(".studio-exact-frame").waitFor();
   console.log("Authoritative frame including local render and decode:", Date.now()-frameStarted, "ms");
   await page.unroute("**/appearance/*/frame");

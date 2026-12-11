@@ -7,7 +7,7 @@ const phases = {
   created: "Подготовка", loading: "Загрузка исходника", source_ready: "Исходник готов",
   analyzing: "Поиск моментов", review: "Отбор клипов", transcribing: "Распознавание речи", translating: "Адаптация",
   scripted: "Проверка дубляжа", preparing: "Сборка предпросмотра",
-  preview: "Предпросмотр", rebuilding: "Пересборка оформления", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван", paused: "Анализ на паузе",
+  preview: "Предпросмотр", rebuilding: "Пересборка оформления", exporting: "Экспорт", done: "Экспорт завершён", failed: "Этап прерван", paused: "На паузе",
 };
 const active = new Set(["automating", "watching", "loading", "analyzing", "transcribing", "translating", "preparing", "rebuilding", "exporting"]);
 const editPhases = new Set(["review", "scripted", "preview", "done"]);
@@ -170,6 +170,9 @@ function renderJobs() {
     const title = shortJobLabel(job.source_title || job.label);
     if (item.firstChild.textContent !== title) item.firstChild.textContent = title;
     const phase = job.auto_finished ? (job.auto_issues ? "Есть замечания" : "Готово")
+      : job.status === "paused" && job.operation === "analyze" ? "Анализ на паузе"
+      : job.status === "paused" && job.production_status === "waiting_for_provider" ? "Ожидает провайдера"
+      : job.status === "paused" && ["assemble", "prepare"].includes(job.operation) ? "Сборка приостановлена"
       : phases[job.status] || job.status;
     const date = job.created_at ? new Date(job.created_at * 1000).toLocaleDateString("ru-RU") : "";
     const info = [date, job.clip_count ? job.clip_count + " MP4" : "", phase].filter(Boolean).join(" · ");
@@ -245,6 +248,7 @@ function apply(job, keepDraft = false, fromPoll = false) {
   const history = state.jobs.find(item => item.id === job.id);
   const summary = {id: job.id, label: job.label, status: job.status,
     source_title: job.source_title, created_at: job.created_at || history?.created_at,
+    operation: job.operation, production_status: job.production_status,
     clip_count: job.exports?.filter(row => row.current !== false).length ?? (job.files?.length || 0),
     auto_finished: job.auto_stage === "finished", auto_issues: Boolean(job.auto_issues?.length)};
   if (history) Object.assign(history, summary);
@@ -295,7 +299,8 @@ function apply(job, keepDraft = false, fromPoll = false) {
   const batchResult = job.operation === "assemble" && ["review", "paused", "failed"].includes(job.status);
   if (scheduledRetry) note.textContent = [note.textContent, job.provider_retry.kind === "source"
     ? "Studio автоматически попробует продолжить загрузку."
-    : "Studio автоматически повторит безопасные операции."].filter(Boolean).join(" ");
+    : "Следующая безопасная попытка после " + new Date(scheduledRetry * 1000).toLocaleTimeString("ru-RU")
+      + ". Неопределённые запросы проверяются отдельно."].filter(Boolean).join(" ");
   if (batchResult) {
     const selected = job.clips.filter(clip => clip.selected);
     if (selected.length) {

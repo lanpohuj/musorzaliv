@@ -219,11 +219,13 @@ function studioStyledCaption(ctx, style, tokens, active, safe, opacity) {
 }
 
 function studioLiveCanvas(canvas, media, config, values, title, position) {
-  if (media.readyState < 2 || !media.videoWidth) return;
+  const frameWidth = media.videoWidth || media.naturalWidth;
+  const frameHeight = media.videoHeight || media.naturalHeight;
+  if (!frameWidth || !frameHeight || (media.readyState != null && media.readyState < 2)) return;
   const ctx = canvas.getContext("2d");
   const w = studioCanvasWidth, h = studioCanvasHeight;
   ctx.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
-  const source = [0, 0, media.videoWidth, media.videoHeight];
+  const source = [0, 0, frameWidth, frameHeight];
   const video = values.video;
   const explicit = Boolean(video.framing && video.framing !== "layout");
   const style = values.title;
