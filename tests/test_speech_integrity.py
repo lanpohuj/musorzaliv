@@ -144,6 +144,9 @@ class SpeechIntegrityTests(TestCase):
                     with self.assertRaises(FishUnavailable) as stopped:
                         fish.synthesize("voice", "Готовая реплика", "neutral")
                     self.assertGreaterEqual(stopped.exception.retry_at, before + 75)
+                restarted = Budget(Path(tmp), None)
+                with self.assertRaises(FishUnavailable):
+                    restarted.reserve("Fish Audio", .001)
                 self.assertEqual(fish._client.tts.convert.call_count, 1)
                 self.assertEqual(budget.entries(), {})
                 self.assertTrue(budget.reserve("River", .005))

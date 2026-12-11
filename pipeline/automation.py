@@ -3,6 +3,7 @@ from contextvars import ContextVar
 import math
 from pathlib import Path
 from threading import Lock
+from time import time
 from uuid import uuid4
 
 from .river_analysis_state import RiverAnalysisStop, RiverUncertain, RiverUnavailable
@@ -28,6 +29,7 @@ class ProviderBalanceExhausted(BudgetExceeded):
 
 class FishUnavailable(RiverAnalysisStop):
     def __init__(self, status, retry_at):
+        self.status = status
         self.retry_at = retry_at
         reason = "ограничил частоту запросов" if status == 429 else "временно недоступен"
         super().__init__(f"Fish Audio {reason}. Проверенные результаты и очередь сохранены.")
@@ -38,6 +40,15 @@ class Budget:
         self.path = folder / "automation-spend.json"
         self.limit = limit
         self.provider_stops = {}
+        self.fish_backoff = folder / "fish-backoff.json"
+        retry = read_json(self.fish_backoff) or {}
+        if retry.get("retry_at", 0) > time():
+            self.provider_stops["Fish Audio"] = FishUnavailable(retry["status"], retry["retry_at"])
+
+    def stop_provider(self, provider, error):
+        self.provider_stops[provider] = error
+        if isinstance(error, FishUnavailable):
+            write_json(self.fish_backoff, dict(status=error.status, retry_at=error.retry_at))
 
     def entries(self):
         if not self.path.exists():
@@ -369,9 +380,13 @@ def run(job):
                 blocked = preview_selected(worker, only=retry) or blocked
             if blocked is None:
                 worker.update(auto_stage="export")
+        provider_retry = None
         fish_retry = budget.provider_stops.get("Fish Audio")
-        if not isinstance(fish_retry, FishUnavailable):
-            fish_retry = None
+        if type(blocked) is not BudgetExceeded and isinstance(fish_retry, FishUnavailable):
+            provider_retry = ("fish", str(fish_retry), fish_retry.retry_at)
+        elif isinstance(blocked, ProviderBalanceExhausted) and blocked.provider:
+            kind = "fish" if blocked.provider == "Fish Audio" else "river"
+            provider_retry = (kind, str(blocked), time() + 300)
         if focus is not None and state.get("prepare_defer_export"):
             current = job.read()
             ready = {c["id"] for c in current["clips"] if c["id"] in focus and c["selected"]
@@ -379,8 +394,9 @@ def run(job):
                      and worker.exportable_preview(current, c)}
             deferred = current.get("river_deferred")
             if blocked is not None or deferred:
-                if fish_retry:
-                    job.defer_retry("fish", str(fish_retry), not_before=fish_retry.retry_at, auto_stage="script")
+                if provider_retry:
+                    kind, reason, retry_at = provider_retry
+                    job.defer_retry(kind, reason, not_before=retry_at, auto_stage="script")
                     return
                 safe_retry = worker.river_state.safe_retry_at() if deferred or isinstance(blocked, RiverUnavailable) else None
                 if safe_retry is not None and not isinstance(blocked, BudgetExceeded):
@@ -442,8 +458,9 @@ def run(job):
             status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
         if blocked is not None:
-            if fish_retry:
-                job.defer_retry("fish", str(fish_retry), not_before=fish_retry.retry_at,
+            if provider_retry:
+                kind, reason, retry_at = provider_retry
+                job.defer_retry(kind, reason, not_before=retry_at,
                                 auto_stage="script", files=files, auto_issues=issues, export_focus_ids=None,
                                 reuse_translations_only=False, river_resume_stage=None)
                 return

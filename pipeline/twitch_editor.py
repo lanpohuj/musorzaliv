@@ -599,7 +599,7 @@ def remote_call(name: str, operation, *, usage_from_response=None, endpoint=None
                                                 provider=name)
                 budget = active_budget.get()
                 if budget:
-                    budget.provider_stops[name] = stop
+                    budget.stop_provider(name, stop)
                 raise stop from error
             if status == 404 and name == "Fish Audio":
                 raise EditError("Fish Audio: проверьте доступность выбранного голоса.") from error
@@ -1320,7 +1320,7 @@ class FishVoices:
             if status == 429 or connection_failed:
                 stop = FishUnavailable(status, time.time() + max(5, river_retry_after(response) or 0))
                 if budget:
-                    budget.provider_stops["Fish Audio"] = stop
+                    budget.stop_provider("Fish Audio", stop)
                 raise stop from error
             raise
         if budget:
