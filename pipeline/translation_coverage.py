@@ -205,7 +205,7 @@ def spoken_numbers(source, russian):
 
 def surface_issue(block):
     """Catch unspoken-English residue and simple numeric losses without requiring literal translation."""
-    source = block["source_text"]
+    source = block.get("verified_source_text") or block["source_text"]
     russian = block.get("adapted_text", "")
     def keep_unverified_quote(match):
         name = next(group for group in match.groups() if group is not None)
@@ -248,7 +248,7 @@ def coverage(block, verdict):
         return dict(coverage_status=PENDING_REVIEW, reason=NO_VERDICT, grounded=False, structural=False, source_quote="")
     if verdict.status in {"equivalent", "wording_only"}:
         return dict(coverage_status="equivalent", reason="", grounded=False, structural=False, source_quote="")
-    original = tokens(block["source_text"])
+    original = tokens(block.get("verified_source_text") or block["source_text"])
     quote = tokens(verdict.source_quote)
     grounded = bool(quote) and any(original[i:i+len(quote)] == quote for i in range(len(original)))
     return dict(coverage_status="suspected", reason=verdict.reason, grounded=grounded,
@@ -463,6 +463,33 @@ def disputed_source_identity(source, alternatives):
             if not any(set(reading.split()) & {"no", "not", "never", "without", "neither", "nor"} for reading in readings):
                 disputed.append(name)
     return disputed[0] if len(disputed) == 1 else None
+
+
+def subtitle_identity(source, alternatives, caption):
+    """Replace a disputed identity only when original-language captions and ASR agree."""
+    name = disputed_source_identity(source, alternatives)
+    if not name:
+        return None
+    original = list(re.finditer(r"[A-Za-z]+(?:'[A-Za-z]+)?", source))
+    indices = [index for index, match in enumerate(original) if match[0] == name]
+    if len(indices) != 1:
+        return None
+    index = indices[0]
+    after = index + 1 + (original[index+1][0].casefold() == "that")
+    left = [match[0].casefold() for match in original[index-2:index]]
+    right = [match[0].casefold() for match in original[after:after+3]]
+    caption_words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", caption)
+    lowered = [word.casefold() for word in caption_words]
+    names = {word for i, word in enumerate(caption_words) if i >= 2
+             and lowered[i-2:i] == left and lowered[i+1:i+4] == right
+             and re.fullmatch(r"[A-Z][a-zA-Z]{2,}", word)}
+    if len(names) != 1:
+        return None
+    replacement = names.pop()
+    anchor = " ".join([*left, replacement.casefold(), *right])
+    if replacement == name or not any(f" {anchor} " in f" {' '.join(tokens(text))} " for text in alternatives):
+        return None
+    return source[:original[index].start()] + replacement + source[original[after-1].end():]
 
 
 def audit_neutral_source_reference(block, call, *, name, alternatives, previous, following):
@@ -756,7 +783,8 @@ def process(blocks, previous, call, *, before="", after="", narration_style=None
         return unique_lines(result.lines, {row["id"] for row in rows})
 
     def original(row):
-        return dict(id=row["id"], source=row["source_text"], speaker=row["source_speaker"])
+        return dict(id=row["id"], source=row.get("verified_source_text") or row["source_text"],
+                    speaker=row["source_speaker"])
 
     def texts(row):
         pair = dict(original(row), full=row["translated_text"], russian=row["adapted_text"])

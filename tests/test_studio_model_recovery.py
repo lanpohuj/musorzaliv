@@ -252,3 +252,15 @@ class StudioModelRecoveryTests(unittest.TestCase):
                              {"River": "reserved", "OpenRouter": "estimated"})
         finally:
             active_budget.reset(scope)
+
+    def test_source_subtitles_correct_only_one_corroborated_identity(self):
+        from pipeline import translation_coverage as coverage
+
+        source = "Now I wish this is something Roxas that gave us earlier."
+        locals_ = ["I wish this is something Rockstar gave us earlier.",
+                   "I wish this is something rocks that gave us earlier."]
+        caption = "is something Rockstar gave us earlier"
+        self.assertEqual(coverage.subtitle_identity(source, locals_, caption),
+                         "Now I wish this is something Rockstar gave us earlier.")
+        self.assertIsNone(coverage.subtitle_identity(source, locals_, "is something Rockland gave us earlier"))
+        self.assertIsNone(coverage.subtitle_identity(source, locals_, "is something Rockstar did not give us earlier"))

@@ -203,6 +203,53 @@ def _youtube_command(url: str, output: Path, *, quality=YOUTUBE_QUALITY_DEFAULT)
     return [*command, "--", url]
 
 
+def youtube_caption_words(url, folder, fingerprint):
+    """Cache only the original English automatic subtitles for the bound source."""
+    from tempfile import TemporaryDirectory
+    from .speech_integrity import write_json
+
+    try:
+        url = youtube_url(url)
+    except SourceError:
+        return []
+    if not url:
+        return []
+    video_id = url.rsplit("=", 1)[-1]
+    path = folder / f"youtube-caption-en-orig-{video_id}-{fingerprint}.json"
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        saved = None
+    if isinstance(saved, dict) and saved.get("source_sha256") == fingerprint:
+        return saved.get("words", [])
+    try:
+        with TemporaryDirectory(dir=folder, prefix="subtitles-") as directory:
+            prefix = Path(directory) / "source"
+            subprocess.run([
+                sys.executable, "-m", "yt_dlp", "--ignore-config", "--skip-download",
+                "--write-auto-subs", "--sub-langs", "en-orig", "--sub-format", "json3",
+                "--no-playlist", "--socket-timeout", "10", "--retries", "0",
+                "-o", str(prefix.with_suffix(".%(ext)s")), "--", url,
+            ], timeout=25, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            raw = json.loads(prefix.with_suffix(".en-orig.json3").read_text())
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return []
+    words = []
+    for event in raw.get("events", []):
+        start = event.get("tStartMs")
+        if not isinstance(start, int):
+            continue
+        for segment in event.get("segs", []):
+            text = segment.get("utf8", "").strip()
+            offset = segment.get("tOffsetMs", 0)
+            if text and type(offset) is int and 0 <= start + offset and not text.startswith("["):
+                words.append(dict(source_video_s=(start + offset)/1000, word=text))
+    if words:
+        write_json(path, dict(source_sha256=fingerprint, video_id=video_id, track="en-orig",
+                              kind="youtube_automatic", words=words))
+    return words
+
+
 def _youtube_event(line: str) -> dict | None:
     if line == "studio:metadata":
         return {"stage": "metadata", "message": "Получаем информацию о видео…"}

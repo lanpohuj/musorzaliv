@@ -1416,6 +1416,30 @@ class Job:
                     block["timing_status"] = "ready"
                     block.pop("timing_reason", None)
                     block.pop("tts_recognized", None)
+        captions_url = state.get("youtube_url") or state.get("source_url")
+        if state.get("studio_finalize") and captions_url:
+            caption_words = None
+            for block in previous:
+                if (not block.get("first_translation") or block.get("verified_source_text")
+                        or block.get("manual_text") or block["coverage_status"] == "human_verified"):
+                    continue
+                readings = self._source_identity_readings(clip, block, block, clip["source_sha256"])
+                if not coverage.disputed_source_identity(block["source_text"], readings):
+                    continue
+                if caption_words is None:
+                    caption_words = media.youtube_caption_words(captions_url, self.folder, clip["source_sha256"])
+                start, end = clip["start"] + block["source_start"], clip["start"] + block["source_end"]
+                caption = " ".join(item["word"] for item in caption_words if start-1.25 <= item["source_video_s"] <= end+1.25)
+                verified = coverage.subtitle_identity(block["source_text"], readings, caption)
+                if verified:
+                    block.update(verified_source_text=verified, translated_text="", adapted_text="",
+                                 coverage_status=coverage.PENDING_REVIEW, timing_status="ready", adaptation_done=False,
+                                 source_identity_evidence=dict(track="youtube_en-orig", time_reference="source_video_s",
+                                     bounds=[start, end], readings=readings, caption=caption,
+                                     previous_translation=block["translated_text"], previous_adaptation=block["adapted_text"],
+                                     source_sha256=clip["source_sha256"]))
+                    for field in ("missing_repair_attempted", "missing_audit_attempted", "repair_attempted"):
+                        block.pop(field, None)
         def defer_optional(error):
             if not self.read().get("river_uncertain"):
                 self.update(river_uncertain=error.pending)
@@ -1451,8 +1475,12 @@ class Job:
             clip.update(scripted=False, preview_key=None)
             raise asr_review.ReviewRequired("Проверьте отмеченные участки исходной речи перед переводом и дубляжом.")
         needs_manual_review = manual_trace is not None and not clip.get("translation_reviewed") and detected != "ru"
+        pending_identity = (state.get("studio_finalize") and (state.get("youtube_url") or state.get("source_url"))
+                            and any(row.get("first_translation") and not row.get("verified_source_text")
+                                    and row.get("timing_status") == "tts_review"
+                                    for row in clip.get("translation_blocks", [])))
         if (clip.get("scripted") and clip.get("script_key") == identity and clip.get("source_sha256") == fingerprint
-                and not needs_manual_review):
+                and not needs_manual_review and not pending_identity):
             return False
         proxy = folder / "script.partial.mp4"
         if detected == "ru" or transcript.review["status"] == "no_speech_confirmed":
