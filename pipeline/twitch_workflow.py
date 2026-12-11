@@ -3285,7 +3285,14 @@ class Jobs:
                 if after_load:
                     after_load(job)
             else:
-                operations[action]()
+                from .automation import Budget, active_budget
+                limit = job.read().get("budget_usd")
+                budget = Budget(job.folder, limit) if limit is not None or action in {"script", "preview"} else None
+                scope = active_budget.set(budget)
+                try:
+                    operations[action]()
+                finally:
+                    active_budget.reset(scope)
                 if action == "analyze":
                     state = job.read()
                     if state["status"] == "review":

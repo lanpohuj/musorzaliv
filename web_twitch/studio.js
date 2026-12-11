@@ -511,7 +511,7 @@ function analysisNote() {
     return "После локальной карты River проверит до " + (budget?.reviews[quality] ?? "нескольких")
       + " спорных границ и частей. Будут отправлены кадры и реплики этих интервалов. "
       + (estimated != null ? "Ориентир без повторов ≈ $" + estimated.toFixed(3) + ". " : "")
-      + (budget ? "Ограничение оценочных расходов задачи $" + budget.usd.toFixed(2) + ". " : "")
+      + (budget?.usd != null ? "Бюджет задачи $" + budget.usd.toFixed(2) + ". " : "")
       + "Фактическая стоимость зависит от токенов. Повторы и расходы видны в журнале.";
   }
   const estimate = job.analysis_estimates?.[quality];

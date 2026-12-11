@@ -36,8 +36,11 @@ class RiverUnavailable(RiverAnalysisStop):
 
 
 def positive_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
     try:
-        value = float(os.environ.get(name, default))
+        value = float(raw)
     except ValueError:
         value = default
     return value if math.isfinite(value) and value > 0 else default
@@ -92,9 +95,9 @@ class RiverAnalysisState:
             pending = state["pending"]
             if stage == "ai_dispatch":
                 amount = metrics.get("projected_usd", 0.)
-                cap = positive_env("TWITCH_RIVER_JOB_BUDGET_USD", 2.)
+                cap = positive_env("TWITCH_RIVER_JOB_BUDGET_USD", None)
                 from .automation import active_budget
-                if active_budget.get() is None and state["spent"] + amount > cap:
+                if cap is not None and active_budget.get() is None and state["spent"] + amount > cap:
                     raise RiverAnalysisStop(f"River: достигнут лимит оценки расходов ${cap:g} для задачи. "
                                             "Кеш сохранён. Для продолжения увеличьте TWITCH_RIVER_JOB_BUDGET_USD.")
                 state["spent"] += amount

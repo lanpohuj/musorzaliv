@@ -335,7 +335,7 @@ def run(job):
         stats["asr"] = story_map["asr_summary"]
     story_map["statistics"] = stats
     story_map["visual_review_limit"] = full_story.review_limit(info["duration"], state.get("analysis_quality")) if state.get("story_visual") else 0
-    story_map["river_budget_usd"] = positive_env("TWITCH_RIVER_JOB_BUDGET_USD", 2.) if state.get("story_visual") else 0
+    story_map["river_budget_usd"] = positive_env("TWITCH_RIVER_JOB_BUDGET_USD", None) if state.get("story_visual") else 0
     trace.record("run", "complete", parts=len(story_map["parts"]), recommendations=sum(row["category"] == "recommended"
                   for row in story_map["parts"]), request_totals=stats)
     job.update(story_map=story_map, status="review", progress=None, analysis_stats=stats,

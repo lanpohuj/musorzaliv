@@ -677,7 +677,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             boards = math.ceil(179 / (BOARD_COLUMNS*BOARD_ROWS))
             state["story_budget"] = dict(
                 reviews={name: full_story.review_limit(duration, name) for name in analysis_plan.PROFILES},
-                usd=positive_env("TWITCH_RIVER_JOB_BUDGET_USD", 2.),
+                usd=state.get("budget_usd") if state.get("budget_usd") is not None else
+                positive_env("TWITCH_RIVER_JOB_BUDGET_USD", None),
                 estimated_per_review=((boards*1600+6000)*rates[0] + 8192*rates[1])/1_000_000 if rates else None)
         state["pause_requested"] = state["status"] == "analyzing" and job.pause_marker.exists()
         state["fish_price"] = fish_price()
