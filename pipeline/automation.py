@@ -459,6 +459,9 @@ def run(job):
             status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
         if blocked is not None:
+            if (not provider_retry and isinstance(blocked, RiverUncertain)
+                    and not blocked.pending.get("recovered_from") and state.get("source")):
+                provider_retry = ("river", str(blocked), time())
             if provider_retry:
                 kind, reason, retry_at = provider_retry
                 job.defer_retry(kind, reason, not_before=retry_at,

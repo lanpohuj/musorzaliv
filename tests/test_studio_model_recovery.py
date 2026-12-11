@@ -1,0 +1,123 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from pipeline import twitch_editor as editor, twitch_river as river
+from pipeline.highlight_trace import SelectionTrace
+from pipeline.river_analysis_state import RiverUncertain
+from pipeline.twitch_workflow import Jobs
+
+
+class StudioModelRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(river, "RIVER_DATA", root))
+        self.enterContext(patch.dict("os.environ", {"RIVER_API_KEY": "fixture"}))
+        self.jobs = Jobs(root / "jobs", root / "out")
+        self.addCleanup(self.jobs.close)
+        self.job = self.jobs.create("", "Recovery fixture")
+        self.job.update(source="source.mp4")
+        self.job.source.touch()
+        self.trace = SelectionTrace(self.job.folder, "fixture", 10, "studio")
+        self.models = []
+
+    def connect(self, replies):
+        model = river.RiverEditor()
+        model.close()
+
+        def answer(request):
+            if request.method == "GET":
+                return httpx.Response(200, json={"data": [
+                    {"id": river.RIVER_MODEL}, {"id": "deepseek-ai/DeepSeek-V4.1-Flash"},
+                ]})
+            requested = json.loads(request.content)["model"]
+            self.models.append(requested)
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            if reply is not None:
+                return reply
+            return httpx.Response(200, json={"model": requested,
+                "choices": [{"message": {"content": '{"events":[]}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2}})
+
+        model.client = httpx.Client(base_url=river.RIVER_URL, transport=httpx.MockTransport(answer))
+        self.addCleanup(model.close)
+        return model
+
+    def cached(self, model, key):
+        return self.job._cloud_cache(["scan", key], editor.Scan, lambda: model.query("fixture", editor.Scan),
+                                     trace=self.trace)
+
+    def test_lost_primary_is_recovered_once_after_restart(self):
+        model = self.connect(iter([httpx.ReadTimeout("lost"), None]))
+        with self.assertRaises(RiverUncertain):
+            self.cached(model, 1)
+        self.job = self.jobs.get(self.job.id)
+        self.cached(model, 1)
+        self.cached(model, 1)
+        self.assertEqual(self.models, [river.RIVER_MODEL, "deepseek-ai/DeepSeek-V4.1-Flash"])
+        book = self.job.river_state._read()
+        self.assertEqual(len(book["uncertain_attempts"]), 1)
+        self.assertEqual(book["pending"], {})
+
+    def test_lost_reserve_cannot_dispatch_a_third_paid_request(self):
+        model = self.connect(iter([httpx.ReadTimeout("primary"), httpx.ReadTimeout("reserve")]))
+        for _ in range(3):
+            self.job = self.jobs.get(self.job.id)
+            with self.assertRaises(RiverUncertain):
+                self.cached(model, 1)
+        self.assertEqual(len(self.models), 2)
+        self.assertEqual(len(self.job.river_state._read()["uncertain_attempts"]), 1)
+
+    def test_model_not_found_switches_then_cooldown_expires(self):
+        model = self.connect(iter([httpx.Response(404, json={"error": {"code": "model_not_found"}}), None, None, None]))
+        clock = [1000]
+        with patch.object(river, "time", side_effect=lambda: clock[0]):
+            self.cached(model, 1)
+            self.cached(model, 2)
+            clock[0] += 600
+            self.cached(model, 3)
+        self.assertEqual(self.models, [river.RIVER_MODEL, "deepseek-ai/DeepSeek-V4.1-Flash",
+                                       "deepseek-ai/DeepSeek-V4.1-Flash", river.RIVER_MODEL])
+
+    def test_fish_tries_only_the_rejected_turn_with_a_reserve_model(self):
+        from pipeline import dub_recovery
+
+        calls = []
+        turn = {"russian": "Два самолёта недоступны."}
+
+        def synthesis(line, *, tts_model=None, cache_only=False, alternate_take=False):
+            self.assertEqual(line, turn)
+            calls.append((tts_model, cache_only, alternate_take))
+            if cache_only:
+                raise dub_recovery.CachedTakeUnavailable("missing")
+            if tts_model != "s2.1-pro":
+                raise editor.DubVerificationError("distorted number", "Три самолёта недоступны.")
+            return "verified take"
+
+        result = dub_recovery.recover_take(turn, "Two planes are unavailable", synthesis, {}, lambda **_: None,
+                                           fallback_models=("s2.1-pro", "s2-pro"))
+        self.assertEqual(result, "verified take")
+        self.assertEqual([model for model, cached, _ in calls if not cached], [None, "s2.1-pro"])
+
+    def test_cloud_asr_requires_agreement_and_keeps_local_word_timing(self):
+        from pipeline import asr_review as asr
+
+        issue = {"source_start": 11., "source_end": 12., "reason": "vad_without_asr"}
+        original = asr.SpeechRows([], dict(status="uncertain", intervals=[issue], attempts=1))
+        words = [{"word": "do", "start": 1., "end": 1.3, "probability": .94},
+                 {"word": "not", "start": 1.3, "end": 1.95, "probability": .96}]
+        local = asr.SpeechRows([dict(start=1., end=1.95, text="do not", words=words)],
+                               dict(status="success", attempts=1, intervals=[], vad_spans=[(11., 12.)]))
+        for text, accepted in (("do not", True), ("do now", False), ("do not move", False), ("[Music]", False)):
+            with self.subTest(text=text):
+                result = asr.corroborate_cloud_segment(
+                    original, local, [{"start": .99, "end": 1.99, "text": text}], 10., 10., 11., 12.)
+                self.assertEqual(result is not None, accepted)
+                if result:
+                    self.assertEqual(result[0]["words"], words)

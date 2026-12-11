@@ -26,6 +26,8 @@ from .twitch_media import EditError, RATE, camera_box, ffmpeg, probe, wav
 
 GEMINI_MODEL = "gemini-3.8-flash"
 FISH_MODEL = "s3-pro"
+FISH_RECOVERY_MODELS = ("s2.1-pro", "s2-pro")
+FISH_ASR_MODEL = "transcribe-2-pro"
 SCAN_SECONDS = 150
 SCAN_STEP = 110
 SCAN_FPS = 2
@@ -1236,6 +1238,7 @@ class FishVoices:
     def __init__(self):
         self._client = None
         self.model = os.environ.get("TWITCH_FISH_MODEL", FISH_MODEL)
+        self.recovery_model = None
 
     @property
     def client(self):
@@ -1303,10 +1306,65 @@ class FishVoices:
             voices.append({"id": voice_id, "title": data.get("title") or voice_id, "sample": sample})
         return {"voices": voices, "more": page * 15 < response.total}
 
+    def transcribe_window(self, video, start, end, language, path, provenance):
+        """Cache segment-level evidence and keep a reservation if a response is lost."""
+        import httpx
+        from fishaudio.core.request_options import RequestOptions
+        from .automation import FishUnavailable, active_budget
+
+        if (saved := read_json(path)) is not None:
+            return saved
+        pending = path.with_suffix(".request")
+        if pending.exists():
+            raise FishSynthesisUncertain()
+        budget = active_budget.get()
+        if budget is None:
+            raise EditError("Облачная перепроверка речи доступна в сборке Studio.")
+        with TemporaryDirectory(dir=path.parent, prefix="asr-") as directory:
+            audio = Path(directory) / "window.wav"
+            wav(video, audio, start, end)
+            payload = audio.read_bytes()
+        # Reserve the post-promotion rate to cover either pricing period.
+        amount = (end - start) * .16 / 3600
+        reservation = budget.reserve("Fish Audio", amount)
+        try:
+            with pending.open("x", encoding="utf-8") as marker:
+                json.dump(dict(reservation=reservation, provenance=provenance), marker)
+        except OSError:
+            budget.release(reservation)
+            raise
+        try:
+            response = remote_call("Fish Audio", lambda: self.client.asr.transcribe(
+                audio=payload, language=language, include_timestamps=True,
+                request_options=RequestOptions(additional_headers={"model": FISH_ASR_MODEL})),
+                max_attempts=1)
+        except EditError as error:
+            cause = error.__cause__
+            response = getattr(cause, "response", None)
+            status = getattr(cause, "status", None) or getattr(response, "status_code", None)
+            if status in {400, 401, 402, 403, 404, 413, 422, 429} or isinstance(
+                    cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                budget.release(reservation)
+                pending.unlink(missing_ok=True)
+            if status == 429:
+                deferred = FishUnavailable(status, time.time() + max(5, river_retry_after(response) or 0))
+                budget.stop_provider("Fish Audio", deferred)
+                raise deferred from error
+            raise
+        rate = .06 if date.today() <= date(2026, 12, 31) else .16
+        reported = response.duration
+        budget.settle(reservation, (reported if math.isfinite(reported) and reported > 0 else end-start) * rate / 3600)
+        saved = dict(provenance=provenance, request_id=response.request_id, duration=reported,
+                     text=response.text, segments=[segment.model_dump() for segment in response.segments])
+        write_json(path, saved)
+        pending.unlink(missing_ok=True)
+        return saved
+
     def synthesize(self, voice_id: str, russian: str, tone: str) -> bytes:
         import httpx
 
-        if assemble_dub_verification.get() and self.model != FISH_MODEL:
+        if (assemble_dub_verification.get() and self.model != FISH_MODEL
+                and not (self.model == self.recovery_model and self.model in FISH_RECOVERY_MODELS)):
             raise EditError(f"Синтез Studio приостановлен. Для новых дублей требуется Fish Audio {FISH_MODEL}.")
         tag = f"[{tone}] " if tone != "neutral" else ""
         from .automation import active_budget, FISH_RATES, FishUnavailable

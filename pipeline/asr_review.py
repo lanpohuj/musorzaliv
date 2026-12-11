@@ -276,6 +276,21 @@ def corroborated_context_words(original, primary, alternate, clip_start, window_
     return None
 
 
+def corroborate_cloud_segment(original, local, segments, clip_start, window_start, start, end):
+    """Use segment-level cloud evidence to corroborate locally timed words."""
+    repaired = merge_verified_retry(original, local, clip_start, start, end, retry_start=window_start)
+    if repaired is None:
+        return None
+    words = [word for row in repaired if row not in original for word in row["words"]]
+    expected = tokens(" ".join(word["word"] for word in words))
+    lo = clip_start + words[0]["start"] - window_start
+    hi = clip_start + words[-1]["end"] - window_start
+    matching = [segment for segment in segments
+                if abs(segment["start"] - lo) <= .35 and abs(segment["end"] - hi) <= .35
+                and tokens(segment["text"]) == expected]
+    return repaired if len(matching) == 1 else None
+
+
 def confirm_contextual_tail(original, primary, alternate, clip_start, window_start, start, end):
     """Corroborate a short VAD tail after the same complete sentence in both reads."""
     if not .12 <= end - start <= .65:

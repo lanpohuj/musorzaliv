@@ -23,7 +23,7 @@ from uuid import uuid4
 from .overlay import DEFAULT_MODE, TITLE_PROMPT, layers, similar_editorial_title, specific_public_title, title_result
 from . import analysis_plan, full_story, story_analysis, editorial_preferences as pref, manual_annotations
 from .highlight_trace import SelectionTrace, remote_observer
-from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain, RiverUnavailable
+from .river_analysis_state import RiverAnalysisState, RiverAnalysisStop, RiverUncertain, RiverUnavailable, river_recovery
 from .speech_integrity import attach_source_spans, source_hash, tokens, transcript_warnings
 from . import asr_review, dub_timing, translation_coverage as coverage
 from . import twitch_editor as editor
@@ -203,8 +203,13 @@ class Job:
             return result, {"input": 0, "output": 0}
         if self.read().get("reuse_translations_only"):
             raise media.EditError("Проверенный перевод этой реплики не найден в сохранённых данных.")
+        recovery = None
         if paid_analysis:
-            self.river_state.check(cache_id, self.read().get("river_retry_confirmation"), request_scope)
+            state = self.read()
+            has_source = bool(state.get("source")) and (self.folder / state["source"]).is_file()
+            previous = self.river_state.check(cache_id, state.get("river_retry_confirmation"), request_scope,
+                                              allow_recovery=has_source)
+            recovery = (previous or {}) if has_source else None
         if trace is None:
             result, usage = create()
         else:
@@ -218,7 +223,7 @@ class Job:
                 nonlocal dispatched, responded, uncertain_error
                 if (provider == "River" and model == RIVER_MODEL and not metrics.get("model_mismatch")
                         and "input_tokens" in metrics and "output_tokens" in metrics):
-                    metrics["estimated_usd"] = round(river_cost(metrics), 8)
+                    metrics["estimated_usd"] = round(river_cost(metrics, metrics.get("requested_model", model)), 8)
                 if paid_analysis:
                     if stage == "ai_dispatch":
                         self.river_state.event(cache_id, stage, decision,
@@ -237,6 +242,7 @@ class Job:
                              schema=result_type.__name__, model=model, **metrics)
 
             scope = remote_observer.set(observe)
+            routing = river_recovery.set(recovery)
             started = monotonic()
             try:
                 result, usage = create()
@@ -254,10 +260,15 @@ class Job:
                     self.river_state.complete(cache_id)
                 raise
             finally:
+                river_recovery.reset(routing)
                 remote_observer.reset(scope)
-        editor.write_json(path, {"data": result.model_dump(), "usage": usage, "provider": provider, "model": model})
+        editor.write_json(path, {"data": result.model_dump(), "usage": usage, "provider": provider,
+                                 "model": usage.get("model", model)})
         if paid_analysis:
             self.river_state.complete(cache_id)
+            pending = self.read().get("river_uncertain") or {}
+            if recovery and pending.get("token") == recovery["token"]:
+                self.update(river_uncertain=None)
         return result, usage
 
     @property
@@ -1112,6 +1123,7 @@ class Job:
                               if row["reason"] in {"vad_without_asr", "unconfirmed_retry", "retry_failed"}
                               and 0 < row["source_end"] - row["source_start"] <= 8.]
                 outcomes = []
+                cloud_windows = []
                 for issue in candidates[:12]:
                     lo, hi = issue["source_start"], issue["source_end"]
                     start, end = max(clip["start"], lo - 4.), min(clip["end"], hi + 4.)
@@ -1133,16 +1145,55 @@ class Job:
                                     context_cache=[primary.cache_name, alternate.cache_name],
                                     asr=[primary_proof, alternate_proof])
                     outcomes.append(evidence)
+                    if merged is None:
+                        cloud_windows.append((evidence, primary, alternate))
                     if merged is not None:
                         merged.cache_name = transcript.cache_name
                         merged.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []), evidence]
                         transcript = merged
+                if cloud_windows and os.environ.get("FISH_API_KEY") and language in {"en", "ru"}:
+                    transcript = self._corroborate_cloud_speech(clip, transcript, fingerprint, language, cloud_windows)
                 if outcomes:
                     results = dict(source_sha256=fingerprint, clip_bounds=[clip["start"], clip["end"]],
                                    time_reference="source_video_s", intervals=outcomes)
                     path = folder / "source-context-review.json"
                     if editor.read_json(path) != results:
                         editor.write_json(path, results)
+        return transcript
+
+    def _corroborate_cloud_speech(self, clip, transcript, fingerprint, language, windows):
+        from .automation import BudgetExceeded, FishUnavailable, active_budget
+
+        if active_budget.get() is None or self.read().get("reuse_translations_only"):
+            return transcript
+        folder = self.folder / clip["id"]
+        fish = editor.FishVoices()
+        try:
+            for evidence, primary, alternate in windows:
+                lo, hi = evidence["bounds"]
+                start, end = evidence["context_bounds"]
+                provenance = [editor.FISH_ASR_MODEL, fingerprint, language, start, end, media.ASR_AUDIO_FILTER]
+                path = folder / f"fish-asr-{editor.stable_id(provenance)}.json"
+                try:
+                    response = fish.transcribe_window(self.source, start, end, language, path, provenance)
+                except (BudgetExceeded, FishUnavailable) as error:
+                    evidence["cloud_deferred"] = type(error).__name__
+                    break
+                except (media.EditError, OSError) as error:
+                    evidence["cloud_error"] = type(error).__name__
+                    continue
+                evidence["cloud_cache"] = path.name
+                for local in (primary, alternate):
+                    merged = asr_review.corroborate_cloud_segment(
+                        transcript, local, response["segments"], clip["start"], start, lo, hi)
+                    if merged is not None:
+                        evidence["method"] = "cloud_corroborated_local_words"
+                        merged.cache_name = transcript.cache_name
+                        merged.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []), evidence]
+                        transcript = merged
+                        break
+        finally:
+            fish.close()
         return transcript
 
     def _reviewed_speech(self, speech, folder, has_audio, start, end, language, vad, *,
@@ -1844,7 +1895,7 @@ class Job:
                             and any("felipe" in row["english"].casefold() for row in adjacent)):
                         verified_english += " (Felipe)"
                 def synthesize_turn(line, *, alternate_take=False, cache_only=False, pronunciation_text=None,
-                                    recheck_audio=False, verification_mode=None, delivery_parts=None):
+                                    recheck_audio=False, verification_mode=None, delivery_parts=None, tts_model=None):
                     nearby = [item["english"] for item in delivery[max(0,i-1):i+2] if item is not turn]
                     label_reading = line.get("phonetic_repair") or {}
                     kwargs = dict(available_end=available_end, russian_pronunciation=auto,
@@ -1864,8 +1915,16 @@ class Job:
                             pass
                     if label_reading.get("origin") == "source_frame":
                         pronunciation_text = label_reading["tts_text"]
-                    return editor.dub_turn(*args, **kwargs, **({"cache_only": True} if cache_only else {}),
-                                           **({"pronunciation_text": pronunciation_text} if pronunciation_text else {}))
+                    primary = fish.model
+                    if tts_model:
+                        fish.model = fish.recovery_model = tts_model
+                    try:
+                        return editor.dub_turn(*args, **kwargs, **({"cache_only": True} if cache_only else {}),
+                                               **({"pronunciation_text": pronunciation_text} if pronunciation_text else {}))
+                    finally:
+                        if tts_model:
+                            fish.model = primary
+                            fish.recovery_model = None
 
                 block = next((item for item in clip.get("translation_blocks", [])
                               if item["id"] == turn.get("translation_id")), None)
@@ -1897,7 +1956,7 @@ class Job:
                             checkpoint = recovery.get(recovery_key, {})
 
                             def synthesize_with_committed_take(line, **options):
-                                if options.get("alternate_take") or options.get("pronunciation_text"):
+                                if options.get("alternate_take") or options.get("pronunciation_text") or options.get("tts_model"):
                                     return synthesize_turn(line, **options)
                                 committed = dub_recovery.committed_take(checkpoint)
                                 filename = committed.get("wav", "") if committed else ""
@@ -1934,7 +1993,8 @@ class Job:
                                 checkpoint, checkpoint_attempt,
                                 cache_only=bool(data.get("reuse_translations_only")),
                                 allow_new_repair=not getattr(self, "defer_paid_dub_repairs", False),
-                                recheck=lambda: synthesize_turn(turn, cache_only=True, recheck_audio=True))
+                                recheck=lambda: synthesize_turn(turn, cache_only=True, recheck_audio=True),
+                                fallback_models=editor.FISH_RECOVERY_MODELS)
                         else:
                             path, spoken, captions = synthesize_turn(turn)
                     except editor.DubVerificationError as error:
@@ -3381,7 +3441,10 @@ class Jobs:
         except AnalysisPaused:
             job.update(status="paused", production_status="paused", error=None, progress=None)
         except RiverUncertain as error:
-            job.update(status="failed", error=str(error), progress=None, river_uncertain=error.pending)
+            if not error.pending.get("recovered_from") and job.read().get("source") and job.source.is_file():
+                job.defer_retry("river", str(error), river_uncertain=error.pending)
+            else:
+                job.update(status="failed", error=str(error), progress=None, river_uncertain=error.pending)
         except RiverUnavailable as error:
             not_before = error.retry_at or job.river_state.safe_retry_at()
             if not_before is not None:

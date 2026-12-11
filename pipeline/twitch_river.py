@@ -25,13 +25,21 @@ from pydantic import BaseModel, ValidationError
 
 from .highlight_trace import record_remote
 from .twitch_editor import CameraReview, EditingModel, SCAN_FPS, DENSE_FPS, read_json, remote_call, river_request_id, river_retry_after, write_json
-from .river_analysis_state import RiverAnalysisStop, RiverUnavailable, positive_env
+from .river_analysis_state import RiverAnalysisStop, RiverUnavailable, RiverUncertain, positive_env, river_recovery
 from .twitch_media import EditError, executable, probe
 
 RIVER_URL = "https://api.river.ai/v1"
 RIVER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-RIVER_RATES = {RIVER_MODEL: (0.12, 0.48)}  # Input and output per million tokens.
-RIVER_CACHED_INPUT_RATE = 0.0024
+RIVER_FLASH = "deepseek-ai/DeepSeek-V4.1-Flash"
+RIVER_GLM = "zai-org/GLM-5.3-Flash"
+RIVER_VISION = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+# Uncached input, cached input and all completion tokens, per million tokens.
+RIVER_RATES = {
+    RIVER_MODEL: (.12, .0024, .48),
+    RIVER_FLASH: (.12, .0024, .48),
+    RIVER_GLM: (.12, .024, .40),
+    RIVER_VISION: (.15, .02, .45),
+}
 RIVER_DATA = Path(os.environ.get("TWITCH_RIVER_AUDIT_DIR") or Path(__file__).resolve().parents[1] / ".local-data")
 RIVER_DENSE_FPS = 3
 RIVER_TIMEOUT_SECONDS = {"TEXT": 45., "SCAN": 120., "REVIEW": 90.}
@@ -89,11 +97,11 @@ def model_name() -> str:
     return RIVER_MODEL
 
 
-def river_cost(usage: dict) -> float:
-    input_rate, output_rate = RIVER_RATES[RIVER_MODEL]
+def river_cost(usage: dict, model=RIVER_MODEL) -> float:
+    input_rate, cached_rate, output_rate = RIVER_RATES[model]
     prompt = usage["input_tokens"]
     cached = min(prompt, max(0, usage.get("cached_tokens", 0)))
-    return ((prompt - cached) * input_rate + cached * RIVER_CACHED_INPUT_RATE
+    return ((prompt - cached) * input_rate + cached * cached_rate
             + usage["output_tokens"] * output_rate) / 1_000_000
 
 
@@ -284,6 +292,24 @@ class RiverEditor(EditingModel):
         self.rate_key = sha256(key.encode()).hexdigest()[:20]
         self.client = httpx.Client(base_url=RIVER_URL + "/",
                                    headers={"Authorization": f"Bearer {key}"})
+        self._available = frozenset()
+        self._refresh_catalog_at = 0.
+
+    def fallback(self, requested, images, estimate):
+        candidates = (RIVER_FLASH, RIVER_VISION) if images else (RIVER_FLASH, RIVER_GLM)
+        if monotonic() >= self._refresh_catalog_at:
+            self._refresh_catalog_at = monotonic() + 300
+            self._available = frozenset()
+            try:
+                response = self.client.get("models", timeout=8.)
+                response.raise_for_status()
+                self._available = frozenset(
+                    row["id"] for row in _response_json(response).get("data", [])
+                    if isinstance(row, dict) and isinstance(row.get("id"), str))
+            except (httpx.HTTPError, TypeError):
+                return None
+        return next((name for name in candidates if name != requested and name in self._available
+                     and river_cost(estimate, name) <= river_cost(estimate)), None)
 
     def close(self):
         self.client.close()
@@ -338,27 +364,47 @@ class RiverEditor(EditingModel):
             pool=positive_env("TWITCH_RIVER_POOL_TIMEOUT", 15.),
         )
         image_count = sum(part["type"] == "image_url" for part in content)
+        routing = river_recovery.get()
+        rate_key = getattr(self, "rate_key", None)
+        breaker = RIVER_DATA / f"river-model-cooldown-{rate_key}.json" if rate_key else None
+        effort = payload["reasoning_effort"]
+
+        def projected_tokens():
+            text_bytes = sum(len(part["text"].encode()) for part in content if part["type"] == "text")
+            return dict(input_tokens=image_count * 1600 + text_bytes + 1500,
+                        output_tokens=payload["max_completion_tokens"])
+
+        if routing:
+            previous = routing.get("requested_model", RIVER_MODEL)
+            fallback = self.fallback(previous, image_count, projected_tokens())
+            if fallback is None:
+                raise RiverUncertain(dict(routing, recovered_from=routing["token"]))
+            payload["model"] = fallback
+        elif routing is not None and breaker and (read_json(breaker) or {}).get(kind, 0) > time():
+            payload["model"] = self.fallback(self.model, image_count, projected_tokens()) or self.model
 
         def request():
             rate_key = getattr(self, "rate_key", None)
             rate_file = RIVER_DATA / f"river-rate-{rate_key}.json" if rate_key else None
             with generation_slot(timeout.pool, self.analysis_checkpoint, rate_file) as rate:
-                if payload.get("model") != model_name():
-                    raise RiverAnalysisStop(f"Запрос River заблокирован. Разрешена только {RIVER_MODEL}.")
+                primary = model_name()
+                requested = payload["model"]
+                if requested != primary and (routing is None or requested not in RIVER_RATES):
+                    raise RiverAnalysisStop("Запрос River заблокирован: модель вне проверенного списка.")
+                payload["reasoning_effort"] = "minimal" if requested == RIVER_GLM else effort
                 body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
                 # Approximate charge reservation from the measured sheet size and output cap.
-                text_bytes = sum(len(part["text"].encode()) for part in content if part["type"] == "text")
-                estimate = river_cost(dict(input_tokens=image_count * 1600 + text_bytes + 1500,
-                                           output_tokens=payload["max_completion_tokens"]))
+                estimate = river_cost(projected_tokens(), requested)
                 from .automation import active_budget
                 budget = active_budget.get()
                 reservation = budget.reserve("River", estimate) if budget else None
-                audit = dict(attempt_id=uuid4().hex, job_id=self.job_id, operation=schema.__name__)
+                audit = dict(attempt_id=uuid4().hex, job_id=self.job_id, operation=schema.__name__,
+                             requested_model=requested)
                 try:
                     _audit("dispatch", **audit, estimated_cost=estimate)
                     record_remote("ai_dispatch", "started", method="POST", payload_bytes=len(body),
                                   input_images=image_count, input_frames=sum(counts), projected_usd=estimate,
-                                  read_timeout=timeout.read)
+                                  read_timeout=timeout.read, requested_model=requested)
                 except Exception:
                     if budget:
                         budget.release(reservation)
@@ -372,20 +418,20 @@ class RiverEditor(EditingModel):
                     _audit("transport_error", **audit, error_type=type(error).__name__)
                     raise
                 retry_after = river_retry_after(response)
-                if rate_file and response.status_code == 429:
+                if rate_file and response.status_code in {429, 503}:
                     interval = min(15., max(1., 2 * rate.get("interval", .5)))
                     cooldown = time() + max(interval, retry_after or 0.)
                     write_json(rate_file, dict(interval=interval, cooldown_until=cooldown,
                                                next_dispatch=cooldown))
                 elif rate_file and rate and response.is_success:
-                    interval = max(.25, rate["interval"] * .85)
+                    interval = max(.25, rate.get("interval", .5) * .85)
                     write_json(rate_file, dict(interval=interval, next_dispatch=time() + interval + uniform(0., .1)))
                 data = _response_json(response)
                 returned = data.get("model")
-                mismatch = returned is not None and returned != RIVER_MODEL
+                mismatch = returned is not None and returned != requested
                 request_id = river_request_id(response)
                 usage = _usage(data)
-                cost = river_cost(usage) if usage and not mismatch else None
+                cost = river_cost(usage, requested) if usage and not mismatch else None
                 if budget:
                     if cost is not None:
                         budget.settle(reservation, cost)
@@ -397,7 +443,7 @@ class RiverEditor(EditingModel):
                     r"[A-Za-z0-9_.-]{1,80}/[A-Za-z0-9_.:-]{1,120}", returned) else None
                 if mismatch:
                     write_json(RIVER_DATA / "river-model-mismatch.json",
-                               dict(request_id=request_id, requested_model=RIVER_MODEL, returned_model=safe_model))
+                               dict(request_id=request_id, requested_model=requested, returned_model=safe_model))
                 _audit("model_mismatch" if mismatch else "response", **audit, **usage,
                        request_id=request_id, returned_model=safe_model, estimated_cost=cost,
                        http_status=response.status_code, retry_after_seconds=retry_after)
@@ -410,19 +456,36 @@ class RiverEditor(EditingModel):
         def reported_usage(response):
             data = _response_json(response)
             usage = _usage(data)
-            if usage and data.get("model") not in (None, RIVER_MODEL):
-                usage["model_mismatch"] = True
+            if usage:
+                requested = payload["model"]
+                usage["requested_model"] = requested
+                if data.get("model") not in (None, requested):
+                    usage["model_mismatch"] = True
             return usage
 
         record_remote("ai_payload", "ready", input_images=image_count, input_frames=sum(counts),
                       requested_fps=fps, focus=focus, focus_fps=focus_fps, read_timeout=timeout.read)
         usage = {"input": 0, "output": 0}
-        for attempt in range(2):
-            response = remote_call(self.provider, request, usage_from_response=reported_usage,
-                                   endpoint="chat_completions", max_attempts=2, river_post=True,
-                                   before_attempt=self.analysis_checkpoint)
+        for attempt in range(1 if routing else 2):
+            try:
+                response = remote_call(self.provider, request, usage_from_response=reported_usage,
+                                       endpoint="chat_completions", max_attempts=1 if routing else 2,
+                                       river_post=True, before_attempt=self.analysis_checkpoint)
+            except EditError as error:
+                rejected = getattr(error.__cause__, "response", None)
+                detail = _response_json(rejected).get("error") if rejected is not None else None
+                if (attempt == 0 and routing == {} and payload["model"] == self.model
+                        and rejected is not None and rejected.status_code in {400, 404, 422}
+                        and not river_request_id(rejected) and isinstance(detail, dict)
+                        and detail.get("code") in ("model_not_found", "model_unavailable", "unsupported_model")
+                        and (fallback := self.fallback(self.model, image_count, projected_tokens()))):
+                    if breaker:
+                        write_json(breaker, dict(read_json(breaker) or {}, **{kind: time() + 120}))
+                    payload["model"] = fallback
+                    continue
+                raise
             returned = _response_json(response).get("model")
-            if returned is not None and returned != RIVER_MODEL:
+            if returned is not None and returned != payload["model"]:
                 request_id = river_request_id(response)
                 detail = f" Идентификатор River: {request_id}." if request_id else ""
                 raise RiverAnalysisStop("River вернул другую модель. Платные запросы приостановлены." + detail)
@@ -439,17 +502,23 @@ class RiverEditor(EditingModel):
                 truncated = choice.get("finish_reason") == "length"
                 if truncated:
                     raise ValueError("truncated")
-                return schema.model_validate_json(choice["message"]["content"]), usage
+                result = schema.model_validate_json(choice["message"]["content"])
+                if payload["model"] != self.model:
+                    usage["model"] = payload["model"]
+                    record_remote("ai_model", "fallback_valid", requested_model=payload["model"])
+                return result, usage
             except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError, ValidationError):
                 at_output_limit = truncated or tokens.get("output_tokens", 0) >= payload["max_completion_tokens"]
-                record_remote("ai_response", "invalid_schema", generation=attempt+1, will_retry=attempt==0,
+                record_remote("ai_response", "invalid_schema", generation=attempt+1, will_retry=attempt==0 and not routing,
                               truncated=at_output_limit, max_completion_tokens=payload["max_completion_tokens"])
-                if attempt == 0:
+                if attempt == 0 and not routing:
                     content[0]["text"] += "\nReturn complete JSON. Keep each evidence field concise."
-                    if at_output_limit and payload["reasoning_effort"] != "none":
-                        payload["reasoning_effort"] = "none"
+                    if at_output_limit and effort != "none":
+                        effort = "none"
                     elif at_output_limit:
                         payload["max_completion_tokens"] = payload["max_completion_tokens"] * 3 // 2
+                    elif routing == {}:
+                        payload["model"] = self.fallback(payload["model"], image_count, projected_tokens()) or payload["model"]
                     continue
                 request_id = river_request_id(response)
                 detail = f" Идентификатор River: {request_id}." if request_id else ""

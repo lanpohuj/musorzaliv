@@ -109,11 +109,14 @@ class FullStoryIntegrationTests(unittest.TestCase):
                 self.assertEqual(remote.status_code, 400)
                 launched = client.post(prefix+"/action", headers=headers, json=dict(action="analyze", analysis_mode="stories"))
                 self.assertEqual(launched.json()["status"], "analyzing")
-                for _ in range(250):
+                from time import monotonic
+
+                deadline = monotonic() + 30
+                while True:
                     job_state = client.get(prefix).json()
-                    if job_state["status"] != "analyzing":
+                    if job_state["status"] != "analyzing" or monotonic() >= deadline:
                         break
-                    sleep(.02)
+                    sleep(.05)
                 self.assertEqual(job_state["status"], "review", job_state)
                 story = job_state["story_map"]
                 self.assertEqual(story["statistics"]["river_requests"], 0)

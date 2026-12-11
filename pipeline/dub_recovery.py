@@ -214,7 +214,8 @@ def sentence_delivery_parts(text):
     return left, right
 
 
-def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None, allow_new_repair=True):
+def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None, allow_new_repair=True,
+                 fallback_models=()):
     """Try the original and saved alternate before one distinct repair input."""
     from .twitch_editor import DubVerificationError
 
@@ -243,20 +244,35 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
         proposal = corrected_pronunciation(turn["russian"], source, original.pronunciation_readings)
         for other in (alternate_failure, failure if failure is not original and failure.pronunciation_readings else None):
             if other and proposal != corrected_pronunciation(turn["russian"], source, other.pronunciation_readings):
-                raise failure
-        if not proposal or proposal == original.synthesis_text:
-            raise failure
-        attempt = checkpoint.get("pronunciation_attempt")
-        if attempt and attempt != proposal:
-            raise failure
-        try:
-            return synthesize(turn, pronunciation_text=proposal, cache_only=True)
-        except CachedTakeUnavailable:
-            if attempt or cache_only or not allow_new_repair:
-                raise failure from None
-        checkpoint["pronunciation_attempt"] = proposal
-        persist(error=original, action="synthesize_corrected_pronunciation")
-        return synthesize(turn, pronunciation_text=proposal)
+                proposal = None
+        attempted = checkpoint.get("pronunciation_attempt")
+        if proposal and proposal != original.synthesis_text and attempted in (None, proposal):
+            try:
+                return synthesize(turn, pronunciation_text=proposal, cache_only=True)
+            except DubVerificationError as revised:
+                failure = revised
+            except CachedTakeUnavailable:
+                if not attempted and not cache_only and allow_new_repair:
+                    checkpoint["pronunciation_attempt"] = proposal
+                    persist(error=original, action="synthesize_corrected_pronunciation")
+                    try:
+                        return synthesize(turn, pronunciation_text=proposal)
+                    except DubVerificationError as revised:
+                        failure = revised
+        if not failure.alignment and failure.timing_status != "timing_review":
+            for model in fallback_models:
+                try:
+                    return synthesize(turn, tts_model=model, cache_only=True)
+                except DubVerificationError as revised:
+                    failure = revised
+                except CachedTakeUnavailable:
+                    if not cache_only and allow_new_repair:
+                        persist(error=failure, action="synthesize_reserve_model", model=model)
+                        try:
+                            return synthesize(turn, tts_model=model)
+                        except DubVerificationError as revised:
+                            failure = revised
+        raise failure
 
 
 class CaptionAlignmentError(EditError):
