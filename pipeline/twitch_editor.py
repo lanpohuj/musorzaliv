@@ -1326,7 +1326,8 @@ class FishVoices:
             payload = audio.read_bytes()
         # Reserve the post-promotion rate to cover either pricing period.
         amount = (end - start) * .16 / 3600
-        reservation = budget.reserve("Fish Audio", amount)
+        reservation = budget.reserve("Fish Audio", amount, model=FISH_ASR_MODEL,
+                                     operation="source_asr", reason="recovery")
         try:
             with pending.open("x", encoding="utf-8") as marker:
                 json.dump(dict(reservation=reservation, provenance=provenance), marker)
@@ -1346,7 +1347,7 @@ class FishVoices:
                     cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
                 budget.release(reservation)
                 pending.unlink(missing_ok=True)
-            if status == 429:
+            if status in {429, 502, 503, 504}:
                 deferred = FishUnavailable(status, time.time() + max(5, river_retry_after(response) or 0))
                 budget.stop_provider("Fish Audio", deferred)
                 raise deferred from error
@@ -1372,7 +1373,8 @@ class FishVoices:
         if budget:
             rate = FISH_RATES.get(self.model)
             amount = len((tag + russian).encode()) * rate / 1_000_000 if rate is not None else None
-            reservation = budget.reserve("Fish Audio", amount)
+            reservation = budget.reserve("Fish Audio", amount, model=self.model, operation="tts",
+                                         reason="fallback_model" if self.recovery_model else "production")
         try:
             audio = remote_call("Fish Audio", lambda: self.client.tts.convert(
                 text=tag + russian, reference_id=voice_id, format="wav", latency="normal", model=self.model,

@@ -1193,6 +1193,14 @@ class Job:
                     merged = asr_review.cross_checked_cloud_words(
                         transcript, primary, alternate, response["segments"], clip["start"], start, lo, hi)
                     method = "cloud_timed_phrase_confirmed_by_two_local_models"
+                if merged is None:
+                    issue = next((item for item in transcript.review["intervals"]
+                                  if (item["source_start"], item["source_end"]) == (lo, hi)), None)
+                    if issue and asr_review.corroborate_short_nonlexical_gap(primary, alternate, response, start, issue):
+                        remaining = [item for item in transcript.review["intervals"] if item is not issue]
+                        merged = asr_review.SpeechRows(transcript, dict(
+                            transcript.review, intervals=remaining, status="uncertain" if remaining else "success"))
+                        method = "short_nonlexical_gap_with_matching_context"
                 if merged is not None:
                     evidence["method"] = method
                     merged.cache_name = transcript.cache_name
@@ -3447,7 +3455,7 @@ class Jobs:
         except AnalysisPaused:
             job.update(status="paused", production_status="paused", error=None, progress=None)
         except RiverUncertain as error:
-            if not error.pending.get("recovered_from") and job.read().get("source") and job.source.is_file():
+            if RiverUncertain.can_recover(error.pending) and job.read().get("source") and job.source.is_file():
                 job.defer_retry("river", str(error), river_uncertain=error.pending)
             else:
                 job.update(status="failed", error=str(error), progress=None, river_uncertain=error.pending)

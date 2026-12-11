@@ -22,6 +22,11 @@ class RiverAnalysisStop(EditError):
 
 
 class RiverUncertain(RiverAnalysisStop):
+    @staticmethod
+    def can_recover(row):
+        return not row.get("recovered_from") and row.get("http_status") in {
+            None, 408, 429, 500, 502, 503, 504}
+
     def __init__(self, pending, error_type=None):
         self.pending = pending
         window = pending.get("window")
@@ -84,7 +89,7 @@ class RiverAnalysisState:
             if key == cache_id and confirmed == row["token"]:
                 continue
             if key == cache_id or (request_scope and row.get("request_scope") == request_scope):
-                if not allow_recovery or row.get("recovered_from") or recovery is not None:
+                if not allow_recovery or not RiverUncertain.can_recover(row) or recovery is not None:
                     raise RiverUncertain(row, row.get("error_type"))
                 recovery = dict(row, cache_id=key)
         for row in archived.values():

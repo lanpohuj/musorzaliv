@@ -146,3 +146,49 @@ class StudioModelRecoveryTests(unittest.TestCase):
         found = asr.cross_checked_cloud_words(original, left, right, cloud, 10., 10., 11., 12.5)
         self.assertEqual(found[0]["text"], "Run away")
         self.assertEqual(found.review["intervals"][0]["source_start"], 11.92)
+
+    def test_short_nonlexical_gap_requires_anchored_independent_source_evidence(self):
+        from pipeline import asr_review as asr
+
+        anchor = [{"start": .1, "end": .3, "word": "tap", "probability": .97},
+                  {"start": .3, "end": .6, "word": "square", "probability": .97},
+                  {"start": .6, "end": .92, "word": "repeatedly", "probability": .97}]
+        primary = asr.SpeechRows([{"words": anchor}], {"intervals": []})
+        alternate = asr.SpeechRows([{"words": anchor}], {"intervals": []})
+        cloud = dict(segments=[dict(start=w["start"], end=w["end"], text=w["word"]) for w in anchor],
+                     text="Tap square repeatedly. [sound of fighting]")
+        issue = {"source_start": 11., "source_end": 11.4, "reason": "vad_without_asr"}
+        self.assertTrue(asr.corroborate_short_nonlexical_gap(primary, alternate, cloud, 10., issue))
+        alternate.review["intervals"] = [dict(issue, alternatives=["Not yet."])]
+        self.assertFalse(asr.corroborate_short_nonlexical_gap(primary, alternate, cloud, 10., issue))
+
+    def test_an_authorization_failure_with_a_request_id_blocks_failover(self):
+        model = self.connect(iter([httpx.Response(403, headers={"x-river-request-id": "auth-403"})]))
+        for _ in range(2):
+            with self.assertRaises(RiverUncertain):
+                self.cached(model, 1)
+        self.assertEqual(self.models, [river.RIVER_MODEL])
+        self.assertEqual(len(self.job.river_state._read()["pending"]), 1)
+
+    def test_recovering_a_lost_response_respects_the_combined_budget(self):
+        from pipeline.automation import Budget, BudgetExceeded, active_budget
+
+        model = self.connect(iter([httpx.ReadTimeout("lost")]))
+        scope = active_budget.set(Budget(self.job.folder, .005))
+        try:
+            with self.assertRaises(RiverUncertain):
+                self.cached(model, 1)
+            with self.assertRaises(BudgetExceeded):
+                self.cached(model, 1)
+            self.assertEqual(self.models, [river.RIVER_MODEL])
+            self.assertEqual(len(active_budget.get().entries()), 1)
+            self.assertEqual(len(self.job.river_state._read()["pending"]), 1)
+        finally:
+            active_budget.reset(scope)
+
+    def test_invalid_json_uses_compatible_reserve_and_validates_result(self):
+        malformed = httpx.Response(200, json={"choices": [{"message": {"content": '{"events":'}}],
+                                             "usage": {"prompt_tokens": 10, "completion_tokens": 2}})
+        model = self.connect(iter([malformed, None]))
+        self.cached(model, 1)
+        self.assertEqual(self.models, [river.RIVER_MODEL, "deepseek-ai/DeepSeek-V4.1-Flash"])

@@ -2,6 +2,7 @@
 import json
 from math import isfinite
 from pathlib import Path
+import re
 import wave
 
 from .speech_integrity import tokens, write_json
@@ -348,6 +349,38 @@ def cross_checked_cloud_words(original, primary, alternate, segments, clip_start
     spans = _coverage(rows)
     return SpeechRows(rows, dict(original.review, status="uncertain" if issues else "success", intervals=issues,
                                  confirmed_seconds=_duration(spans), confirmed_spans=_absolute(spans, clip_start)))
+
+
+NONLEXICAL_EVENT = re.compile(r"\[(?:sound (?:of (?:fighting|breaking glass)|effect)|"
+                              r"(?:painful )?groan(?:ing)?|clack noise|rustling noise)\]", re.I)
+
+
+def corroborate_short_nonlexical_gap(primary, alternate, cloud, window_start, issue):
+    """Accept a short acoustic gap with matching lexical context and no disputed words."""
+    start, end = issue["source_start"], issue["source_end"]
+    if (not .12 <= end-start <= .7 or issue["reason"] != "vad_without_asr"
+            or not NONLEXICAL_EVENT.search(cloud["text"])):
+        return False
+    lo, hi = start-window_start, end-window_start
+    segments = [segment for segment in cloud["segments"] if tokens(segment["text"])]
+    if any(segment["start"] < hi-.04 and segment["end"] > lo+.04 for segment in segments):
+        return False
+    anchors = []
+    for local in (primary, alternate):
+        if any(row["source_start"] < end and row["source_end"] > start
+               and (row.get("alternatives") or row.get("alternative")) for row in local.review["intervals"]):
+            return False
+        words = [word for row in local for word in row.get("words", []) if tokens(word["word"])]
+        if any(word["start"] < hi-.04 and word["end"] > lo+.04 for word in words):
+            return False
+        left = [word for word in words if lo-2.5 <= word["end"] <= lo+.04][-3:]
+        if (len(left) != 3 or lo-left[-1]["end"] > .65
+                or min(word.get("probability", 0) for word in left) < .8):
+            return False
+        anchors.append([word for item in left for word in tokens(item["word"])])
+    cloud_words = [word for segment in segments if lo-2.5 <= segment["end"] <= lo+.04
+                   for word in tokens(segment["text"])]
+    return bool(cloud_words) and anchors[0] == anchors[1] == cloud_words[-len(anchors[0]):]
 
 
 def confirm_contextual_tail(original, primary, alternate, clip_start, window_start, start, end):

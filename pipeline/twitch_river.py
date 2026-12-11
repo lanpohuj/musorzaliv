@@ -397,7 +397,10 @@ class RiverEditor(EditingModel):
                 estimate = river_cost(projected_tokens(), requested)
                 from .automation import active_budget
                 budget = active_budget.get()
-                reservation = budget.reserve("River", estimate) if budget else None
+                reason = "lost_response_recovery" if routing else (
+                    "fallback_model" if requested != self.model else "retry" if attempt else "production")
+                reservation = budget.reserve("River", estimate, model=requested,
+                                             operation=schema.__name__, reason=reason) if budget else None
                 audit = dict(attempt_id=uuid4().hex, job_id=self.job_id, operation=schema.__name__,
                              requested_model=requested)
                 try:

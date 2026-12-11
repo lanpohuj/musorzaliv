@@ -58,7 +58,7 @@ class Budget:
             raise BudgetExceeded("Не удалось прочитать журнал расходов.")
         return entries
 
-    def reserve(self, provider, amount):
+    def reserve(self, provider, amount, *, model=None, operation=None, reason=None):
         if provider in self.provider_stops:
             raise self.provider_stops[provider]
         if amount is None or not math.isfinite(amount) or amount < 0:
@@ -77,6 +77,8 @@ class Budget:
                 )
             key = uuid4().hex
             entries[key] = dict(provider=provider, usd=amount, status="reserved")
+            entries[key].update({name: value for name, value in
+                                 (("model", model), ("operation", operation), ("reason", reason)) if value})
             write_json(self.path, entries)
             return key
 
@@ -418,7 +420,17 @@ def run(job):
             return
         pending = job.read().get("river_uncertain")
         if pending and blocked is None:
-            blocked = RiverUncertain(pending, pending.get("error_type"))
+            # Old ledger entries can remain ambiguous after a different validated path
+            # supplied the result. Surface only an active dependency as a blocker.
+            uncertainty = RiverUncertain(pending, pending.get("error_type"))
+            relevant = not pending.get("request_id") or any(
+                c.get("selected") and str(c.get("manual_error", "")).startswith(str(uncertainty))
+                for c in job.read()["clips"])
+            if relevant:
+                blocked = uncertainty
+            else:
+                worker.update(river_uncertain=None)
+                pending = None
         deferred = job.read().get("river_deferred")
         if deferred and blocked is None:
             blocked = RiverAnalysisStop(deferred)
@@ -460,7 +472,7 @@ def run(job):
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
         if blocked is not None:
             if (not provider_retry and isinstance(blocked, RiverUncertain)
-                    and not blocked.pending.get("recovered_from") and state.get("source")):
+                    and RiverUncertain.can_recover(blocked.pending) and state.get("source")):
                 provider_retry = ("river", str(blocked), time())
             if provider_retry:
                 kind, reason, retry_at = provider_retry
