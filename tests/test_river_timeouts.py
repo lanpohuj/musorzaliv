@@ -152,7 +152,7 @@ class RiverTimeoutTests(unittest.TestCase):
                 second.query("two", editor.Scan)
             self.assertEqual(len(calls), 2)
 
-    def test_real_http_slow_timeout_and_confirmed_studio_resume(self):
+    def test_real_http_slow_timeout_and_scheduled_studio_failover(self):
         from dataclasses import asdict
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from threading import Thread
@@ -165,11 +165,18 @@ class RiverTimeoutTests(unittest.TestCase):
         calls = []
 
         class Provider(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.reply(json.dumps({"data": [{"id": river.RIVER_MODEL}, {"id": river.RIVER_FLASH}]}).encode())
+
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
-                calls.append((self.path, len(body)))
+                requested = json.loads(body)["model"]
+                calls.append((self.path, len(body), requested))
                 sleep(.75 if len(calls) == 1 else .05)
-                payload = RiverTimeoutTests.response().content
+                data = RiverTimeoutTests.response().json()
+                self.reply(json.dumps(dict(data, model=requested)).encode())
+
+            def reply(self, payload):
                 try:
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -212,29 +219,28 @@ class RiverTimeoutTests(unittest.TestCase):
                         headers = {"x-twitch-token": client.get("/api/status").json()["token"]}
                         start = client.post(path + "/action", headers=headers, json={"action": "analyze"})
                         self.assertEqual(start.json()["status"], "analyzing")
-                        failed = wait_for_job(client, path, "failed")
-                        self.assertIn("ReadTimeout", failed["error"])
-                        self.assertEqual(failed["analysis_stats"]["timeouts"], 1)
+                        deferred = wait_for_job(client, path, "paused")
+                        self.assertIn("ReadTimeout", deferred["error"])
+                        self.assertEqual(deferred["analysis_stats"]["timeouts"], 1)
                         self.assertEqual(len(calls), 1)
 
                     manager = Jobs(root / "jobs", root / "out")
                     with TestClient(create_app(manager), base_url="http://localhost") as client:
-                        headers = {"x-twitch-token": client.get("/api/status").json()["token"]}
-                        refused = client.post(path + "/action", headers=headers, json={"action": "retry"})
-                        self.assertEqual(refused.status_code, 400)
+                        due = deferred["provider_retry"]["next_retry_at"]
+                        manager.resume_due(now=due-1)
                         self.assertEqual(len(calls), 1)
-                        resumed = client.post(path + "/action", headers=headers, json={
-                            "action": "retry", "river_confirmation": failed["river_uncertain"]["token"],
-                        })
-                        self.assertEqual(resumed.json()["status"], "analyzing")
+                        manager.resume_due(now=due)
                         result = wait_for_job(client, path, "review")
                         rows = [json.loads(line) for line in
                                 (job.folder / result["highlight_trace"]).read_text().splitlines()]
                         self.assertTrue(any(row.get("request_id") == "integration-fixture" for row in rows))
                         self.assertTrue(any(row["stage"] == "ai_dispatch" and row["payload_bytes"] == calls[1][1]
                                             and row["input_frames"] == 8 for row in rows))
-                        self.assertEqual({target for target, _ in calls}, {"/v1/chat/completions"})
-                        self.assertEqual(calls.count(calls[0]), 2)
+                        self.assertTrue(all(target == "/v1/chat/completions" for target, _, _ in calls))
+                        self.assertEqual([model for _, _, model in calls[:2]], [river.RIVER_MODEL, river.RIVER_FLASH])
+                        self.assertTrue(all(model == river.RIVER_MODEL for _, _, model in calls[2:]))
+                        (original,) = job.river_state._read()["uncertain_attempts"].values()
+                        self.assertEqual(original["error_type"], "ReadTimeout")
                         self.assertTrue(list(job.folder.glob("ai-*.json")))
             finally:
                 server.shutdown()

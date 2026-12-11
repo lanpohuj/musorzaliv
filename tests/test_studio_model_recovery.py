@@ -203,3 +203,19 @@ class StudioModelRecoveryTests(unittest.TestCase):
         self.assertIsNone(coverage.disputed_source_identity(source, [
             "They'd let us meet Ralson at the show last year.",
             "They'd never let us meet Ralson at all."]))
+
+    def test_independent_russian_asr_does_not_accept_lost_negation_or_wrong_number(self):
+        expected = dict(start=0., russian="Два самолёта не готовы.", english="Two planes are not ready.")
+        local = editor.DubVerificationError("local readers disagree")
+        local.readings = ["Два самолёта не готовы.", "Два самолёта готовы."]
+
+        def segments(sentence):
+            return [dict(text=word, start=i*.3, end=(i+1)*.3) for i, word in enumerate(sentence.split())]
+
+        sound = segments(expected["russian"])
+        heard, captions = editor.cloud_dub_anchors(expected, 2., local, sound, True)
+        self.assertEqual(len(heard[0]["words"]), 4)
+        self.assertTrue(captions)
+        for bad in ("Два самолёта готовы.", "Три самолёта не готовы."):
+            with self.subTest(bad=bad), self.assertRaises(editor.DubVerificationError):
+                editor.cloud_dub_anchors(expected, 2., local, segments(bad), True)

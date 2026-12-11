@@ -215,7 +215,7 @@ def sentence_delivery_parts(text):
 
 
 def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None, allow_new_repair=True,
-                 fallback_models=()):
+                 fallback_models=(), provider_recheck=None):
     """Try the original and saved alternate before one distinct repair input."""
     from .dub_timing import TIMING_REVIEW
     from .twitch_editor import DubVerificationError
@@ -242,6 +242,12 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
             except DubVerificationError as checked:
                 if checked.readings:
                     failure = checked
+        if provider_recheck is not None and not cache_only and allow_new_repair:
+            persist(error=failure, action="recheck_independent_provider_asr")
+            try:
+                return provider_recheck()
+            except (CachedTakeUnavailable, DubVerificationError):
+                pass
         proposal = corrected_pronunciation(turn["russian"], source, original.pronunciation_readings)
         for other in (alternate_failure, failure if failure is not original and failure.pronunciation_readings else None):
             if other and proposal != corrected_pronunciation(turn["russian"], source, other.pronunciation_readings):

@@ -1954,8 +1954,8 @@ class Job:
                             pass
                     if label_reading.get("origin") == "source_frame":
                         pronunciation_text = label_reading["tts_text"]
-                    primary = fish.model
                     if tts_model:
+                        primary = fish.model
                         fish.model = fish.recovery_model = tts_model
                     try:
                         return editor.dub_turn(*args, **kwargs, **({"cache_only": True} if cache_only else {}),
@@ -2033,7 +2033,9 @@ class Job:
                                 cache_only=bool(data.get("reuse_translations_only")),
                                 allow_new_repair=not getattr(self, "defer_paid_dub_repairs", False),
                                 recheck=lambda: synthesize_turn(turn, cache_only=True, recheck_audio=True),
-                                fallback_models=editor.FISH_RECOVERY_MODELS)
+                                fallback_models=editor.FISH_RECOVERY_MODELS,
+                                provider_recheck=lambda: synthesize_turn(
+                                    turn, cache_only=True, verification_mode="provider_asr"))
                         else:
                             path, spoken, captions = synthesize_turn(turn)
                     except editor.DubVerificationError as error:

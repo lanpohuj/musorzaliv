@@ -1312,7 +1312,7 @@ class FishVoices:
             voices.append({"id": voice_id, "title": data.get("title") or voice_id, "sample": sample})
         return {"voices": voices, "more": page * 15 < response.total}
 
-    def transcribe_window(self, video, start, end, language, path, provenance):
+    def transcribe_window(self, video, start, end, language, path, provenance, *, operation="source_asr"):
         """Cache segment-level evidence and keep a reservation if a response is lost."""
         import httpx
         from fishaudio.core.request_options import RequestOptions
@@ -1333,7 +1333,7 @@ class FishVoices:
         # Reserve the post-promotion rate to cover either pricing period.
         amount = (end - start) * .16 / 3600
         reservation = budget.reserve("Fish Audio", amount, model=FISH_ASR_MODEL,
-                                     operation="source_asr", reason="recovery")
+                                     operation=operation, reason="recovery")
         try:
             with pending.open("x", encoding="utf-8") as marker:
                 json.dump(dict(reservation=reservation, provenance=provenance), marker)
@@ -1652,6 +1652,30 @@ def verified_dub_words(target, turn, duration, speech, build_captions, *, verifi
     return checked
 
 
+def local_dub_corroboration(turn, error):
+    from .dub_recovery import equivalent_reading, verified_entity_reading
+
+    if error.alignment or error.silent or (error.acoustic_evidence or {}).get("critical_mismatch"):
+        return False
+    evidence = error.acoustic_evidence or {}
+    readings = [*error.readings, evidence.get("independent_reading") or ""]
+    source = turn.get("verified_english") or turn.get("english", "")
+    if phonetic := turn.get("phonetic_repair"):
+        return any(verified_entity_reading(turn["russian"], phonetic["tts_text"], text,
+                                         phonetic.get("canonical_text"), phonetic.get("audible_forms", ()),
+                                         phonetic.get("entity_forms", ())) for text in readings)
+    return any(equivalent_reading(turn["russian"], text, source) for text in readings)
+
+
+def cloud_dub_anchors(turn, duration, error, segments, build_captions):
+    if not local_dub_corroboration(turn, error):
+        raise error
+    words = [dict(word=segment["text"], start=segment["start"], end=segment["end"])
+             for segment in segments if tokens(segment["text"]) and not segment["text"].strip().startswith("[")]
+    heard = _audio_only_anchors([{"words": words}])
+    return heard, captions_for_turn(turn, heard, duration, build=build_captions)
+
+
 def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: EditingModel,
              speech: LocalSpeech, *, available_end: float | None = None, build_captions=True,
              raw_root: Path | None = None, russian_pronunciation: bool = False,
@@ -1858,9 +1882,26 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
         if recheck_audio:
             ffmpeg("-i", str(tmp), "-af", "highpass=f=85,lowpass=f=7600,acompressor=threshold=0.18:ratio=2",
                    "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(verification_audio))
-        heard, cues, alternate_asr = verified_dub_words(
-            verification_audio if recheck_audio else tmp, result, actual, speech, build_captions,
-            **({"verification_mode": verification_mode} if verification_mode else {}))
+        try:
+            heard, cues, alternate_asr = verified_dub_words(
+                verification_audio if recheck_audio else tmp, result, actual, speech, build_captions,
+                **({"verification_mode": verification_mode} if verification_mode != "provider_asr"
+                   and verification_mode else {}))
+        except DubVerificationError as error:
+            if (verification_mode != "provider_asr" or not os.environ.get("FISH_API_KEY")
+                    or not local_dub_corroboration(result, error)):
+                raise
+            provenance = [FISH_ASR_MODEL, source_hash(tmp), "ru", actual, "dub_timed_audio_v1"]
+            evidence_file = raw_root / f"dub-asr-{stable_id(provenance)}.json"
+            try:
+                cloud = fish.transcribe_window(tmp, 0., actual, "ru", evidence_file, provenance, operation="dub_asr")
+                heard, cues = cloud_dub_anchors(result, actual, error, cloud["segments"], build_captions)
+            except EditError:
+                # The local failure contains the original acoustic measurements.
+                raise error from None
+            alternate_asr = dict(provider="Fish Audio", model=FISH_ASR_MODEL, fingerprint=provenance[1])
+            result["tts_recovery_evidence"] = dict(cloud_cache=evidence_file.name, local_readings=error.readings,
+                                                   acoustic_evidence=error.acoustic_evidence)
         if recheck_audio:
             result["audio_recheck"] = "band_limited_v1"
         if alternate_asr:
