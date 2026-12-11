@@ -2230,15 +2230,26 @@ class Job:
                                     continue
                                 journal["sentence_split"] = split_id
                                 record("REPAIR", strategy="sentence_split", revision=split_id)
-                                try:
-                                    path, spoken, captions = synthesize_turn(
-                                        turn, pronunciation_text=split_text, delivery_parts=split_parts)
-                                except editor.DubVerificationError as split_error:
-                                    record("VERIFY", result="blocked", strategy="sentence_split",
-                                           reason=str(split_error), acoustic_evidence=split_error.acoustic_evidence)
-                                    continue
-                                kept_audio = True
-                                break
+                                # A new delivery plan gets one reserve model. The sentence parts,
+                                # voice and text remain identical across these two attempts.
+                                for reserve_model in (None, editor.FISH_RECOVERY_MODELS[0]):
+                                    if reserve_model:
+                                        record("REPAIR", strategy="sentence_split_reserve", model=reserve_model,
+                                               revision=split_id)
+                                    try:
+                                        path, spoken, captions = synthesize_turn(
+                                            turn, pronunciation_text=split_text, delivery_parts=split_parts,
+                                            tts_model=reserve_model)
+                                    except editor.DubVerificationError as split_error:
+                                        record("VERIFY", result="blocked", strategy="sentence_split",
+                                               model=reserve_model, reason=str(split_error),
+                                               acoustic_evidence=split_error.acoustic_evidence)
+                                    else:
+                                        kept_audio = True
+                                        break
+                                if kept_audio:
+                                    break
+                                continue
                             if isinstance(candidate, dict) and candidate.get("local_action"):
                                 action = candidate["local_action"]
                                 record("RECHECK", action=action, reason=candidate["explanation"])
