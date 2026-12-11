@@ -83,6 +83,34 @@ class StrictRiverTests(TestCase):
                 self.assertEqual([row["event"] for row in audit], ["dispatch", "model_mismatch"])
                 self.assertEqual(audit[-1]["returned_model"], LEGACY)
 
+    def test_scan_starts_without_thinking_and_adapts_after_truncation(self):
+        from types import SimpleNamespace
+
+        calls = []
+
+        def reply(request):
+            body = json.loads(request.content)
+            calls.append(body)
+            first = len(calls) == 1
+            return httpx.Response(200, json={
+                "model": MODEL,
+                "choices": [{"finish_reason": "length" if first else "stop",
+                             "message": {"content": '{"events":[],"camera":null}'}}],
+            })
+
+        with (patch.dict(os.environ, RIVER_API_KEY="fixture", TWITCH_RIVER_MODEL=MODEL),
+              patch.object(river, "probe", return_value=SimpleNamespace(width=1920, height=1080, audio=False)),
+              patch.object(river, "timestamped_frames", return_value=[])):
+            model = river.RiverEditor()
+            model.close()
+            with httpx.Client(base_url=river.RIVER_URL, transport=httpx.MockTransport(reply)) as client:
+                model.client = client
+                result, _ = model.query("Find plausible episodes.", editor.Scan, Path("fixture.mp4"))
+        self.assertEqual(result.events, [])
+        self.assertEqual([call["model"] for call in calls], [MODEL, MODEL])
+        self.assertEqual([call["reasoning_effort"] for call in calls], ["none", "none"])
+        self.assertGreater(calls[1]["max_completion_tokens"], calls[0]["max_completion_tokens"])
+
     def test_cached_tokens_are_charged_at_cached_rate(self):
         self.assertAlmostEqual(river.river_cost({"input_tokens": 1000, "cached_tokens": 750,
                                                 "output_tokens": 100}), 0.0000798)

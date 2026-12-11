@@ -315,7 +315,7 @@ class RiverEditor(EditingModel):
                 "name": schema.__name__, "strict": True, "schema": strict_schema(schema),
             }},
         }
-        payload["reasoning_effort"] = "low" if video else "none"
+        payload["reasoning_effort"] = "low" if video and schema.__name__ != "Scan" else "none"
 
         kind = "TEXT" if video is None else "SCAN" if schema.__name__ == "Scan" and fps == SCAN_FPS else "REVIEW"
         timeout = httpx.Timeout(
@@ -402,6 +402,8 @@ class RiverEditor(EditingModel):
                 request_id = river_request_id(response)
                 detail = f" Идентификатор River: {request_id}." if request_id else ""
                 raise RiverAnalysisStop("River вернул другую модель. Платные запросы приостановлены." + detail)
+            truncated = False
+            tokens = {}
             try:
                 data = response.json()
                 tokens = _usage(data)
@@ -410,13 +412,20 @@ class RiverEditor(EditingModel):
                 if tokens.get("cached_tokens"):
                     usage["cached"] = usage.get("cached", 0) + tokens["cached_tokens"]
                 choice = data["choices"][0]
-                if choice.get("finish_reason") == "length":
+                truncated = choice.get("finish_reason") == "length"
+                if truncated:
                     raise ValueError("truncated")
                 return schema.model_validate_json(choice["message"]["content"]), usage
             except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError, ValidationError):
-                record_remote("ai_response", "invalid_schema", generation=attempt+1, will_retry=attempt==0)
+                at_output_limit = truncated or tokens.get("output_tokens", 0) >= payload["max_completion_tokens"]
+                record_remote("ai_response", "invalid_schema", generation=attempt+1, will_retry=attempt==0,
+                              truncated=at_output_limit, max_completion_tokens=payload["max_completion_tokens"])
                 if attempt == 0:
-                    content[0]["text"] += "\nReturn the complete JSON object, with no prose outside it."
+                    content[0]["text"] += "\nReturn complete JSON. Keep each evidence field concise."
+                    if at_output_limit and payload["reasoning_effort"] != "none":
+                        payload["reasoning_effort"] = "none"
+                    elif at_output_limit:
+                        payload["max_completion_tokens"] = payload["max_completion_tokens"] * 3 // 2
                     continue
                 request_id = river_request_id(response)
                 detail = f" Идентификатор River: {request_id}." if request_id else ""

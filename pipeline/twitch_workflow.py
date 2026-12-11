@@ -1581,7 +1581,8 @@ class Job:
             exclude.update(text.casefold() for text in old.get("variants",[]))
         trace = SelectionTrace(self.folder, source_hash(self.source), state["source_info"]["duration"], "editorial-title")
         for attempt in range(2):
-            prompt = TITLE_PROMPT + "\nДай три коротких заголовка по сохранённым данным. Не выдумывай кадры. "
+            prompt = TITLE_PROMPT + ("\nДай три коротких заголовка по сохранённым данным. "
+                                     "Сравни смысл с exclude и предложи другой хук для подборки. Не выдумывай кадры. ")
             if attempt:
                 prompt += "Предыдущий ответ не прошёл проверку. Используй три разные конкретные детали. "
             prompt += json.dumps(dict(context, exclude=sorted(exclude)), ensure_ascii=False)
