@@ -1,0 +1,136 @@
+"""Persistent recovery records for the native Studio worker."""
+
+from .twitch_editor import stable_id
+
+
+STRATEGIES = {
+    "source_speech": "corroborate_timed_source_evidence",
+    "translation": "audit_existing_translation_with_context",
+    "dub": "verify_semantic_parts_and_cached_dub",
+    "render": "retry_local_render_from_verified_inputs",
+}
+
+
+def reconcile(state, issues, ready, *, now):
+    """Keep completed evidence and schedule only distinct, unfinished recovery work."""
+    records = dict(state.get("production_operations") or {})
+    selected = {clip["id"]: clip for clip in state["clips"] if clip["selected"]}
+    active = set(state.get("recovery_operations") or ())
+    if state.get("recovery_operation"):
+        active.add(state["recovery_operation"])
+    tracked = {issue["id"]: issue for issue in issues if issue["id"] in selected}
+    scope = state.get("prepare_focus_ids")
+    current = set(selected) if scope is None else set(scope)
+    for key, row in records.items():
+        if row["clip_id"] in ready:
+            records[key] = dict(row, status="complete", next_action=None, next_retry_at=None, terminal_reason=None)
+        elif row["clip_id"] not in selected:
+            records[key] = dict(row, status="cancelled", next_action=None, next_retry_at=None,
+                                terminal_reason="clip_deselected")
+        elif row["clip_id"] in current:
+            records[key] = dict(row, status="superseded", next_action=None, next_retry_at=None,
+                                terminal_reason="stage_or_evidence_changed")
+    for clip_id, issue in tracked.items():
+        if clip_id in ready or clip_id not in current:
+            continue
+        clip = selected[clip_id]
+        source = (clip.get("asr_review") or {}).get("intervals", [])
+        dub = clip.get("tts_issues") or []
+        if source:
+            stage, segments = "source_speech", source
+        elif dub:
+            stage, segments = "dub", dub
+        elif state.get("dubbing") and not clip.get("scripted"):
+            stage, segments = "translation", [None]
+        else:
+            stage, segments = "render", [None]
+        strategy = STRATEGIES[stage]
+        dependencies = []
+        for segment in segments:
+            segment_identity = ([segment.get("source_start", segment.get("source_s")),
+                                 segment.get("source_end"), segment.get("semantic_ids")]
+                                if segment else None)
+            segment_id = stable_id(segment_identity) if segment_identity else None
+            identity = stable_id([state.get("editorial_source") or clip.get("source_sha256"),
+                                  clip["start"], clip["end"], stage, segment_id,
+                                  segment.get("expected") if segment else None,
+                                  state.get("voices") if stage == "dub" else None])
+            key = stable_id([clip_id, stage, identity])
+            dependencies.append(key)
+            attempts = records.get(key, {}).get("attempts", [])
+            if key in active and not attempts:
+                attempts = [dict(strategy=strategy, result="unresolved", completed_at=now)]
+            exhausted = bool(attempts)
+            records[key] = dict(operation_id=key, clip_id=clip_id, segment_id=segment_id, stage=stage,
+                                input_identity=identity, artifact_identity=None,
+                                status="blocked" if exhausted else "queued", severity="requires_verification",
+                                error_code=(segment or {}).get("reason") or stage,
+                                attempts=attempts, attempted_strategies=[strategy] if exhausted else [],
+                                remaining_strategies=[] if exhausted else [strategy],
+                                next_action=None if exhausted else strategy,
+                                next_retry_at=None if exhausted else now,
+                                provider=None, model=None, estimated_cost=None, actual_or_reserved_cost=None,
+                                dependencies=[], evidence=dict(reason=issue["reason"], segment=segment_identity),
+                                terminal_reason="strategy_exhausted_without_verified_result" if exhausted else None)
+        stages = ("translation", "dub", "render", "publish")
+        first = stages.index(stage)+1 if stage in stages else 0
+        for dependent in stages[first:]:
+            key = stable_id([clip_id, "dependency", dependent])
+            records[key] = dict(operation_id=key, clip_id=clip_id, segment_id=None, stage=dependent,
+                                status="waiting_dependency", dependencies=dependencies,
+                                next_action=None, next_retry_at=None, terminal_reason=None)
+            dependencies = [key]
+    return records
+
+
+def next_due(records, now):
+    return next((row for row in records.values()
+                 if row["status"] == "queued" and row["next_retry_at"] <= now), None)
+
+
+def save_previews(worker, state, issues):
+    """Save technically checked reference versions outside the final export folder."""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from . import twitch_media as media
+    from .speech_integrity import source_hash, write_json
+    from .studio_appearance import effective
+    from .twitch_editor import read_json
+
+    if not state.get("dubbing") or not (state.get("source_info") or {}).get("audio"):
+        return
+    root = worker.output / "preliminary"
+    selected = {clip["id"]: clip for clip in state["clips"] if clip["selected"]}
+    candidates = [selected[issue["id"]] for issue in issues if issue["id"] in selected]
+    if not candidates:
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    registry_path = root / "manifest.json"
+    registry = read_json(registry_path) or {}
+    fingerprint = source_hash(worker.source)
+    for clip in candidates:
+        appearance = effective(state, clip)
+        appearance["title"]["timing"] = "full"
+        key = stable_id([fingerprint, clip["id"], clip["start"], clip["end"], appearance, "source-audio-draft-v1"])
+        name = f"{clip['id']}-{key}-preliminary.mp4"
+        target = root / name
+        if target.is_file() and registry.get(clip["id"], {}).get("sha256") == source_hash(target):
+            continue
+        try:
+            with TemporaryDirectory(prefix="render-", dir=root) as temporary:
+                work = Path(temporary)
+                output = work / name
+                overlay_qa = {}
+                duration = media.render(worker.source, clip, True, work, output, appearance=appearance,
+                                        title="ЧЕРНОВИК · ОРИГИНАЛЬНЫЙ ЗВУК", overlay_qa=overlay_qa)
+                media.verify_export(output, (1080, 1920), duration)
+                checksum = source_hash(output)
+                output.replace(target)
+        except (media.EditError, OSError) as error:
+            registry[clip["id"]] = dict(status="render_failed", reason=str(error))
+        else:
+            registry[clip["id"]] = dict(status="preliminary", file=name, audio="source",
+                                       source_start=clip["start"], source_end=clip["end"], duration=duration,
+                                       technical_qa="passed", overlay_qa=overlay_qa, sha256=checksum)
+        write_json(registry_path, registry)

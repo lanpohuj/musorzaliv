@@ -263,6 +263,7 @@ function apply(job, keepDraft = false, fromPoll = false) {
     : job.auto_stage === "finished" ? (job.auto_issues?.length ? "Часть клипов требует исправления" : "Готово")
     : null;
   $("phase").textContent = (scheduledRetry ? "Ожидаем автоматического продолжения" :
+    job.production_status === "recovery_queued" ? "Восстановление продолжится автоматически" :
     job.production_status === "partial_result" ? "Часть клипов готова" :
     job.production_status === "waiting_for_resources" ? "Достигнут бюджет проекта" : null)
     || ((job.automatic_mode || job.operation === "assemble") && automaticLabel) || (job.status === "analyzing" && job.analysis_mode === "stories"
@@ -350,10 +351,21 @@ function renderExports(job) {
   const rows = (job.exports || (job.files || []).map(file => ({file,title:file})))
     .slice().sort((a,b) => Number(Boolean(b.current))-Number(Boolean(a.current)) || (b.version || 1)-(a.version || 1));
   $("exports").hidden = !rows.length;
-  const signature = JSON.stringify([job.id,rows,active.has(job.status),
+  const drafts = job.preliminary_exports || [];
+  const signature = JSON.stringify([job.id,rows,drafts,active.has(job.status),
     job.clips.map(c => [c.id,c.selected,c.restyle_ready,c.appearance_current])]);
   if (state.exportsSignature === signature) return;
   state.exportsSignature = signature;
+  $("preliminary").hidden = !drafts.length;
+  $("preliminary-files").replaceChildren(...drafts.map(row => {
+    const details = element("details", {}, [element("summary", {textContent: row.title + " · оригинальный звук"})]);
+    details.addEventListener("toggle", () => {
+      if (details.open) details.append(element("video", {controls: true, preload: "metadata",
+        className: "portrait", src: "/api" + route("/preliminary/" + encodeURIComponent(row.file))}));
+      else details.querySelector("video")?.remove();
+    });
+    return element("li", {}, [details]);
+  }));
   pauseInlineExports();
   const grouped = new Map();
   for (const row of rows) {
@@ -691,7 +703,7 @@ function renderActions() {
   primary.replaceChildren();
   advanced.replaceChildren();
   const add = (label, name, style) => panel.append(button(label, () => action(name), style));
-  if (job.status === "paused" && job.provider_retry?.next_retry_at) {
+  if (job.status === "paused" && (job.provider_retry?.next_retry_at || job.production_status === "recovery_queued")) {
     add("Приостановить автоматический повтор", "pause");
     return;
   }

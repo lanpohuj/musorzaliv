@@ -515,9 +515,22 @@ def run(job):
             production_status = "partial_result" if files else "unresolved"
         else:
             production_status = "completed" if files else "no_candidates"
-        job.update(status="review" if incomplete else "done", production_status=production_status, provider_retry=None,
-                   auto_stage="finished", export_focus_ids=None, auto_retry_clip=None,
+        if state.get("studio_finalize") and state.get("source") and issues and job.source.is_file():
+            from . import production_operations
+            production_operations.save_previews(worker, state, issues)
+        queue_changes = {}
+        queued = None
+        if state.get("studio_finalize") and state.get("source") and job.source.is_file():
+            from . import production_operations
+            rows = production_operations.reconcile(state, issues, already_exported | exported.keys(), now=time())
+            queued = production_operations.next_due(rows, time())
+            queue_changes = dict(production_operations=rows, recovery_operations=[], recovery_strategy=None)
+        job.update(status="paused" if queued else "review" if incomplete else "done",
+                   production_status="recovery_queued" if queued else production_status, provider_retry=None,
+                   auto_stage="recovery" if queued else "blocked" if incomplete and queue_changes else "finished",
+                   export_focus_ids=None, auto_retry_clip=None,
                    auto_issues=issues, files=files, error=notice, progress=None, prepare_focus_ids=None,
+                   **queue_changes,
                    **({"studio_finalize":False, "repair_delivery":False, "reuse_translations_only":False,
                        "studio_finalized":True, "prepare_progress":None} if state.get("studio_finalize") else {}))
     except BudgetExceeded as error:

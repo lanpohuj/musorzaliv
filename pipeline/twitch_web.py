@@ -633,6 +633,13 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         job = manager.get(job_id)
         state = job.read()
         state["exports"] = export_rows(job, state)
+        verified = {row.get("clip_id") for row in state["exports"] if row.get("current")}
+        drafts = editor.read_json(job.output / "preliminary" / "manifest.json") or {}
+        state["preliminary_exports"] = [
+            dict(item, clip_id=clip["id"], title=clip["title"])
+            for clip in state["clips"] if clip["selected"] and clip["id"] not in verified
+            and (item := drafts.get(clip["id"], {})).get("status") == "preliminary"
+            and (job.output / "preliminary" / item["file"]).is_file()]
         state["files"] = [row["file"] for row in state["exports"]]
         if state.get("source") and job.source.is_file():
             current = {row.get("clip_id"): row.get("key") for row in state["exports"] if row.get("current")}
@@ -1726,6 +1733,16 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     def export_playback(job_id: str, name: str):
         return FileResponse(exported_file(manager.get(job_id), name), media_type="video/mp4",
                             headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/jobs/{job_id}/preliminary/{name}")
+    def preliminary_playback(job_id: str, name: str):
+        job = manager.get(job_id)
+        root = job.output / "preliminary"
+        rows = editor.read_json(root / "manifest.json") or {}
+        if (Path(name).name != name or not (root / name).is_file()
+                or not any(row.get("status") == "preliminary" and row.get("file") == name for row in rows.values())):
+            raise HTTPException(404)
+        return FileResponse(root / name, media_type="video/mp4", headers={"Cache-Control": "no-cache"})
 
     @app.post("/api/jobs/{job_id}/open", dependencies=write)
     def open_folder(job_id: str, file: str | None = None):

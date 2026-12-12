@@ -1127,7 +1127,8 @@ class Job:
                               and 0 < row["source_end"] - row["source_start"] <= 8.]
                 outcomes = []
                 cloud_windows = []
-                for issue in candidates[:12]:
+                recovery = self.read().get("recovery_strategy") == "corroborate_timed_source_evidence"
+                for issue in candidates if recovery else candidates[:12]:
                     lo, hi = issue["source_start"], issue["source_end"]
                     start, end = max(clip["start"], lo - 4.), min(clip["end"], hi + 4.)
                     primary = self._reviewed_speech(speech, folder, True, start, end, language, False,
@@ -1155,7 +1156,11 @@ class Job:
                         merged.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []), evidence]
                         transcript = merged
                 if cloud_windows and os.environ.get("FISH_API_KEY") and language in {"en", "ru"}:
-                    transcript = self._corroborate_cloud_speech(clip, transcript, fingerprint, language, cloud_windows)
+                    state = self.read()
+                    url = state.get("youtube_url") or state.get("source_url")
+                    captions = media.youtube_caption_words(url, self.folder, fingerprint) if recovery and url and language == "en" else []
+                    transcript = self._corroborate_cloud_speech(
+                        clip, transcript, fingerprint, language, cloud_windows, source_captions=captions)
                 if outcomes:
                     results = dict(source_sha256=fingerprint, clip_bounds=[clip["start"], clip["end"]],
                                    time_reference="source_video_s", intervals=outcomes)
@@ -1189,7 +1194,7 @@ class Job:
                 readings.append(text)
         return readings
 
-    def _corroborate_cloud_speech(self, clip, transcript, fingerprint, language, windows):
+    def _corroborate_cloud_speech(self, clip, transcript, fingerprint, language, windows, *, source_captions=()):
         from .automation import BudgetExceeded, FishUnavailable, active_budget
 
         if active_budget.get() is None or self.read().get("reuse_translations_only"):
@@ -1221,6 +1226,11 @@ class Job:
                     merged = asr_review.cross_checked_cloud_words(
                         transcript, primary, alternate, response["segments"], clip["start"], start, lo, hi)
                     method = "cloud_timed_phrase_confirmed_by_two_local_models"
+                if merged is None and source_captions:
+                    merged = asr_review.cross_checked_cloud_words(
+                        transcript, primary, alternate, response["segments"], clip["start"], start, lo, hi,
+                        source_captions=source_captions)
+                    method = "cloud_timed_phrase_confirmed_by_asr_and_source_captions"
                 if merged is None:
                     issue = next((item for item in transcript.review["intervals"]
                                   if (item["source_start"], item["source_end"]) == (lo, hi)), None)
@@ -1479,7 +1489,9 @@ class Job:
                 if clip.get("ad_at") is not None and clip["ad_at"] >= refined_end-start:
                     clip.update(ad_at=None, ad_enabled=False)
                 return self._script_clip(clip, model, speech, has_audio, translation_trace=translation_trace)
-        if transcript.review["intervals"] and not clip.get("speech_reviewed"):
+        incomplete_source = bool(transcript.review["intervals"] and not clip.get("speech_reviewed"))
+        if incomplete_source and not (transcript and translation_trace and not state.get("manual_mode")
+                                      and state.get("recovery_strategy") == "corroborate_timed_source_evidence"):
             clip.update(scripted=False, preview_key=None)
             raise asr_review.ReviewRequired("Проверьте отмеченные участки исходной речи перед переводом и дубляжом.")
         needs_manual_review = manual_trace is not None and not clip.get("translation_reviewed") and detected != "ru"
@@ -1497,7 +1509,13 @@ class Job:
         if callable(getattr(type(engine), "translation_stage", None)):
             clip.update(script_key=identity, asr=provenance, dub_original=False,
                         transcript_file=transcript_path.name, source_sha256=fingerprint)
-            self._translate_blocks(clip, identity, transcript, engine, translation_trace or manual_trace)
+            try:
+                self._translate_blocks(clip, identity, transcript, engine, translation_trace or manual_trace)
+            finally:
+                if incomplete_source:
+                    clip.update(scripted=False, preview_key=None)
+            if incomplete_source:
+                raise asr_review.ReviewRequired("Подтверждённые реплики переведены. Остались спорные участки исходной речи.")
             warnings = transcript_warnings(transcript, start, end, has_audio)
             clip["speech_warnings"] = [f"{w['source_start']:.2f} с · {w['message']}" for w in warnings]
             if manual_trace is not None:
@@ -2173,6 +2191,11 @@ class Job:
                                                source_fingerprint=editor.stable_id(repair_block["source_text"]),
                                                translation_fingerprint=editor.stable_id(repair_block["adapted_text"]))
                                 original_acoustics = error.acoustic_evidence or {}
+                                if (data.get("recovery_strategy") == "verify_semantic_parts_and_cached_dub"
+                                        and not compact and not error.alignment):
+                                    spoken_text = error.synthesis_text or turn["russian"]
+                                    if clauses := dub_recovery.semantic_delivery_parts(spoken_text):
+                                        yield dict(split_text=spoken_text, split_parts=clauses), False
                                 if not compact and len(original_acoustics.get("unsupported", [])) >= 2:
                                     spoken_text = error.synthesis_text or turn["russian"]
                                     parts = dub_recovery.sentence_delivery_parts(spoken_text)
@@ -2304,10 +2327,11 @@ class Job:
                                 split_text = candidate["split_text"]
                                 split_parts = candidate["split_parts"]
                                 split_id = editor.stable_id([split_text, split_parts, data["voices"][role], fish.model])
-                                prior_split = journal.get("sentence_split")
+                                split_key = "semantic_parts" if len(split_parts) > 2 else "sentence_split"
+                                prior_split = journal.get(split_key)
                                 if prior_split is not None and prior_split != split_id:
                                     continue
-                                journal["sentence_split"] = split_id
+                                journal[split_key] = split_id
                                 record("REPAIR", strategy="sentence_split", revision=split_id)
                                 # A new delivery plan gets one reserve model. The sentence parts,
                                 # voice and text remain identical across these two attempts.
@@ -2501,9 +2525,9 @@ class Job:
                                 block["timing_reason"] = str(error)
                                 block["tts_recognized"] = error.recognized
                                 block.update(dub_qa_version=dub_timing.QA_VERSION, dub_qa_automatic=auto)
-                        clip.update(translation_status=coverage.NEEDS_REVIEW, scripted=False, preview_key=None,
-                                    dub_status=error.timing_status)
+                        clip.update(preview_key=None, dub_status=error.timing_status)
                         if not data.get("studio_finalize"):
+                            clip.update(translation_status=coverage.NEEDS_REVIEW, scripted=False)
                             raise coverage.ReviewRequired(f"«{clip['title']}», {turn['start']:.2f} с. {error}") from error
                     if not trace and not data.get("studio_finalize"):
                         raise media.EditError(f"«{clip['title']}», реплика на {turn['start']:.2f} с. {error}") from error
@@ -3296,6 +3320,30 @@ class Jobs:
                 return
             for record in self.root.glob("*/job.json"):
                 state = editor.read_json(record) or {}
+                if state.get("status") == "paused" and state.get("production_status") == "recovery_queued":
+                    from . import production_operations
+                    records = state.get("production_operations") or {}
+                    queued = production_operations.next_due(records, now)
+                    if queued is None:
+                        continue
+                    job = self.get(state["id"])
+                    if job.pause_marker.exists() or job.id in self.uploading or job.id in self.analysis_jobs:
+                        continue
+                    clip_id = queued["clip_id"]
+                    running = [key for key, row in records.items()
+                               if row["clip_id"] == clip_id and row["stage"] == queued["stage"]
+                               and row["status"] == "queued"]
+                    for key in running:
+                        records[key].update(status="running", next_retry_at=None)
+                    action = "assemble"
+                    job.update(status=BUSY[action], operation=action, production_status="recovering",
+                               auto_stage="script", prepare_focus_ids=[clip_id], prepare_defer_export=False,
+                               studio_finalize=True, repair_delivery=True, reuse_translations_only=False,
+                               production_operations=records, recovery_operations=running,
+                               recovery_strategy=queued["next_action"], preview_focus=None, translation_focus=None,
+                               error=None, progress=dict(message="Продолжаю восстановление клипа", done=0, total=1))
+                    self.submit_job(job, action)
+                    continue
                 retry = state.get("provider_retry") or {}
                 due = retry.get("next_retry_at")
                 action = retry.get("operation")
@@ -3403,6 +3451,9 @@ class Jobs:
         with self.lock:
             state = job.read()
             retry = state.get("provider_retry") or {}
+            if state["status"] == "paused" and state.get("production_status") == "recovery_queued":
+                job.pause_marker.touch()
+                return job.update(production_status="paused", error=None)
             if state["status"] == "paused" and retry.get("next_retry_at") is not None:
                 return job.update(provider_retry=dict(retry, next_retry_at=None),
                                   production_status="paused", error=None)
@@ -3509,6 +3560,8 @@ class Jobs:
                                "river_retry_confirmation": None, "river_uncertain": pending}
                 else:
                     changes = {**(changes or {}), "river_retry_confirmation": river_confirmation, "river_uncertain": None}
+            if action in {"assemble", "prepare", "automatic"}:
+                job.pause_marker.unlink(missing_ok=True)
             retry = state.get("provider_retry") or {}
             retry = dict(retry, next_retry_at=None) if retry.get("operation") == action else None
             new_state = job.update(**(changes or {}), status=BUSY[action], operation=action,

@@ -307,7 +307,8 @@ def corroborate_cloud_segment(original, local, segments, clip_start, window_star
     return repaired if matches == 1 else None
 
 
-def cross_checked_cloud_words(original, primary, alternate, segments, clip_start, window_start, start, end):
+def cross_checked_cloud_words(original, primary, alternate, segments, clip_start, window_start, start, end,
+                              *, source_captions=()):
     """Materialize a phrase heard by both local models when only Fish could time it."""
     if primary is alternate:
         return None
@@ -318,7 +319,14 @@ def cross_checked_cloud_words(original, primary, alternate, segments, clip_start
                 for text in [*row.get("alternatives", []), row.get("alternative", "")]
                 if len(tokens(text)) >= 2}
 
-    agreed = readings(primary) & readings(alternate)
+    primary_readings, alternate_readings = readings(primary), readings(alternate)
+    agreed = primary_readings & alternate_readings
+    caption_words = [word for item in source_captions if start-.4 <= item["source_video_s"] <= end+.4
+                     for word in tokens(item["word"])]
+    if caption_words:
+        contiguous = f" {' '.join(caption_words)} "
+        agreed.update(reading for reading in primary_readings | alternate_readings
+                      if f" {' '.join(reading)} " in contiguous)
     if not agreed:
         return None
     pieces = [segment for segment in segments if len(tokens(segment["text"])) == 1
@@ -340,7 +348,8 @@ def cross_checked_cloud_words(original, primary, alternate, segments, clip_start
     if lo < 0 or any(row["start"] < hi and row["end"] > lo for row in original):
         return None
     line = dict(start=lo, end=hi, words=words, text=" ".join(word["word"].strip() for word in words),
-                timing_evidence="fish-word-segments-two-local-readings")
+                timing_evidence=("fish-word-segments-with-source-captions" if source_captions
+                                 else "fish-word-segments-two-local-readings"))
     issues = [row for row in original.review["intervals"]
               if (row["source_start"], row["source_end"]) != (start, end)]
     issues.extend(_issue(a, b, clip_start, "vad_without_asr") for a, b in

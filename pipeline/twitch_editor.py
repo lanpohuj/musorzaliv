@@ -1700,7 +1700,7 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
     if pronunciation_text:
         plan.append(PRONUNCIATION_REPAIR_VERSION)
     if delivery_parts:
-        if len(delivery_parts) != 2 or tokens(" ".join(delivery_parts)) != tokens(text):
+        if not 2 <= len(delivery_parts) <= 6 or tokens(" ".join(delivery_parts)) != tokens(text):
             raise EditError("Речевые блоки расходятся с утверждённым текстом.")
         plan.extend(["structured-delivery-v1", list(delivery_parts)])
     common = [DUB_VERSION, "natural-tempo-v1", fish.model, voice_id, turn, available_end,
@@ -1806,8 +1806,11 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
             # Preserve the leading and trailing sound of each verified phrase.
             joined = raw.with_suffix(".joined.wav")
             try:
-                ffmpeg("-i", str(parts[0]), "-i", str(parts[1]), "-filter_complex",
-                       "[0:a]apad=pad_dur=0.10[a];[a][1:a]concat=n=2:v=0:a=1[out]",
+                inputs = [arg for part in parts for arg in ("-i", str(part))]
+                pauses = [f"[{i}:a]apad=pad_dur=0.10[a{i}];" for i in range(len(parts)-1)]
+                channels = "".join(f"[a{i}]" for i in range(len(parts)-1)) + f"[{len(parts)-1}:a]"
+                ffmpeg(*inputs, "-filter_complex",
+                       f"{''.join(pauses)}{channels}concat=n={len(parts)}:v=0:a=1[out]",
                        "-map", "[out]", "-c:a", "pcm_s16le", str(joined))
                 joined.replace(raw)
             finally:

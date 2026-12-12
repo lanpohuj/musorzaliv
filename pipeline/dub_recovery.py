@@ -214,6 +214,14 @@ def sentence_delivery_parts(text):
     return left, right
 
 
+def semantic_delivery_parts(text):
+    """Split long delivery into complete clauses while preserving the audited words."""
+    parts = re.split(r"(?<=[.!?;])\s+|(?<=,)\s+(?=(?:но|однако|чтобы|поэтому)\b)", text, flags=re.I)
+    if not 2 <= len(parts) <= 6 or any(len(tokens(part)) < 3 for part in parts):
+        return None
+    return parts
+
+
 def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None, allow_new_repair=True,
                  fallback_models=(), provider_recheck=None, allow_paid_fallback=True):
     """Try the original and saved alternate before one distinct repair input."""
