@@ -46,6 +46,12 @@ def local_reader(configuration):
     return editor.LocalSpeech({"whisper": json.loads(configuration)})
 
 
+def reusable_reader(reader):
+    if isinstance(reader, editor.LocalSpeech):
+        return local_reader(json.dumps(reader._resolve_transcriber_cfg(), sort_keys=True))
+    return reader
+
+
 def zipformer_model():
     model = SEPARATION_ROOT / "sherpa-onnx-zipformer-small-en-2023-06-26"
     paths = tuple(model / name for name in ("tokens.txt", "encoder-epoch-99-avg-1.int8.onnx",
@@ -211,8 +217,7 @@ def audio_variant(source, folder, fingerprint, start, end, variant):
 def recognize(reader, folder, path, provenance, language):
     start, end = provenance["bounds"]
     fingerprint = provenance["source_sha256"]
-    if isinstance(reader, editor.LocalSpeech):
-        reader = local_reader(json.dumps(reader._resolve_transcriber_cfg(), sort_keys=True))
+    reader = reusable_reader(reader)
     model = reader.provenance(language, False)
     identity = asr_review.cache_identity(dict(model=model, audio_variant=provenance, local_window_retry=False),
                                          fingerprint, start, end)
@@ -244,6 +249,7 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
     if issue is None:
         return original, "not_applicable", {"bounds": [lo, hi], "reason": "interval_already_reconciled"}
     language = original.review.get("language")
+    primary, alternate = reusable_reader(primary), reusable_reader(alternate)
     if not alternate or primary.provenance(language, False)["model"] == alternate.provenance(language, False)["model"]:
         return original, "waiting_resource", {"bounds": [lo, hi], "reason": "independent_local_asr_unavailable"}
     start, end = max(clip["start"], lo-3.25), min(clip["end"], hi+3.25)

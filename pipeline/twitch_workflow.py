@@ -1001,20 +1001,24 @@ class Job:
             temp.unlink(missing_ok=True)
 
     def _clip_speech(self, clip, speech, has_audio):
+        from . import production_operations
+
         folder = self.folder / clip["id"]
         folder.mkdir(exist_ok=True)
         start, end = clip["start"], clip["end"]
+        state = self.read()
+        automatic = state.get("status") == "automating"
+        operation = production_operations.source_operation(state, clip["id"]) if automatic else None
+        if operation:
+            from .source_acoustics import reusable_reader
+
+            speech = reusable_reader(speech)
         provenance = speech.provenance(None, False) if has_audio else None
         fingerprint = source_hash(self.source)
         inputs = asr_review.cache_identity(provenance, fingerprint, start, end)
         identities = [editor.stable_id([editor.EDITOR_VERSION, inputs, model]) for model in artifact_analysis_models()]
         transcript = self._reviewed_speech(speech, folder, has_audio, start, end, None, False,
                                            fingerprint=fingerprint, provenance=provenance)
-        from . import production_operations
-
-        state = self.read()
-        automatic = state.get("status") == "automating"
-        operation = production_operations.source_operation(state, clip["id"]) if automatic else None
         speaker_map = None
         if automatic and has_audio and (transcript or transcript.review["intervals"]):
             from . import speaker_diarization
