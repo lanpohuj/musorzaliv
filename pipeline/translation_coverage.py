@@ -61,7 +61,7 @@ class AuditBatch(BaseModel):
 NUMBERED_HOOK = re.compile(r"^[1-9][0-9]?\.(?=\s|$)")
 
 
-def source_blocks(identity, transcript):
+def source_blocks(identity, transcript, *, previous_blocks=()):
     from .twitch_editor import stable_id
     blocks = []
     for index, row in enumerate(transcript):
@@ -85,9 +85,17 @@ def source_blocks(identity, transcript):
             else:
                 blocks.append(dict(source_text=text, source_start=start, source_end=end,
                                    source_speaker=speaker, source_rows=[index]))
+    def boundary_key(block):
+        return block["source_text"], block["source_start"], block["source_end"]
+
+    verified = {}
+    for block in previous_blocks:
+        if block["coverage_status"] in {"equivalent", "human_verified"}:
+            verified.setdefault(boundary_key(block), []).append(block["id"])
     for block in blocks:
-        block["id"] = stable_id([VERSION, identity, block["source_rows"], block["source_text"],
-                                 block["source_start"], block["source_end"]])
+        prior_ids = verified.get(boundary_key(block), [])
+        block["id"] = prior_ids[0] if len(prior_ids) == 1 else stable_id(
+            [VERSION, identity, block["source_rows"], block["source_text"], block["source_start"], block["source_end"]])
         block.update(start=block["source_start"], end=block["source_end"], speaker=block["source_speaker"] or "unknown")
     return blocks
 
@@ -788,7 +796,9 @@ def process(blocks, previous, call, *, before="", after="", narration_style=None
         saved = previous.get(block["id"])
         if saved:
             source_speaker = block["source_speaker"]
+            source_rows = block["source_rows"]
             block.update(saved)
+            block["source_rows"] = source_rows
             if source_speaker and not block.get("manual_text") and block["coverage_status"] != "human_verified":
                 block.update(source_speaker=source_speaker, speaker=source_speaker)
             issue = surface_issue(block) if block["adapted_text"] else None

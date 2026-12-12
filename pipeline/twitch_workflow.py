@@ -1458,9 +1458,11 @@ class Job:
                             and row.get("timing_status") in {"tts_review", "rechecking_audio"}
                             for row in clip.get("translation_blocks", [])))
 
-    def _translate_blocks(self, clip, identity, transcript, engine, trace):
+    def _translate_blocks(self, clip, identity, transcript, engine, trace, *, preserve_block_ids=False):
         from . import narration
-        blocks = coverage.source_blocks([clip["source_sha256"], clip["start"], clip["end"]], transcript)
+        previous = clip.get("translation_blocks", [])
+        blocks = coverage.source_blocks([clip["source_sha256"], clip["start"], clip["end"]], transcript,
+                                       previous_blocks=previous if preserve_block_ids else ())
         usage = {"input": 0, "output": 0}
         state = self.read()
         style = narration.Style.model_validate(state["dub_style"]) if state.get("dub_style") else None
@@ -1489,7 +1491,6 @@ class Job:
                 usage[key] += tokens.get(key, 0)
             return value
 
-        previous = clip.get("translation_blocks", [])
         if state.get("recovery_strategy") == "audit_existing_translation_with_context":
             previous = [dict(row) for row in previous]
             for row in previous:
@@ -1592,10 +1593,14 @@ class Job:
 
         engine = model() if callable(model) and not hasattr(model, "adapt") else model
         if callable(getattr(type(engine), "translation_stage", None)):
+            preserve_ids = (clip.get("source_sha256") == fingerprint
+                            and (recovering_source or clip.get("translation_input_bounds") == [start, end]))
             clip.update(script_key=identity, asr=provenance, dub_original=False,
-                        transcript_file=transcript_path.name, source_sha256=fingerprint)
+                        transcript_file=transcript_path.name, source_sha256=fingerprint,
+                        translation_input_bounds=[start, end])
             try:
-                self._translate_blocks(clip, identity, transcript, engine, translation_trace or manual_trace)
+                self._translate_blocks(clip, identity, transcript, engine, translation_trace or manual_trace,
+                                       preserve_block_ids=preserve_ids)
             finally:
                 if incomplete_source:
                     clip.update(scripted=False, preview_key=None)

@@ -563,3 +563,14 @@ class SpokenNumberCoverageTests(unittest.TestCase):
         self.assertEqual([block["id"] for block in reused], [newer[0]["id"]])
         self.assertEqual(reused[0]["source_start"], 1.02)
         self.assertEqual(reused[0]["adapted_text"], "На карте есть оружие.")
+
+    def test_recovered_row_does_not_rename_unchanged_verified_blocks(self):
+        a = dict(start=2., end=3., text="Do not fire.")
+        b = dict(start=4., end=5., text="Call the police.")
+        initial = tc.source_blocks("clip", [a, b])
+        for block in initial:
+            block["coverage_status"] = "equivalent"
+        recovered = tc.source_blocks("clip", [dict(start=.5, end=1., text="Yes."), a, b],
+                                     previous_blocks=initial)
+        self.assertEqual([x["id"] for x in recovered[1:]], [x["id"] for x in initial])
+        self.assertEqual([x["source_rows"] for x in recovered[1:]], [[1], [2]])
