@@ -2159,6 +2159,13 @@ class Job:
                                     source_labels=source_labels)
 
                             def plan():
+                                operation_rows = data.get("production_operations") or {}
+                                source_s = round(clip["start"] + turn["start"], 3)
+                                strategy_for_turn = next((operation_rows[key].get("next_action")
+                                    for key in data.get("recovery_operations") or ()
+                                    if key in operation_rows and operation_rows[key]["clip_id"] == clip["id"]
+                                    and (operation_rows[key].get("evidence", {}).get("segment") or [None])[0] == source_s),
+                                    None)
                                 versions = journal.setdefault("strategy_evidence", {})
                                 cached_candidates = {}
                                 for previous in versions.values():
@@ -2202,7 +2209,7 @@ class Job:
                                                source_fingerprint=editor.stable_id(repair_block["source_text"]),
                                                translation_fingerprint=editor.stable_id(repair_block["adapted_text"]))
                                 original_acoustics = error.acoustic_evidence or {}
-                                if data.get("recovery_strategy") == "split_identical_negative_predicate":
+                                if strategy_for_turn == "split_identical_negative_predicate":
                                     revised = dub_recovery.split_coordinated_negative(turn["russian"])
                                     clauses = dub_recovery.semantic_delivery_parts(revised) if revised else None
                                     if clauses:
@@ -2219,7 +2226,7 @@ class Job:
                                         else:
                                             if accepted:
                                                 yield dict(split_text=revised, split_parts=clauses, semantic_rewrite=True), False
-                                if data.get("recovery_strategy") == "attest_name_against_verified_wav":
+                                if strategy_for_turn == "attest_name_against_verified_wav":
                                     takes = []
                                     for row in recovery.values():
                                         take = dub_recovery.committed_take(row)
@@ -2242,13 +2249,13 @@ class Job:
                                         else:
                                             if accepted:
                                                 yield revised, False
-                                if (data.get("recovery_strategy") in {"verify_semantic_parts_and_cached_dub",
+                                if (strategy_for_turn in {"verify_semantic_parts_and_cached_dub",
                                                                       "audit_and_synthesize_atomic_claims"}
                                         and not compact and not error.alignment and not turn.get("phonetic_repair")):
                                     spoken_text = error.synthesis_text or turn["russian"]
                                     if clauses := dub_recovery.semantic_delivery_parts(spoken_text):
                                         yield dict(split_text=spoken_text, split_parts=clauses), False
-                                    if (data.get("recovery_strategy") == "audit_and_synthesize_atomic_claims"
+                                    if (strategy_for_turn == "audit_and_synthesize_atomic_claims"
                                             and original_acoustics.get("critical_mismatch")):
                                         try:
                                             revised = propose("atomic_claims", original_acoustics["critical_mismatch"])
@@ -3409,7 +3416,7 @@ class Jobs:
                     clip_id = queued["clip_id"]
                     running = [key for key, row in records.items()
                                if row["clip_id"] == clip_id and row["stage"] == queued["stage"]
-                               and row["status"] == "queued"]
+                               and row["status"] == "queued" and row["next_action"] == queued["next_action"]]
                     for key in running:
                         records[key].update(status="running", next_retry_at=None)
                     action = "assemble"
