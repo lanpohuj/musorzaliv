@@ -388,7 +388,8 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
     independent = alternate and primary.provenance(language, False)["model"] != alternate.provenance(language, False)["model"]
     if not independent and strategy not in {FUSION_STRATEGY, ALIGNMENT_STRATEGY}:
         return original, "waiting_resource", {"bounds": [lo, hi], "reason": "independent_local_asr_unavailable"}
-    start, end = max(clip["start"], lo-3.25), min(clip["end"], hi+3.25)
+    padding = 1.6 if strategy == ALIGNMENT_STRATEGY else 3.25
+    start, end = max(clip["start"], lo-padding), min(clip["end"], hi+padding)
     speakers = [span for span in (speaker_map or {}).get("spans", [])
                 if span["start"]+clip["start"] < hi and span["end"]+clip["start"] > lo]
     evidence = dict(bounds=[lo, hi], time_reference="source_video_s", context_bounds=[start, end],
