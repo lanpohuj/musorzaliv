@@ -54,7 +54,8 @@ def record_source_result(job, operation, strategy, result, evidence, *, now):
 
 def reconcile(state, issues, ready, *, now):
     """Keep completed evidence and schedule only distinct, unfinished recovery work."""
-    records = dict(state.get("production_operations") or {})
+    previous_records = state.get("production_operations") or {}
+    records = dict(previous_records)
     selected = {clip["id"]: clip for clip in state["clips"] if clip["selected"]}
     active = set(state.get("recovery_operations") or ())
     if state.get("recovery_operation"):
@@ -98,13 +99,13 @@ def reconcile(state, issues, ready, *, now):
                                   state.get("voices") if stage == "dub" else None])
             key = stable_id([clip_id, stage, identity])
             dependencies.append(key)
-            attempts = list(records.get(key, {}).get("attempts", []))
+            previous = previous_records.get(key, {})
+            attempts = list(previous.get("attempts", []))
             attempted = [item["strategy"] for item in attempts]
             active_strategy = state.get("recovery_strategy") or strategy
             if stage != "source_speech" and key in active and active_strategy not in attempted:
                 attempts.append(dict(strategy=active_strategy, result="unresolved", completed_at=now))
                 attempted.append(active_strategy)
-            previous = records.get(key, {})
             strategies = list(SOURCE_STRATEGIES) if stage == "source_speech" else [strategy]
             if stage == "dub" and segment and len((segment.get("expected") or "").split()) >= 20:
                 strategies.append("audit_and_synthesize_atomic_claims")

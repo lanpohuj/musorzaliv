@@ -26,6 +26,17 @@ class ProductionOperationsTests(unittest.TestCase):
         self.assertIsNone(production_operations.next_due(rows, 100))
         self.assertEqual(production_operations.next_scheduled(rows), rows["first"])
 
+        interval = dict(source_start=2., source_end=3., reason="vad_without_asr")
+        clip = dict(id="fixture", selected=True, start=1., end=8., asr_review=dict(intervals=[interval]))
+        state = dict(clips=[clip], dubbing=True)
+        issues = [dict(id="fixture", reason="ASR")]
+        state["production_operations"] = production_operations.reconcile(state, issues, set(), now=100)
+        due = production_operations.next_due(state["production_operations"], 100)
+        due["next_retry_at"] = 115
+        updated = production_operations.reconcile(state, issues, set(), now=102)
+        self.assertIsNone(production_operations.next_due(updated, 102))
+        self.assertEqual(production_operations.next_scheduled(updated)["next_retry_at"], 115)
+
     def test_processed_audio_variants_have_distinct_samples_and_cache_identity(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
