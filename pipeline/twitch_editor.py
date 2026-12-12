@@ -1224,6 +1224,11 @@ class LocalSpeech:
             self.detected_language = detected
         return segments
 
+    def review_audio(self, audio: Path, source_start: float, language: str | None):
+        with self._read_lock:
+            return asr_review.inspect(audio, source_start, language, False, self.read,
+                                      detected_language=lambda: self.detected_language)
+
     def from_video(self, video: Path, work: Path, has_audio: bool, vad_filter: bool = True, *,
                    start=0., end=None, language="en", assess=None) -> list[dict]:
         if not has_audio:

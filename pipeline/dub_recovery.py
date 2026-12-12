@@ -257,6 +257,28 @@ def shared_verified_name(source, text, verified_takes):
     return choices.pop() if len(choices) == 1 else None
 
 
+def source_bound_entity(source, translated, source_readings, caption, dub_readings):
+    """Ground one disputed display name in aligned source text and independent audio reads."""
+    quoted = re.findall(r"«([А-Яа-яЁё][А-Яа-яЁё -]{3,79})»", translated)
+    if len(quoted) != 1 or len(source_readings) < 2:
+        return None
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", source)
+    candidates = []
+    for i, name in enumerate(words):
+        if i < 2 or i + 2 >= len(words) or not re.fullmatch(r"[A-Z][A-Za-z'-]{3,}", name):
+            continue
+        anchor = tuple(tokens(" ".join(words[i-2:i+3])))
+        def contains(reading):
+            found = tokens(reading)
+            return any(tuple(found[k:k+len(anchor)]) == anchor for k in range(len(found)-len(anchor)+1))
+        if (contains(caption) and all(contains(reading) for reading in source_readings)
+                and any(name.casefold() in tokens(reading) for reading in dub_readings)):
+            candidates.append(dict(source_spelling=name, display_form=quoted[0], anchor=list(anchor),
+                                   source_readings=source_readings, caption=caption,
+                                   canonical_entity=None, evidence_kind="anchored_source_lexeme"))
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def split_coordinated_negative(text):
     """Repeat the same predicate for two objects of 'нельзя … ни …, ни …'."""
     pattern = re.compile(r"(?<!\w)(?P<predicate>нельзя [а-яё]+(?:ть|ти)) ни "

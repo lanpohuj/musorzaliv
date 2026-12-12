@@ -4,6 +4,28 @@ from pipeline import dub_recovery, production_operations
 
 
 class ProductionOperationsTests(unittest.TestCase):
+    def test_only_dispatched_source_interval_consumes_a_strategy(self):
+        first = dict(source_start=2., source_end=3., reason="vad_without_asr")
+        second = dict(source_start=4., source_end=5., reason="vad_without_asr")
+        clip = dict(id="fixture", selected=True, start=1., end=8., asr_review=dict(intervals=[first, second]))
+        state = dict(clips=[clip], dubbing=True)
+        issues = [dict(id="fixture", reason="ASR")]
+        rows = production_operations.reconcile(state, issues, set(), now=100)
+        operations = [row for row in rows.values() if row["stage"] == "source_speech"]
+        state.update(production_operations=rows, recovery_operations=[row["operation_id"] for row in operations],
+                     recovery_strategy=operations[0]["next_action"])
+        updated = production_operations.reconcile(state, issues, set(), now=101)
+        self.assertEqual([updated[row["operation_id"]]["attempts"] for row in operations], [[], []])
+
+    def test_future_source_operation_remains_scheduled(self):
+        rows = {
+            "later": dict(status="queued", next_retry_at=110),
+            "first": dict(status="queued", next_retry_at=105),
+            "blocked": dict(status="blocked", next_retry_at=None),
+        }
+        self.assertIsNone(production_operations.next_due(rows, 100))
+        self.assertEqual(production_operations.next_scheduled(rows), rows["first"])
+
     def test_distinct_recovery_is_queued_and_then_exhausted(self):
         clip = {"id": "fixture", "selected": True, "start": 1., "end": 8., "scripted": True,
                 "manual_error": "Акустическая проверка"}

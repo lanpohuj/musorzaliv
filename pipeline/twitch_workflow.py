@@ -1010,20 +1010,46 @@ class Job:
         identities = [editor.stable_id([editor.EDITOR_VERSION, inputs, model]) for model in artifact_analysis_models()]
         transcript = self._reviewed_speech(speech, folder, has_audio, start, end, None, False,
                                            fingerprint=fingerprint, provenance=provenance)
-        automatic = self.read().get("status") == "automating"
-        if automatic and has_audio and transcript.review["intervals"]:
-            repaired = self._retry_clip_speech(clip, speech, transcript, fingerprint)
-            if repaired is not transcript:
-                identities = [editor.stable_id([key, repaired]) for key in identities]
-                transcript = repaired
-        if automatic and has_audio and transcript and not transcript.review["intervals"]:
+        from . import production_operations
+
+        state = self.read()
+        automatic = state.get("status") == "automating"
+        operation = production_operations.source_operation(state, clip["id"]) if automatic else None
+        speaker_map = None
+        if automatic and has_audio and (transcript or transcript.review["intervals"]):
             from . import speaker_diarization
+
             try:
                 speaker_map = speaker_diarization.diarize(self.source, folder, start, end, fingerprint)
             except (media.EditError, RuntimeError, OSError) as error:
                 LOG.warning("speaker diarization unavailable for clip %s (%s)", clip["id"], type(error).__name__)
-                speaker_map = None
-            if speaker_map:
+        review = clip.get("asr_review") or {}
+        basename = transcript.cache_name
+        saved = clip.get("transcript_file", "")
+        persisted = None
+        if (automatic and clip.get("source_sha256") == fingerprint and review.get("bounds") == [start, end]
+                and review.get("cache_name") == basename and re.fullmatch(r"speech-[0-9a-f]{20}\.json", saved or "")
+                and review.get("automatic_retries")):
+            persisted = editor.read_json(folder / saved)
+        if isinstance(persisted, list):
+            transcript = asr_review.SpeechRows(persisted, review)
+            transcript.cache_name = basename
+            if clip.get("script_key"):
+                identities.insert(0, clip["script_key"])
+        if operation:
+            repaired = self._recover_source_window(clip, speech, transcript, fingerprint, speaker_map, operation)
+            clip["_source_recovery_changed"] = list(repaired) != list(transcript)
+        elif automatic and has_audio and transcript.review["intervals"] and not isinstance(persisted, list):
+            repaired = self._retry_clip_speech(clip, speech, transcript, fingerprint)
+        else:
+            repaired = transcript
+        if repaired is not transcript:
+            identities = [editor.stable_id([key, repaired]) for key in identities]
+            transcript = repaired
+        if speaker_map:
+            clip["speaker_map"] = dict(id=speaker_map["id"], time_reference="clip_relative_s",
+                                       spans=speaker_map["spans"])
+            if not operation and not isinstance(persisted, list):
                 assigned = speaker_diarization.assign_rows(transcript, speaker_map["spans"])
                 labeled = asr_review.SpeechRows(assigned, dict(transcript.review, speaker_map=speaker_map["id"]))
                 labeled.cache_name = transcript.cache_name
@@ -1040,6 +1066,36 @@ class Job:
         if editor.read_json(transcript_path) != transcript:
             editor.write_json(transcript_path, transcript)
         return identity, fingerprint, provenance, transcript_path, transcript, detected
+
+    def _recover_source_window(self, clip, speech, transcript, fingerprint, speakers, operation):
+        from . import production_operations, source_acoustics
+
+        strategy = operation["next_action"]
+        base = transcript.cache_name
+        key = editor.stable_id([source_acoustics.VERSION, operation["operation_id"], strategy,
+                                fingerprint, base, list(transcript), transcript.review["intervals"]])
+        marker = self.folder / clip["id"] / f"source-recovery-{key}.json"
+        payload = editor.read_json(marker)
+        if payload is None:
+            try:
+                repaired, result, evidence = source_acoustics.review_window(
+                    self, clip, transcript, operation, speech, self.source_verifier, fingerprint, speakers)
+            except (media.EditError, OSError, RuntimeError) as error:
+                repaired, result, evidence = transcript, "retryable_failure", {"error": str(error)}
+            if repaired is not transcript:
+                evidence = dict(evidence, method=strategy, result=result)
+                repaired.review["automatic_retries"] = [*transcript.review.get("automatic_retries", []), evidence]
+            payload = dict(rows=repaired, review=repaired.review, result=result, evidence=evidence,
+                           changed=repaired is not transcript)
+            if result not in {"retryable_failure", "waiting_resource", "waiting_provider"}:
+                editor.write_json(marker, payload)
+        production_operations.record_source_result(
+            self, operation, strategy, payload["result"], payload["evidence"], now=time())
+        if not payload["changed"]:
+            return transcript
+        repaired = asr_review.SpeechRows(payload["rows"], payload["review"])
+        repaired.cache_name = base
+        return repaired
 
     def _retry_clip_speech(self, clip, speech, transcript, fingerprint):
         """Retry a few unresolved source intervals and adopt only independently timed speech."""
@@ -1499,8 +1555,16 @@ class Job:
                     clip.update(ad_at=None, ad_enabled=False)
                 return self._script_clip(clip, model, speech, has_audio, translation_trace=translation_trace)
         incomplete_source = bool(transcript.review["intervals"] and not clip.get("speech_reviewed"))
+        from . import production_operations
+
+        recovering_source = production_operations.source_operation(state, clip["id"]) is not None
+        source_changed = clip.pop("_source_recovery_changed", False)
+        if (incomplete_source and recovering_source and not source_changed
+                and clip.get("source_sha256") == fingerprint and clip.get("transcript_file")):
+            raise asr_review.ReviewRequired("Подтверждённые реплики сохранены. Остались спорные участки исходной речи.")
         if incomplete_source and not (transcript and translation_trace and manual_trace is None
-                                      and state.get("recovery_strategy") == "corroborate_timed_source_evidence"):
+                                      and (recovering_source or state.get("recovery_strategy")
+                                           == "corroborate_timed_source_evidence")):
             clip.update(scripted=False, preview_key=None)
             raise asr_review.ReviewRequired("Проверьте отмеченные участки исходной речи перед переводом и дубляжом.")
         needs_manual_review = manual_trace is not None and not clip.get("translation_reviewed") and detected != "ru"
@@ -1574,6 +1638,7 @@ class Job:
 
     def script(self) -> None:
         from .automation import BudgetExceeded, ProviderBalanceExhausted
+        from .production_operations import source_operation
 
         data = self.read()
         clips = data["clips"]
@@ -1581,7 +1646,8 @@ class Job:
         selected = [clip for clip in clips if (clip["id"] == focus if focus else clip["selected"])]
         if data.get("prepare_focus_ids") is not None:
             selected = [clip for clip in selected if clip["id"] in data["prepare_focus_ids"]
-                        and (not clip.get("scripted") or clip.get("translation_status") == coverage.NEEDS_REVIEW
+                        and (source_operation(data, clip["id"]) is not None or not clip.get("scripted")
+                             or clip.get("translation_status") == coverage.NEEDS_REVIEW
                              or self._needs_source_identity_review(data, clip))]
         if not data.get("dubbing", True):
             raise media.EditError("Включите русский дубляж, чтобы подготовить перевод.")
@@ -2195,6 +2261,7 @@ class Job:
 
                                 evidence_source = verified_english or repair_block["source_text"]
                                 has_entity = bool(turn.get("phonetic_repair") or
+                                    "«" in turn["russian"] or
                                     re.search(r"\b[A-Za-z]{2,}", turn["russian"]) or
                                     re.search(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", evidence_source))
                                 if has_entity and not compact:
@@ -2209,6 +2276,34 @@ class Job:
                                                source_fingerprint=editor.stable_id(repair_block["source_text"]),
                                                translation_fingerprint=editor.stable_id(repair_block["adapted_text"]))
                                 original_acoustics = error.acoustic_evidence or {}
+                                if strategy_for_turn == "verify_source_bound_pronunciation" and not compact:
+                                    at = clip["start"] + turn["start"]
+                                    end_at = clip["start"] + turn["end"]
+                                    readings = self._source_identity_readings(clip, turn, repair_block, fingerprint)
+                                    captions = media.youtube_caption_words(data.get("youtube_url") or data.get("source_url"),
+                                                                          self.folder, fingerprint, cached_only=True)
+                                    caption = " ".join(item["word"] for item in captions
+                                                       if at-1.25 <= item["source_video_s"] <= end_at+1.25)
+                                    entity = dub_recovery.source_bound_entity(
+                                        evidence_source, turn["russian"], readings, caption, error.readings)
+                                    if entity:
+                                        journal["source_pronunciation_entity"] = entity
+                                        record("PLAN", strategy=strategy_for_turn, entity=entity)
+                                        guide = dict(entity=entity, word_readings=error.word_evidence,
+                                                     disputed_words=[original_acoustics["words"][index]
+                                                         for index in original_acoustics.get("unsupported", [])])
+                                        rejected.append(error.synthesis_text or turn["russian"])
+                                        try:
+                                            form = propose("phonetic_component", guide)
+                                        except RiverUncertain as pending:
+                                            self.update(river_uncertain=pending.pending)
+                                        except RiverUnavailable as unavailable:
+                                            self.defer_river_dependency(unavailable)
+                                        else:
+                                            if (isinstance(form, dict) and form.get("canonical_name", "").casefold()
+                                                    == entity["source_spelling"].casefold()
+                                                    and form.get("display_form") == entity["display_form"]):
+                                                yield dict(form, component_check=True), False
                                 if strategy_for_turn == "split_identical_negative_predicate":
                                     revised = dub_recovery.split_coordinated_negative(turn["russian"])
                                     clauses = dub_recovery.semantic_delivery_parts(revised) if revised else None
@@ -2500,8 +2595,12 @@ class Job:
                                 attempts = journal.setdefault("revisions", [])
                                 tts_text = phonetic["tts_text"] if phonetic else text
                                 revision = editor.stable_id([tts_text, data["voices"][role], fish.model])
-                                name_retry = (data.get("recovery_strategy") == "attest_name_against_verified_wav"
-                                              and not journal.get("verified_name_revision"))
+                                strategy = data.get("recovery_strategy")
+                                revision_field = ("source_bound_name_revision" if strategy == "verify_source_bound_pronunciation"
+                                                  else "verified_name_revision")
+                                name_retry = (strategy in {"attest_name_against_verified_wav",
+                                                           "verify_source_bound_pronunciation"}
+                                              and not journal.get(revision_field))
                                 if (revision in attempts or (not name_retry
                                         and len(attempts) + bool(journal.get("pronunciation_attempt")) >= 4 + component_check)):
                                     try:
@@ -2511,7 +2610,7 @@ class Job:
                                         continue
                                     break
                                 if name_retry:
-                                    journal["verified_name_revision"] = revision
+                                    journal[revision_field] = revision
                                 rejected.append(tts_text)
                                 attempts.append(revision)
                                 record("REPAIR", action="synthesize_revised_text", revision=revision)
@@ -2525,8 +2624,8 @@ class Job:
                                                or provider_error.provider == "Fish Audio"):
                                     attempts.remove(revision)
                                     rejected.remove(tts_text)
-                                    if journal.get("verified_name_revision") == revision:
-                                        journal.pop("verified_name_revision")
+                                    if journal.get(revision_field) == revision:
+                                        journal.pop(revision_field)
                                     record("WAIT", reason="synthesis_not_dispatched_or_refused", revision=revision)
                                 raise
                             except editor.DubVerificationError as revised_error:
@@ -3136,7 +3235,7 @@ class Job:
                     refreshed = True
                 if require_final_speech and not evidence.get("final_speech"):
                     evidence["final_speech"] = dub_timing.inspect_final_speech(output, work, prepared["timeline"],
-                                                                              prepared["duration"], self.local_speech)
+                        prepared["duration"], self.local_speech, measurements=evidence.get("measurements"))
                     refreshed = True
                 if refreshed:
                     editor.write_json(report, evidence)
@@ -3190,7 +3289,8 @@ class Job:
             visual_qa = media.verify_visual_export(target, prepared["duration"]) if focus is not None else None
             if visual_qa is not None and clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
                 visual_qa["held_lead_frames"] = clip["visual_lead_frames"]
-            final_speech = (dub_timing.inspect_final_speech(target, work, prepared["timeline"], prepared["duration"], self.local_speech)
+            final_speech = (dub_timing.inspect_final_speech(target, work, prepared["timeline"], prepared["duration"],
+                                                           self.local_speech, measurements=measurements)
                             if require_final_speech else None)
             editor.write_json(report, {"key": prepared["key"], "mp4_sha256": source_hash(output),
                                        "source_start": clip["start"], "source_end": clip["end"],
@@ -3416,7 +3516,10 @@ class Jobs:
                     clip_id = queued["clip_id"]
                     running = [key for key, row in records.items()
                                if row["clip_id"] == clip_id and row["stage"] == queued["stage"]
-                               and row["status"] == "queued" and row["next_action"] == queued["next_action"]]
+                               and row["status"] == "queued" and row["next_action"] == queued["next_action"]
+                               and row["next_retry_at"] <= now]
+                    if queued["stage"] == "source_speech":
+                        running = [queued["operation_id"]]
                     for key in running:
                         records[key].update(status="running", next_retry_at=None)
                     action = "assemble"

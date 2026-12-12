@@ -1,0 +1,252 @@
+"""Time-preserving audio variants for source speech review."""
+from dataclasses import dataclass
+from functools import lru_cache
+from importlib.metadata import version
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import wave
+
+import numpy as np
+
+from . import asr_review, twitch_editor as editor, twitch_media as media
+from .speech_integrity import source_hash
+
+
+@dataclass(frozen=True)
+class Variant:
+    name: str
+    graph: str
+    stereo: bool = False
+
+
+MIX = Variant("original_mix", "")
+VARIANTS = {
+    "corroborate_timed_source_evidence": (MIX,),
+    "check_stereo_channels": (
+        Variant("left", "pan=mono|c0=c0", True),
+        Variant("right", "pan=mono|c0=c1", True),
+        Variant("mid", "pan=mono|c0=0.5*c0+0.5*c1", True),
+        Variant("side", "pan=mono|c0=0.5*c0-0.5*c1", True),
+    ),
+    "denoise_speech_band": (Variant("speech_band", "highpass=f=120,lowpass=f=5200,afftdn=nr=10:nf=-42:tn=1"),),
+    "enhance_center_dialogue": (
+        Variant("center_dialogue", "dialoguenhance=original=0:enhance=2:voice=4,pan=mono|c0=FC", True),
+    ),
+    "separate_vocals_and_effects": (Variant("spleeter_vocals", "", True),),
+}
+VERSION = "source-acoustics-v1"
+SEPARATION_ROOT = Path(__file__).resolve().parents[1] / ".local-data" / "source-acoustics"
+
+
+def separation_models():
+    root = SEPARATION_ROOT / "sherpa-onnx-spleeter-2stems-fp16"
+    models = (root / "vocals.fp16.onnx", root / "accompaniment.fp16.onnx")
+    return models if all(path.is_file() for path in models) else None
+
+
+@lru_cache(maxsize=2)
+def separator(vocals, accompaniment, checksums):
+    from .speaker_diarization import local_runtime
+
+    sherpa = local_runtime()
+    if sherpa is None or not hasattr(sherpa, "OfflineSourceSeparation"):
+        raise media.EditError("Локальный Sherpa ONNX без поддержки разделения звука.")
+    config = sherpa.OfflineSourceSeparationConfig(
+        model=sherpa.OfflineSourceSeparationModelConfig(
+            spleeter=sherpa.OfflineSourceSeparationSpleeterModelConfig(vocals=str(vocals),
+                                                                        accompaniment=str(accompaniment)),
+            num_threads=2, provider="cpu"))
+    if not config.validate():
+        raise media.EditError("Модели локального разделения несовместимы с Sherpa ONNX.")
+    return sherpa.OfflineSourceSeparation(config)
+
+
+def separate_interval(source, start, end, target, models, checksums):
+    from scipy.signal import correlate, correlation_lags, resample_poly
+
+    with TemporaryDirectory(dir=target.parent, prefix="separation-") as directory:
+        original = Path(directory) / "stereo.wav"
+        media.ffmpeg("-ss", str(start), "-i", str(source), "-t", str(end-start),
+                     "-map", "0:a:0", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(original))
+        with wave.open(str(original), "rb") as audio:
+            pcm = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
+        samples = np.ascontiguousarray(pcm.reshape(-1, 2).T, dtype=np.float32) / 32768
+        result = separator(*models, checksums).process(sample_rate=44100, samples=samples)
+        if len(result.stems) != 2 or result.sample_rate != 44100:
+            raise media.EditError("Локальное разделение вернуло неожиданный формат дорожек.")
+        voice = np.asarray(result.stems[0].data)
+        remainder = np.asarray(result.stems[1].data)
+        if voice.shape != remainder.shape or voice.ndim != 2 or voice.shape[0] != 2:
+            raise media.EditError("Локальное разделение вернуло несовместимые дорожки.")
+        count = min(samples.shape[1], voice.shape[1])
+        if abs(samples.shape[1] - voice.shape[1]) > 4410:
+            raise media.EditError("Локальное разделение меняет длительность окна.")
+        reconstructed = (voice[:, :count] + remainder[:, :count]).mean(axis=0)[::8]
+        reference = samples[:, :count].mean(axis=0)[::8]
+        correlation = correlate(reconstructed, reference, method="fft")
+        lags = correlation_lags(len(reconstructed), len(reference))
+        close = abs(lags) <= 220
+        shift = int(lags[close][np.argmax(correlation[close])]) * 8
+        similarity = np.max(correlation[close]) / max(np.linalg.norm(reconstructed)*np.linalg.norm(reference), 1e-6)
+        if similarity < .6 or abs(shift) > 882:
+            raise media.EditError("Не удалось подтвердить временную шкалу дорожки после разделения.")
+        voice = voice.mean(axis=0)
+        if shift > 0:
+            voice = voice[shift:]
+        elif shift < 0:
+            voice = np.pad(voice, (-shift, 0))
+        count = samples.shape[1]
+        voice = np.pad(voice[:count], (0, max(0, count-len(voice))))
+        pcm = np.clip(resample_poly(voice, 160, 441)*32768, -32768, 32767).astype("<i2")
+        with wave.open(str(target), "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            stream.writeframes(pcm.tobytes())
+    return dict(raw_shift_samples=shift, reconstruction_similarity=round(float(similarity), 4))
+
+
+def audio_variant(source, folder, fingerprint, start, end, variant):
+    provenance = dict(version=VERSION, source_sha256=fingerprint, bounds=[start, end],
+                      time_reference="source_video_s", filter=variant.graph, variant=variant.name,
+                      sample_rate=media.ASR_SAMPLE_RATE, channels=1)
+    models = separation_models() if variant.name == "spleeter_vocals" else None
+    if models:
+        from .speaker_diarization import local_runtime
+
+        local_runtime()
+        provenance.update(separator="spleeter-2stem-fp16", runtime=version("sherpa-onnx"),
+                          model_hashes=[source_hash(path) for path in models], provider="cpu",
+                          input_sample_rate=44100)
+    target = folder / f"source-audio-{editor.stable_id(provenance)}.wav"
+    metadata = target.with_suffix(".json")
+    alignment = editor.read_json(metadata) if models else {}
+    if not target.is_file() or alignment is None:
+        with TemporaryDirectory(dir=folder, prefix="acoustic-") as directory:
+            temp = Path(directory) / "audio.wav"
+            filters = ["-af", variant.graph] if variant.graph else []
+            if models:
+                alignment = separate_interval(source, start, end, temp, models, tuple(provenance["model_hashes"]))
+            else:
+                media.ffmpeg("-ss", str(start), "-i", str(source), "-t", str(end-start), "-map", "0:a:0",
+                             *filters, "-ar", str(media.ASR_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(temp))
+            with wave.open(str(temp), "rb") as audio:
+                seconds = audio.getnframes() / audio.getframerate()
+            if abs(seconds - (end - start)) > .07:
+                raise media.EditError("Аудиовариант не сохраняет временную шкалу исходного окна.")
+            temp.replace(target)
+            if models:
+                editor.write_json(metadata, alignment)
+    if alignment:
+        provenance["alignment"] = alignment
+    provenance["audio_sha256"] = source_hash(target)
+    return target, provenance
+
+
+def recognize(reader, folder, path, provenance, language):
+    start, end = provenance["bounds"]
+    fingerprint = provenance["source_sha256"]
+    model = reader.provenance(language, False)
+    identity = asr_review.cache_identity(dict(model=model, audio_variant=provenance), fingerprint, start, end)
+    cache = folder / f"asr-review-{editor.stable_id(identity)}.json"
+    result = asr_review.cached(cache, start, end, lambda: reader.review_audio(path, start, language),
+                               language=language)
+    return result, cache.name, model
+
+
+def pcm_evidence(path, start, end):
+    with wave.open(str(path), "rb") as audio:
+        rate = audio.getframerate()
+        audio.setpos(max(0, round(start * rate)))
+        samples = np.frombuffer(audio.readframes(round((end - start) * rate)), dtype="<i2").astype(float)
+    if not samples.size:
+        return {"samples": 0}
+    peak = float(np.max(np.abs(samples)))
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    return dict(samples=len(samples), peak_dbfs=round(20*np.log10(max(peak, 1.)/32768), 2),
+                rms_dbfs=round(20*np.log10(max(rms, 1.)/32768), 2), exact_digital_silence=peak == 0.)
+
+
+def review_window(job, clip, original, operation, primary, alternate, fingerprint, speaker_map):
+    folder = job.folder / clip["id"]
+    strategy = operation["next_action"]
+    lo, hi = operation["evidence"]["segment"][:2]
+    issue = next((item for item in original.review["intervals"]
+                  if (item["source_start"], item["source_end"]) == (lo, hi)), None)
+    if issue is None:
+        return original, "not_applicable", {"bounds": [lo, hi], "reason": "interval_already_reconciled"}
+    language = original.review.get("language")
+    if not alternate or primary.provenance(language, False)["model"] == alternate.provenance(language, False)["model"]:
+        return original, "waiting_resource", {"bounds": [lo, hi], "reason": "independent_local_asr_unavailable"}
+    start, end = max(clip["start"], lo-3.25), min(clip["end"], hi+3.25)
+    speakers = [span for span in (speaker_map or {}).get("spans", [])
+                if span["start"]+clip["start"] < hi and span["end"]+clip["start"] > lo]
+    evidence = dict(bounds=[lo, hi], time_reference="source_video_s", context_bounds=[start, end],
+                    speaker_spans=speakers, speaker_time_reference="clip_relative_s",
+                    speaker_role="unknown", editorial_relevance="unknown", variants=[])
+    channels = int(media.run_media([media.executable("ffprobe"), "-v", "error", "-select_streams", "a:0",
+                                   "-show_entries", "stream=channels", "-of", "csv=p=0", str(job.source)]).strip())
+    variants = [item for item in VARIANTS[strategy] if not item.stereo or channels == 2]
+    if not variants:
+        return original, "not_applicable", dict(evidence, reason="source_has_no_stereo_track")
+    if strategy == "separate_vocals_and_effects" and separation_models() is None:
+        return original, "waiting_resource", dict(evidence, reason="local_source_separation_weights_unavailable")
+    state = job.read()
+    captions = media.youtube_caption_words(state.get("youtube_url") or state.get("source_url"),
+                                          job.folder, fingerprint, cached_only=True)
+    evidence["source_captions"] = [item for item in captions if lo-.25 <= item["source_video_s"] <= hi+.25]
+    old_review = editor.read_json(folder / "source-context-review.json") or {}
+    old_context = next((item for item in old_review.get("intervals", [])
+                        if item.get("bounds") == [lo, hi] and item.get("cloud_cache")), None)
+    proposals = []
+    for variant in variants:
+        path, provenance = audio_variant(job.source, folder, fingerprint, start, end, variant)
+        stats = pcm_evidence(path, lo-start, hi-start)
+        readings = [recognize(reader, folder, path, provenance, language) for reader in (primary, alternate)]
+        evidence["variants"].append(dict(audio=path.name, provenance=provenance, signal=stats,
+                                         asr=[dict(cache=cache, model=model) for _, cache, model in readings]))
+        a, b = (row[0] for row in readings)
+        if any(rows.review["status"] == "retryable_failure" for rows in (a, b)):
+            evidence["variants"][-1]["recognizer_failure"] = True
+            continue
+        repaired = asr_review.corroborated_context_words(original, a, b, clip["start"], start, lo, hi)
+        if repaired is None:
+            repaired = asr_review.corroborated_timed_subset(original, a, b, clip["start"], start, lo, hi)
+        if (repaired is None and old_context and old_review.get("source_sha256") == fingerprint):
+            cloud_cache = Path(old_context["cloud_cache"])
+            cloud = editor.read_json(folder / cloud_cache.name)
+            if cloud and cloud.get("segments"):
+                shift = old_context["context_bounds"][0] - start
+                segments = [dict(row, start=row["start"]+shift, end=row["end"]+shift)
+                            for row in cloud["segments"]]
+                evidence["cached_cloud_asr"] = cloud_cache.name
+                repaired = asr_review.cross_checked_cloud_words(original, a, b, segments, clip["start"],
+                                                                start, lo, hi, source_captions=captions)
+                if repaired is None and asr_review.corroborate_short_nonlexical_gap(
+                        a, b, dict(cloud, segments=segments), start, issue):
+                    proposals.append(_nonessential(original, issue, "corroborated_nonlexical_event"))
+        if repaired is not None:
+            remains = any(item["source_start"] < hi and item["source_end"] > lo
+                          for item in repaired.review["intervals"])
+            proposals.append((repaired, "partially_resolved" if remains else "verified"))
+        elif (variant == MIX and channels == 1 and stats.get("exact_digital_silence") and not evidence["source_captions"]
+              and not speakers and not any(item.get("alternatives") for rows in (a, b)
+                                           for item in rows.review.get("intervals", [])
+                                           if item["source_start"] < hi and item["source_end"] > lo)):
+            proposals.append(_nonessential(original, issue, "digital_silence"))
+    evidence["artifact_identity"] = editor.stable_id(evidence["variants"])
+    signatures = {tuple(row["text"].casefold() for row in result if row not in original)
+                  for result, _ in proposals}
+    if len(signatures) == 1:
+        result, verdict = min(proposals, key=lambda option: len(option[0].review["intervals"]))
+        return result, verdict, evidence
+    result = ("retryable_failure" if all(item.get("recognizer_failure") for item in evidence["variants"])
+              else "unresolved")
+    return original, result, evidence
+
+
+def _nonessential(original, issue, category):
+    pending = [row for row in original.review["intervals"] if row is not issue]
+    events = [*original.review.get("acoustic_events", []),
+              dict(bounds=[issue["source_start"], issue["source_end"]], category=category,
+                   status="nonessential_confirmed")]
+    return asr_review.SpeechRows(original, dict(original.review, intervals=pending, acoustic_events=events,
+                                              status="uncertain" if pending else "success")), "nonessential_confirmed"

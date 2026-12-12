@@ -9,6 +9,46 @@ STRATEGIES = {
     "dub": "verify_semantic_parts_and_cached_dub",
     "render": "retry_local_render_from_verified_inputs",
 }
+SOURCE_STRATEGIES = (
+    "corroborate_timed_source_evidence",
+    "check_stereo_channels",
+    "denoise_speech_band",
+    "enhance_center_dialogue",
+    "separate_vocals_and_effects",
+)
+
+
+def source_operation(state, clip_id):
+    records = state.get("production_operations") or {}
+    return next((records[key] for key in state.get("recovery_operations") or ()
+                 if key in records and records[key]["clip_id"] == clip_id
+                 and records[key]["stage"] == "source_speech"), None)
+
+
+def record_source_result(job, operation, strategy, result, evidence, *, now):
+    """Commit evidence only for the interval whose handler returned."""
+    state = job.read()
+    rows = state["production_operations"]
+    key = operation["operation_id"]
+    row = rows[key]
+    if key not in (state.get("recovery_operations") or ()) or strategy != row["next_action"]:
+        return
+    if any(item["strategy"] == strategy for item in row.get("attempts", [])):
+        return
+    attempt = dict(strategy=strategy, result=result, completed_at=now, evidence=evidence,
+                   executed=result not in {"waiting_resource", "waiting_provider", "not_applicable"})
+    if result in {"waiting_resource", "waiting_provider"}:
+        unavailable = {**row.get("unavailable_strategies", {}), strategy: attempt}
+        rows[key] = dict(row, unavailable_strategies=unavailable)
+    elif result == "retryable_failure" and row.get("retryable_failures", {}).get(strategy, 0) < 2:
+        failures = dict(row.get("retryable_failures", {}))
+        failures[strategy] = failures.get(strategy, 0) + 1
+        rows[key] = dict(row, retryable_failures=failures, last_failure=attempt,
+                         next_retry_at=now+15*failures[strategy])
+    else:
+        rows[key] = dict(row, attempts=[*row.get("attempts", []), attempt],
+                         artifact_identity=evidence.get("artifact_identity"))
+    job.update(production_operations=rows)
 
 
 def reconcile(state, issues, ready, *, now):
@@ -60,10 +100,11 @@ def reconcile(state, issues, ready, *, now):
             attempts = list(records.get(key, {}).get("attempts", []))
             attempted = [item["strategy"] for item in attempts]
             active_strategy = state.get("recovery_strategy") or strategy
-            if key in active and active_strategy not in attempted:
+            if stage != "source_speech" and key in active and active_strategy not in attempted:
                 attempts.append(dict(strategy=active_strategy, result="unresolved", completed_at=now))
                 attempted.append(active_strategy)
-            strategies = [strategy]
+            previous = records.get(key, {})
+            strategies = list(SOURCE_STRATEGIES) if stage == "source_speech" else [strategy]
             if stage == "dub" and segment and len((segment.get("expected") or "").split()) >= 20:
                 strategies.append("audit_and_synthesize_atomic_claims")
                 from .dub_recovery import split_coordinated_negative
@@ -71,19 +112,31 @@ def reconcile(state, issues, ready, *, now):
                     strategies.append("split_identical_negative_predicate")
             if stage == "dub" and segment and "«" in (segment.get("expected") or ""):
                 strategies.append("attest_name_against_verified_wav")
-            remaining = [name for name in strategies if name not in attempted]
+                strategies.append("verify_source_bound_pronunciation")
+            unavailable = previous.get("unavailable_strategies", {})
+            # An explicit resume can recheck capabilities without resetting performed attempts.
+            if stage == "source_speech" and not active:
+                unavailable = {}
+            remaining = [name for name in strategies if name not in attempted and name not in unavailable]
             exhausted = not remaining
             records[key] = dict(operation_id=key, clip_id=clip_id, segment_id=segment_id, stage=stage,
-                                input_identity=identity, artifact_identity=None,
-                                status="blocked" if exhausted else "queued", severity="requires_verification",
+                                input_identity=identity, artifact_identity=previous.get("artifact_identity"),
+                                status=("waiting_resource" if unavailable else "blocked") if exhausted else "queued",
+                                severity="requires_verification",
                                 error_code=(segment or {}).get("reason") or stage,
                                 attempts=attempts, attempted_strategies=attempted,
+                                unavailable_strategies=unavailable,
+                                retryable_failures=previous.get("retryable_failures", {}),
+                                last_failure=previous.get("last_failure"),
                                 remaining_strategies=remaining,
                                 next_action=remaining[0] if remaining else None,
-                                next_retry_at=None if exhausted else now,
+                                next_retry_at=None if exhausted else (
+                                    previous["next_retry_at"] if previous.get("next_action") == remaining[0]
+                                    and previous.get("next_retry_at") is not None else now),
                                 provider=None, model=None, estimated_cost=None, actual_or_reserved_cost=None,
                                 dependencies=[], evidence=dict(reason=issue["reason"], segment=segment_identity),
-                                terminal_reason="strategy_exhausted_without_verified_result" if exhausted else None)
+                                terminal_reason=("capability_unavailable" if unavailable
+                                                 else "strategy_exhausted_without_verified_result") if exhausted else None)
         stages = ("translation", "dub", "render", "publish")
         first = stages.index(stage)+1 if stage in stages else 0
         for dependent in stages[first:]:
@@ -96,8 +149,14 @@ def reconcile(state, issues, ready, *, now):
 
 
 def next_due(records, now):
-    return next((row for row in records.values()
-                 if row["status"] == "queued" and row["next_retry_at"] <= now), None)
+    queued = next_scheduled(records)
+    return queued if queued is not None and queued["next_retry_at"] <= now else None
+
+
+def next_scheduled(records):
+    return min((row for row in records.values()
+                if row["status"] == "queued" and row["next_retry_at"] is not None),
+               key=lambda row: row["next_retry_at"], default=None)
 
 
 def stopped_operations(state):

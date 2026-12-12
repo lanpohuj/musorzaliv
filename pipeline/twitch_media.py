@@ -203,7 +203,7 @@ def _youtube_command(url: str, output: Path, *, quality=YOUTUBE_QUALITY_DEFAULT)
     return [*command, "--", url]
 
 
-def youtube_caption_words(url, folder, fingerprint):
+def youtube_caption_words(url, folder, fingerprint, *, cached_only=False):
     """Cache only the original English automatic subtitles for the bound source."""
     from tempfile import TemporaryDirectory
     from .speech_integrity import write_json
@@ -222,6 +222,8 @@ def youtube_caption_words(url, folder, fingerprint):
         saved = None
     if isinstance(saved, dict) and saved.get("source_sha256") == fingerprint:
         return saved.get("words", [])
+    if cached_only:
+        return []
     try:
         with TemporaryDirectory(dir=folder, prefix="subtitles-") as directory:
             prefix = Path(directory) / "source"

@@ -277,6 +277,53 @@ def corroborated_context_words(original, primary, alternate, clip_start, window_
     return None
 
 
+def corroborated_timed_subset(original, primary, alternate, clip_start, window_start, start, end):
+    """Add a timed phrase agreed by distinct readers, keeping all unaccounted time."""
+    def hits(rows):
+        variants = []
+        for row in rows:
+            words = [w for w in row.get("words", []) if tokens(w["word"])
+                     and start-.04 <= w["start"]+window_start
+                     and w["end"]+window_start <= end+.04 and w["end"] > w["start"]]
+            if words:
+                variants.append(words)
+        return variants
+
+    candidates = []
+    for words in hits(alternate):
+        key = tokens(" ".join(w["word"] for w in words))
+        if len(key) < 2 or min(word.get("probability", 0.) for word in words) < .82:
+            continue
+        lo, hi = words[0]["start"]+window_start, words[-1]["end"]+window_start
+        if not all(any(a < word["end"]+window_start and b > word["start"]+window_start
+                       for a, b in alternate.review.get("vad_spans", [])) for word in words):
+            continue
+        matches = [other for other in hits(primary)
+                   if tokens(" ".join(w["word"] for w in other)) == key and len(other) == len(words)
+                   and all(abs(a["start"]-b["start"]) <= .24 and abs(a["end"]-b["end"]) <= .24
+                           and a.get("probability", 0.) >= .82 for a, b in zip(other, words))]
+        if len(matches) == 1 and start <= lo < hi <= end:
+            candidates.append((lo, hi, words))
+    if len(candidates) != 1:
+        return None
+    lo, hi, words = candidates[0]
+    if any(row["start"] < hi-clip_start and row["end"] > lo-clip_start for row in original):
+        return None
+    shift = window_start-clip_start
+    fitted = [dict(w, start=round(w["start"]+shift, 3), end=round(w["end"]+shift, 3)) for w in words]
+    line = dict(start=fitted[0]["start"], end=fitted[-1]["end"], words=fitted,
+                text=" ".join(w["word"].strip() for w in fitted),
+                timing_evidence="two_asr_timed_phrase")
+    pending = [row for row in original.review["intervals"]
+               if (row["source_start"], row["source_end"]) != (start, end)]
+    pending.extend(_issue(a-clip_start, b-clip_start, clip_start, "vad_without_asr")
+                   for a, b in ((start, lo), (hi, end)) if b-a > .08)
+    rows = sorted([*original, line], key=lambda row: row["start"])
+    spans = _coverage(rows)
+    return SpeechRows(rows, dict(original.review, status="uncertain" if pending else "success", intervals=pending,
+                                 confirmed_seconds=_duration(spans), confirmed_spans=_absolute(spans, clip_start)))
+
+
 def corroborate_cloud_segment(original, local, segments, clip_start, window_start, start, end):
     """Use segment-level cloud evidence to corroborate locally timed words."""
     repaired = merge_verified_retry(original, local, clip_start, start, end, retry_start=window_start)

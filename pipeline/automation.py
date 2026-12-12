@@ -523,7 +523,7 @@ def run(job):
         if state.get("studio_finalize") and state.get("source") and job.source.is_file():
             from . import production_operations
             rows = production_operations.reconcile(state, issues, already_exported | exported.keys(), now=time())
-            queued = production_operations.next_due(rows, time())
+            queued = production_operations.next_scheduled(rows)
             queue_changes = dict(production_operations=rows, recovery_operations=[], recovery_strategy=None)
         stopped = bool(queued and job.pause_marker.exists())
         job.update(status="paused" if queued else "review" if incomplete else "done",

@@ -285,13 +285,35 @@ def final_speech_windows(timeline):
             for i in sorted(selected) for t in (turns[i],)]
 
 
-def inspect_final_speech(mp4, work, timeline, duration, recognizer):
+def final_mix_verdict(expected, primary, alternate, measurements, *, equivalent=False):
+    from .dub_recovery import critical_tokens
+
+    facts = critical_tokens(expected)
+    readings = [critical_tokens(text) for text in (primary, alternate) if text]
+    if len(readings) == 2 and readings[0] == readings[1] and readings[0] != facts:
+        return "critical_conflict"
+    if equivalent:
+        return "equivalent"
+    if measurements and readings and facts in readings:
+        scores = measurements.get("correlations") or []
+        shifts = measurements.get("word_errors_s") or []
+        gains = measurements.get("gain_db") or []
+        ending = measurements.get("ending") or {}
+        if (scores and shifts and gains and min(scores) >= .85 and max(map(abs, shifts)) <= .04
+                and min(gains) >= -12. and ending.get("correlation", 0.) >= .85
+                and abs(ending.get("error_s", 1.)) <= .04 and ending.get("gain_db", -30.) >= -12.):
+            return "waveform_corroborated"
+    return "inconclusive"
+
+
+def inspect_final_speech(mp4, work, timeline, duration, recognizer, *, measurements=None):
     from tempfile import TemporaryDirectory
     from faster_whisper.audio import decode_audio
     from . import asr_review, twitch_editor as editor, twitch_media as media
     from .dub_recovery import equivalent_reading, verified_entity_reading
 
     evidence = []
+    measured_turns = {turn["output_start"]: turn for turn in measurements or []}
     repaired = {(t["output_slot_start"], t["output_audio_end"]): t for t in timeline if acoustic_entity_take(t)}
     with TemporaryDirectory(dir=work, prefix="final-speech-") as folder:
         path = Path(folder) / "sample.wav"
@@ -329,7 +351,23 @@ def inspect_final_speech(mp4, work, timeline, duration, recognizer):
                     editor.assemble_dub_verification.reset(mode)
                 matches = True
                 checks["acoustic_evidence"] = local["tts_recovery_evidence"]["acoustics"]
+            alternate_heard = ""
+            if not matches:
+                alternative_path = editor.dub_verifier_path() or editor.cached_dub_verifier()
+                if alternative_path:
+                    alternate = editor._dub_verifier(alternative_path)
+                    if alternate.provenance("ru", False)["model"] != recognizer.provenance("ru", False)["model"]:
+                        rows, _, _ = alternate.transcribe(str(path), vad_filter=False)
+                        alternate_heard = " ".join(row["text"] for row in rows)
+                        matches = (verified_entity_reading(
+                            sample["display_text"], sample["expected"], alternate_heard, sample["canonical_text"],
+                            sample["audible_forms"], sample["entity_forms"]) if "display_text" in sample
+                            else equivalent_reading(sample["expected"], alternate_heard, sample["source"]))
+            verdict = final_mix_verdict(sample["expected"], heard, alternate_heard,
+                                        measured_turns.get(sample["start"]), equivalent=matches)
+            if verdict == "critical_conflict":
+                raise media.EditError(f"Две проверки финального микса обнаружили расхождение числа или отрицания на {lo:.2f} с.")
             evidence.append(dict(**sample, heard=heard, vad_spans=[[round(lo+a, 3), round(lo+b, 3)] for a,b in activity],
-                                 status="equivalent" if matches else "inconclusive", **checks))
-    return {"version": 3, "time_reference": "output_s", "samples": evidence,
+                                 alternate_heard=alternate_heard, status=verdict, **checks))
+    return {"version": 4, "time_reference": "output_s", "samples": evidence,
             "asr": recognizer.provenance("ru", False) if evidence else None}

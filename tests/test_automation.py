@@ -420,7 +420,9 @@ class DiarizationTests(unittest.TestCase):
         spans = [dict(start=0., end=5., cluster=4), dict(start=6., end=8., cluster=11),
                  dict(start=9., end=10., cluster=4), dict(start=9., end=10., cluster=11)]
         assigned = assign_rows(rows, spans)
-        self.assertEqual([row["speaker"] for row in assigned], ["streamer", "guest", "unknown"])
+        self.assertEqual([row["speaker"] for row in assigned], ["unknown", "unknown", "unknown"])
+        self.assertEqual([row["speaker_cluster"] for row in assigned], [4, 11, None])
+        self.assertTrue(all(row["editorial_relevance"] == "unknown" for row in assigned))
         self.assertEqual([row["text"] for row in assigned], [row["text"] for row in rows])
         self.assertEqual(assigned[2]["speaker_evidence"], "ambiguous")
 
