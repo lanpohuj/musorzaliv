@@ -162,6 +162,28 @@ class DubRecoveryTests(unittest.TestCase):
 
 
 class StructuredRecoveryTests(unittest.TestCase):
+    def test_cache_only_timing_failure_recovers_full_text_from_a_verified_reserve_take(self):
+        from pipeline.dub_recovery import CachedTakeUnavailable, recover_take
+        from pipeline.dub_timing import TIMING_REVIEW
+
+        turn = {"russian": "Не выключайте двигатель."}
+        attempts = []
+
+        def synthesize(line, *, cache_only, alternate_take=False, tts_model=None):
+            self.assertTrue(cache_only)
+            self.assertEqual(line, turn)
+            attempts.append((alternate_take, tts_model))
+            if tts_model == "reserve":
+                return "verified full take"
+            if alternate_take:
+                raise CachedTakeUnavailable()
+            raise editor.DubVerificationError("overflow", timing_status=TIMING_REVIEW)
+
+        result = recover_take(turn, "", synthesize, {}, lambda **details: None,
+                              cache_only=True, fallback_models=("reserve",))
+        self.assertEqual(result, "verified full take")
+        self.assertEqual(attempts, [(False, None), (True, None), (False, "reserve")])
+
     def test_long_take_can_be_split_at_a_complete_sentence_without_changing_words(self):
         from pipeline.dub_recovery import sentence_delivery_parts
 

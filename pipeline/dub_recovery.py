@@ -368,14 +368,15 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
                         return synthesize(turn, pronunciation_text=proposal)
                     except DubVerificationError as revised:
                         failure = revised
-        if not failure.alignment and failure.timing_status != TIMING_REVIEW:
+        if not failure.alignment:
             for model in fallback_models:
                 try:
                     return synthesize(turn, tts_model=model, cache_only=True)
                 except DubVerificationError as revised:
                     failure = revised
                 except CachedTakeUnavailable:
-                    if not cache_only and allow_new_repair and allow_paid_fallback:
+                    if (failure.timing_status != TIMING_REVIEW and not cache_only
+                            and allow_new_repair and allow_paid_fallback):
                         persist(error=failure, action="synthesize_reserve_model", model=model)
                         try:
                             return synthesize(turn, tts_model=model)
