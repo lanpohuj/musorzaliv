@@ -59,6 +59,9 @@ class SourceWordFusionTests(unittest.TestCase):
         self.assertGreater(supported[0]["start"], 1.)
         self.assertEqual(source_alignment.supports(logits, vocab, "not", 101., 100.), [])
         self.assertEqual(source_alignment.supports(logits, vocab, "now", 102., 100.), [])
+        logits[60] = -14.
+        logits[60, 5] = 0.
+        self.assertEqual(source_alignment.supports(logits, vocab, "now", 101., 100.), [])
 
     def test_conflicting_aligned_words_stay_pending(self):
         issue = dict(source_start=101., source_end=102., reason="vad_without_asr")

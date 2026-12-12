@@ -96,6 +96,19 @@ def supports(logits, vocab, hypothesis, onset, window_start):
     first = max(lo, round((words[0]["start"]-FRAME_CENTER)/STEP))
     last = min(hi, round((words[-1]["end"]-FRAME_CENTER)/STEP))
     ids = {index: unit for unit, index in vocab.items()}
-    greedy = "".join(ids[label] for label, _ in groupby(logits[first:last].argmax(axis=1))
-                     if len(ids[label]) == 1 and ids[label] != "|")
+    # Check both lexical boundaries. A character match inside a longer greedy
+    # token would otherwise allow a partial reading such as "do" in "don't".
+    decoded = logits[max(0, first-12):min(len(logits), last+12)].argmax(axis=1)
+    offset = max(0, first-12)
+    units = []
+    for label, frames in groupby(decoded):
+        width = sum(1 for _ in frames)
+        if len(ids[label]) == 1:
+            units.append((offset, offset+width, ids[label]))
+        offset += width
+    before = [unit for a, b, unit in units if b <= first]
+    after = [unit for a, b, unit in units if a >= last]
+    if (before and before[-1] != "|") or (after and after[0] != "|"):
+        return []
+    greedy = "".join(unit for a, b, unit in units if a < last and b > first and unit != "|")
     return words if greedy.casefold() == "".join(tokens(hypothesis)) else []
