@@ -57,17 +57,24 @@ def reconcile(state, issues, ready, *, now):
                                   state.get("voices") if stage == "dub" else None])
             key = stable_id([clip_id, stage, identity])
             dependencies.append(key)
-            attempts = records.get(key, {}).get("attempts", [])
-            if key in active and not attempts:
-                attempts = [dict(strategy=strategy, result="unresolved", completed_at=now)]
-            exhausted = bool(attempts)
+            attempts = list(records.get(key, {}).get("attempts", []))
+            attempted = [item["strategy"] for item in attempts]
+            active_strategy = state.get("recovery_strategy") or strategy
+            if key in active and active_strategy not in attempted:
+                attempts.append(dict(strategy=active_strategy, result="unresolved", completed_at=now))
+                attempted.append(active_strategy)
+            strategies = [strategy]
+            if stage == "dub" and segment and len((segment.get("expected") or "").split()) >= 20:
+                strategies.append("audit_and_synthesize_atomic_claims")
+            remaining = [name for name in strategies if name not in attempted]
+            exhausted = not remaining
             records[key] = dict(operation_id=key, clip_id=clip_id, segment_id=segment_id, stage=stage,
                                 input_identity=identity, artifact_identity=None,
                                 status="blocked" if exhausted else "queued", severity="requires_verification",
                                 error_code=(segment or {}).get("reason") or stage,
-                                attempts=attempts, attempted_strategies=[strategy] if exhausted else [],
-                                remaining_strategies=[] if exhausted else [strategy],
-                                next_action=None if exhausted else strategy,
+                                attempts=attempts, attempted_strategies=attempted,
+                                remaining_strategies=remaining,
+                                next_action=remaining[0] if remaining else None,
                                 next_retry_at=None if exhausted else now,
                                 provider=None, model=None, estimated_cost=None, actual_or_reserved_cost=None,
                                 dependencies=[], evidence=dict(reason=issue["reason"], segment=segment_identity),

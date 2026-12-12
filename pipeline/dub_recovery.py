@@ -214,6 +214,15 @@ def sentence_delivery_parts(text):
     return left, right
 
 
+def same_atomic_facts(original, candidate):
+    """Preserve numeric and unit markers before an independent semantic audit."""
+    negations = {"не", "ни", "нет", "нельзя", "без"}
+    old = critical_tokens(original)
+    new = critical_tokens(candidate)
+    return (bool(set(old) & negations) == bool(set(new) & negations)
+            and tuple(x for x in old if x not in negations) == tuple(x for x in new if x not in negations))
+
+
 def semantic_delivery_parts(text):
     """Split long delivery into complete clauses while preserving the audited words."""
     parts = re.split(r"(?<=[.!?;])\s+|(?<=,)\s+(?=(?:но|однако|чтобы|поэтому)\b)", text, flags=re.I)

@@ -139,3 +139,12 @@ class ProductionOperationsTests(unittest.TestCase):
         failed = dict(base, status="failed", error="Corrupt cached audio")
         blocked = production_operations.stopped_operations(failed)["production_operations"]["op"]
         self.assertEqual((blocked["status"], blocked["terminal_reason"]), ("blocked", failed["error"]))
+
+    def test_atomic_claims_keep_numeric_facts_and_require_explicit_negation(self):
+        original = "В GTA 6 нельзя зарегистрировать ни лодку, ни самолёт. Доступны два."
+        self.assertTrue(dub_recovery.same_atomic_facts(
+            original, "В GTA 6 лодку не зарегистрировать. Самолёт тоже нельзя зарегистрировать. Доступны два."))
+        self.assertFalse(dub_recovery.same_atomic_facts(
+            original, "В GTA 6 лодку можно зарегистрировать. Самолёт тоже можно зарегистрировать. Доступны два."))
+        self.assertFalse(dub_recovery.same_atomic_facts(
+            original, "В GTA 6 лодку не зарегистрировать. Самолёт тоже нельзя зарегистрировать. Доступны три."))

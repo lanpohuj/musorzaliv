@@ -576,8 +576,11 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
     if (tokens(revised) == tokens(row["russian"]) or revised in rejected
             or issue == "TIMING_OVERFLOW" and len(revised) >= len(row["russian"])):
         return None
-    from .dub_recovery import critical_tokens
-    if critical_tokens(revised) != critical_tokens(row["russian"]):
+    from .dub_recovery import critical_tokens, same_atomic_facts
+    if strategy == "atomic_claims":
+        if item.repair_type != "REPHRASE_WITH_SAME_MEANING" or not same_atomic_facts(row["russian"], revised):
+            return None
+    elif critical_tokens(revised) != critical_tokens(row["russian"]):
         return None
     variants = [dict(row, russian=revised)]
     pronunciation = None
@@ -605,8 +608,11 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
                               context, AuditBatch).lines, ids)
     if pronunciation and not all(value in audits and audits[value].status == "equivalent" for value in ids):
         return None
+    verdict = audits.get(row["id"])
+    if strategy == "atomic_claims" and (verdict is None or verdict.status != "equivalent"):
+        return None
     if coverage(dict(block, source_text=row["source"], adapted_text=revised),
-                audits.get(row["id"]))["coverage_status"] == "equivalent":
+                verdict)["coverage_status"] == "equivalent":
         return pronunciation or revised
     return None
 

@@ -2202,11 +2202,23 @@ class Job:
                                                source_fingerprint=editor.stable_id(repair_block["source_text"]),
                                                translation_fingerprint=editor.stable_id(repair_block["adapted_text"]))
                                 original_acoustics = error.acoustic_evidence or {}
-                                if (data.get("recovery_strategy") == "verify_semantic_parts_and_cached_dub"
-                                        and not compact and not error.alignment):
+                                if (data.get("recovery_strategy") in {"verify_semantic_parts_and_cached_dub",
+                                                                      "audit_and_synthesize_atomic_claims"}
+                                        and not compact and not error.alignment and not turn.get("phonetic_repair")):
                                     spoken_text = error.synthesis_text or turn["russian"]
                                     if clauses := dub_recovery.semantic_delivery_parts(spoken_text):
                                         yield dict(split_text=spoken_text, split_parts=clauses), False
+                                    if (data.get("recovery_strategy") == "audit_and_synthesize_atomic_claims"
+                                            and original_acoustics.get("critical_mismatch")):
+                                        try:
+                                            revised = propose("atomic_claims", original_acoustics["critical_mismatch"])
+                                        except RiverUncertain as pending:
+                                            self.update(river_uncertain=pending.pending)
+                                        except RiverUnavailable as unavailable:
+                                            self.defer_river_dependency(unavailable)
+                                        else:
+                                            if isinstance(revised, str) and (clauses := dub_recovery.semantic_delivery_parts(revised)):
+                                                yield dict(split_text=revised, split_parts=clauses, semantic_rewrite=True), False
                                 if not compact and len(original_acoustics.get("unsupported", [])) >= 2:
                                     spoken_text = error.synthesis_text or turn["russian"]
                                     parts = dub_recovery.sentence_delivery_parts(spoken_text)
@@ -2338,7 +2350,9 @@ class Job:
                                 split_text = candidate["split_text"]
                                 split_parts = candidate["split_parts"]
                                 split_id = editor.stable_id([split_text, split_parts, data["voices"][role], fish.model])
-                                split_key = "semantic_parts" if len(split_parts) > 2 else "sentence_split"
+                                rewritten = bool(candidate.get("semantic_rewrite"))
+                                split_key = ("audited_semantic_rewrite" if rewritten else "semantic_parts"
+                                             if data.get("recovery_strategy") else "sentence_split")
                                 prior_split = journal.get(split_key)
                                 if prior_split is not None and prior_split != split_id:
                                     continue
@@ -2346,22 +2360,25 @@ class Job:
                                 record("REPAIR", strategy="sentence_split", revision=split_id)
                                 # A new delivery plan gets one reserve model. The sentence parts,
                                 # voice and text remain identical across these two attempts.
+                                split_turn = dict(turn, russian=split_text) if rewritten else turn
+                                split_succeeded = False
                                 for reserve_model in (None, editor.FISH_RECOVERY_MODELS[0]):
                                     if reserve_model:
                                         record("REPAIR", strategy="sentence_split_reserve", model=reserve_model,
                                                revision=split_id)
                                     try:
                                         path, spoken, captions = synthesize_turn(
-                                            turn, pronunciation_text=split_text, delivery_parts=split_parts,
+                                            split_turn, pronunciation_text=split_text, delivery_parts=split_parts,
                                             tts_model=reserve_model)
                                     except editor.DubVerificationError as split_error:
                                         record("VERIFY", result="blocked", strategy="sentence_split",
                                                model=reserve_model, reason=str(split_error),
                                                acoustic_evidence=split_error.acoustic_evidence)
                                     else:
-                                        kept_audio = True
+                                        split_succeeded = True
                                         break
-                                if kept_audio:
+                                if split_succeeded:
+                                    text, kept_audio = split_text, not rewritten
                                     break
                                 continue
                             if isinstance(candidate, dict) and candidate.get("local_action"):
@@ -3367,9 +3384,13 @@ class Jobs:
                 job = self.get(state["id"])
                 if job.pause_marker.exists() or job.id in self.uploading or job.id in self.analysis_jobs:
                     continue
+                operations = state.get("production_operations") or {}
+                for key in state.get("recovery_operations") or ():
+                    if key in operations:
+                        operations[key].update(status="running", next_retry_at=None)
                 job.update(status=BUSY[action], error=None, source_error=None,
                            river_deferred=None, river_deferred_until=None, river_retry_confirmation=None,
-                           production_status="recovering", provider_retry=dict(
+                           production_status="recovering", production_operations=operations, provider_retry=dict(
                                retry, next_retry_at=None, attempts=retry["attempts"] + 1))
                 self.submit_job(job, action)
 
