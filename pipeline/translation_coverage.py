@@ -64,16 +64,19 @@ NUMBERED_HOOK = re.compile(r"^[1-9][0-9]?\.(?=\s|$)")
 def source_blocks(identity, transcript, *, previous_blocks=()):
     from .twitch_editor import stable_id
     blocks = []
+    previous_fused = False
     for index, row in enumerate(transcript):
         speaker = row.get("speaker") or row.get("role")
+        fused = row.get("timing_evidence") == "word_evidence_fusion_v1"
         for start, end, text in split_row(row):
             previous = blocks[-1] if blocks else None
             previous_speaker = previous["source_speaker"] if previous else None
             compatible = (previous_speaker == speaker or previous_speaker in {None, "unknown"}
                           or speaker in {None, "unknown"})
             numbered_hook = previous and NUMBERED_HOOK.fullmatch(previous["source_text"])
+            max_gap = .04 if fused or previous_fused else (.6 if numbered_hook else .28)
             if (previous and compatible
-                    and 0 <= start-previous["source_end"] <= (.6 if numbered_hook else .28)
+                    and 0 <= start-previous["source_end"] <= max_gap
                     and len(previous["source_text"])+len(text) < 280
                     and (previous["source_text"][-1] not in ".?!" or numbered_hook)):
                 previous["source_text"] += " " + text
@@ -85,6 +88,7 @@ def source_blocks(identity, transcript, *, previous_blocks=()):
             else:
                 blocks.append(dict(source_text=text, source_start=start, source_end=end,
                                    source_speaker=speaker, source_rows=[index]))
+            previous_fused = fused
     def boundary_key(block):
         return block["source_text"], block["source_start"], block["source_end"]
 

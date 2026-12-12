@@ -42,6 +42,7 @@ class SourceWordFusionTests(unittest.TestCase):
         result = asr_review.fuse_source_words(original, issue, 100., 100., [
             ("small", "whisper", "mix", observations), ("turbo", "whisper", "mix", observations),
         ])
+        self.assertEqual([row["text"] for row in result], ["do", "go"])
         self.assertEqual([(i["source_start"], i["source_end"]) for i in result.review["intervals"]],
                          [(101.25, 101.3)])
 

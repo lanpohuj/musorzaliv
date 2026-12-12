@@ -353,7 +353,7 @@ def fuse_source_words(original, issue, clip_start, window_start, readings, zip_r
         return None
     lines = []
     for word in sorted(candidates, key=lambda w: w["start"]):
-        if lines and word["start"]-lines[-1][-1]["end"] <= .32:
+        if lines and word["start"]-lines[-1][-1]["end"] <= .04:
             lines[-1].append(word)
         else:
             lines.append([word])
