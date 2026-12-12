@@ -3659,6 +3659,11 @@ class Jobs:
                       "".join(traceback.format_tb(error.__traceback__)))
             job.update(status="failed", error=f"Ошибка этапа ({type(error).__name__}). "
                        "Успешные результаты сохранены. Повторите этап.", progress=None)
+        finally:
+            if action in {"automatic", "prepare", "assemble"}:
+                from . import production_operations
+                if changes := production_operations.stopped_operations(job.read()):
+                    job.update(**changes)
 
     @staticmethod
     def _source_failure(job: Job, error: media.SourceError) -> None:

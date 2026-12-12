@@ -129,3 +129,13 @@ class ProductionOperationsTests(unittest.TestCase):
             self.assertGreater(row["overlay_qa"]["title_events"], 0)
             self.assertFalse(list(job.output.glob("*.mp4")))
             media.verify_export(preview / row["file"], (1080, 1920), 2.)
+
+    def test_interrupted_operation_is_waiting_or_blocked_with_reason(self):
+        base = {"status": "paused", "production_operations": {"op": {"status": "running"}},
+                "recovery_operations": ["op"]}
+        deferred = dict(base, provider_retry={"next_retry_at": 42})
+        waiting = production_operations.stopped_operations(deferred)["production_operations"]["op"]
+        self.assertEqual((waiting["status"], waiting["next_retry_at"]), ("waiting_provider", 42))
+        failed = dict(base, status="failed", error="Corrupt cached audio")
+        blocked = production_operations.stopped_operations(failed)["production_operations"]["op"]
+        self.assertEqual((blocked["status"], blocked["terminal_reason"]), ("blocked", failed["error"]))

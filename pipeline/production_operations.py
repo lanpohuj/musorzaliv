@@ -88,6 +88,23 @@ def next_due(records, now):
                  if row["status"] == "queued" and row["next_retry_at"] <= now), None)
 
 
+def stopped_operations(state):
+    """Describe interrupted recovery without leaving a stale running operation."""
+    rows = state.get("production_operations") or {}
+    active = state.get("recovery_operations") or ()
+    if not active or state["status"] not in {"paused", "failed"}:
+        return {}
+    retry = (state.get("provider_retry") or {}).get("next_retry_at")
+    manually_paused = state.get("production_status") == "paused"
+    status = "waiting_provider" if retry is not None else "paused" if manually_paused else "blocked"
+    for key in active:
+        row = rows.get(key)
+        if row is not None:
+            rows[key] = dict(row, status=status, next_retry_at=retry,
+                             terminal_reason=(state.get("error") or "recovery_interrupted") if status == "blocked" else None)
+    return {"production_operations": rows}
+
+
 def save_previews(worker, state, issues):
     """Save technically checked reference versions outside the final export folder."""
     from pathlib import Path
@@ -111,7 +128,7 @@ def save_previews(worker, state, issues):
     fingerprint = source_hash(worker.source)
     for clip in candidates:
         appearance = effective(state, clip) or Appearance().model_dump()
-        appearance["title"]["timing"] = "full"
+        appearance = dict(appearance, title=dict(appearance["title"], timing="full"))
         key = stable_id([fingerprint, clip["id"], clip["start"], clip["end"], appearance, "source-audio-draft-v1"])
         name = f"{clip['id']}-{key}-preliminary.mp4"
         target = root / name
