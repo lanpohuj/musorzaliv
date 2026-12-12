@@ -257,6 +257,53 @@ def pcm_evidence(path, start, end):
                 rms_dbfs=round(20*np.log10(max(rms, 1.)/32768), 2), exact_digital_silence=peak == 0.)
 
 
+@lru_cache(maxsize=1)
+def event_tagger(paths, weights):
+    from .speaker_diarization import local_runtime
+
+    sherpa = local_runtime()
+    if sherpa is None:
+        return None
+    model, labels = map(str, paths)
+    model_config = sherpa.AudioTaggingModelConfig(ced=model, num_threads=2, provider="cpu")
+    return sherpa.AudioTagging(sherpa.AudioTaggingConfig(model_config, labels, 8))
+
+
+def audio_event_evidence(path, provenance, lo, hi):
+    """Describe an exact disputed window and its context with independent AudioSet tags."""
+    root = SEPARATION_ROOT / "sherpa-onnx-ced-tiny-audio-tagging-2024-04-19"
+    paths = tuple(root / name for name in ("model.int8.onnx", "class_labels_indices.csv"))
+    if not all(item.is_file() for item in paths):
+        return {"status": "waiting_resource", "resource": "ced-tiny-audioset"}
+    weights = tuple(source_hash(item) for item in paths)
+    tagger = event_tagger(paths, weights)
+    if tagger is None:
+        return {"status": "waiting_resource", "resource": "sherpa-onnx"}
+    from faster_whisper.audio import decode_audio
+
+    binding = dict(method="ced-audioset-tiny-int8-v1", weights=list(weights),
+                   runtime=version("sherpa-onnx"), audio=provenance["audio_sha256"],
+                   target=[lo, hi], context=provenance["bounds"], time_reference="source_video_s")
+    cache = path.with_name(f"audio-events-{editor.stable_id(binding)}.json")
+    saved = editor.read_json(cache)
+    if saved is not None:
+        return saved
+    samples = decode_audio(str(path))
+    offset = provenance["bounds"][0]
+    tags = {}
+    for name, start, end in (("target", lo, hi), ("context", lo-1, hi+1)):
+        audio = samples[max(0, round((start-offset)*16000)):max(0, round((end-offset)*16000))]
+        if not audio.size:
+            continue
+        stream = tagger.create_stream()
+        stream.accept_waveform(16000, audio)
+        tags[name] = [dict(label=item.name, score=round(item.prob, 5)) for item in tagger.compute(stream)]
+    # AudioSet tags are multilabel estimates. Speech and effects may coexist.
+    result = dict(binding, tags=tags, status="observed", editorial_relevance="unknown")
+    editor.write_json(cache, result)
+    return result
+
+
 FUSION_STRATEGY = "fuse_timed_words_v1"
 
 
@@ -279,6 +326,8 @@ def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, 
             identity = f"{track}:{variant.name}"
             details = dict(audio=path.name, provenance=proof, asr=[])
             evidence["variants"].append(details)
+            if variant == MIX:
+                details["audio_events"] = audio_event_evidence(path, proof, issue["source_start"], issue["source_end"])
             for reader in readers:
                 rows, cache, model = recognize(reader, folder, path, proof, language)
                 details["asr"].append(dict(cache=cache, model=model))
