@@ -5,6 +5,7 @@ from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import wave
+import json
 
 import numpy as np
 
@@ -36,6 +37,11 @@ VARIANTS = {
 }
 VERSION = "source-acoustics-v1"
 SEPARATION_ROOT = Path(__file__).resolve().parents[1] / ".local-data" / "source-acoustics"
+
+
+@lru_cache(maxsize=2)
+def local_reader(configuration):
+    return editor.LocalSpeech({"whisper": json.loads(configuration)})
 
 
 def separation_models():
@@ -144,8 +150,11 @@ def audio_variant(source, folder, fingerprint, start, end, variant):
 def recognize(reader, folder, path, provenance, language):
     start, end = provenance["bounds"]
     fingerprint = provenance["source_sha256"]
+    if isinstance(reader, editor.LocalSpeech):
+        reader = local_reader(json.dumps(reader._resolve_transcriber_cfg(), sort_keys=True))
     model = reader.provenance(language, False)
-    identity = asr_review.cache_identity(dict(model=model, audio_variant=provenance), fingerprint, start, end)
+    identity = asr_review.cache_identity(dict(model=model, audio_variant=provenance, local_window_retry=False),
+                                         fingerprint, start, end)
     cache = folder / f"asr-review-{editor.stable_id(identity)}.json"
     result = asr_review.cached(cache, start, end, lambda: reader.review_audio(path, start, language),
                                language=language)

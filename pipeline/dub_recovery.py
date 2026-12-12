@@ -268,15 +268,31 @@ def source_bound_entity(source, translated, source_readings, caption, dub_readin
         if i < 2 or i + 2 >= len(words) or not re.fullmatch(r"[A-Z][A-Za-z'-]{3,}", name):
             continue
         anchor = tuple(tokens(" ".join(words[i-2:i+3])))
-        def contains(reading):
+        def observed_word(reading):
             found = tokens(reading)
-            return any(tuple(found[k:k+len(anchor)]) == anchor for k in range(len(found)-len(anchor)+1))
-        if (contains(caption) and all(contains(reading) for reading in source_readings)
+            names = {found[k+2] for k in range(len(found)-len(anchor)+1)
+                     if tuple(found[k:k+2]) == anchor[:2] and tuple(found[k+3:k+5]) == anchor[3:]}
+            return names.pop() if len(names) == 1 else None
+
+        variants = [observed_word(reading) for reading in source_readings]
+        if (observed_word(caption) == anchor[2] and anchor[2] in variants
+                and all(same_anchored_name_sound(anchor[2], variant) for variant in variants)
                 and any(name.casefold() in tokens(reading) for reading in dub_readings)):
             candidates.append(dict(source_spelling=name, display_form=quoted[0], anchor=list(anchor),
-                                   source_readings=source_readings, caption=caption,
+                                   source_readings=source_readings, caption=caption, source_variants=variants,
                                    canonical_entity=None, evidence_kind="anchored_source_lexeme"))
     return candidates[0] if len(candidates) == 1 else None
+
+
+def same_anchored_name_sound(expected, observed):
+    if observed == expected:
+        return True
+    if (not observed or min(len(expected), len(observed)) < 7 or expected[0] != observed[0]
+            or SequenceMatcher(None, expected, observed, autojunk=False).ratio() < .77):
+        return False
+    sound_keys = [re.sub(r"([a-z])\1+", r"\1", re.sub(r"[aeiouy'-]", "", item))
+                  for item in (expected, observed)]
+    return len(sound_keys[0]) >= 3 and sound_keys[0] == sound_keys[1]
 
 
 def split_coordinated_negative(text):

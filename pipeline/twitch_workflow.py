@@ -1871,6 +1871,59 @@ class Job:
                 return dict(result, bounds=bounds, generation=generation)
         raise media.EditError("Заголовок ещё не подготовлен. Нужны три конкретных варианта для эпизода.")
 
+    def prepare_confirmed_audio(self, data, clip, speech, *, cache_only):
+        """Prepare independent translated blocks without opening the final render gate."""
+        from . import dub_recovery
+        from .narration import Style
+
+        if not data.get("voices") or clip.get("source_sha256") != source_hash(self.source):
+            return
+        blocks = {block["id"]: block for block in clip.get("translation_blocks", [])}
+        if not blocks:
+            return
+        work = self.folder / clip["id"]
+        path = work / "partial-dub.json"
+        saved = editor.read_json(path) or {}
+        issues = (clip.get("asr_review") or {}).get("intervals", [])
+        style = Style.model_validate(data["dub_style"]) if data.get("dub_style") else None
+        captions, _ = layers(render_mode(data, clip))
+        fish = editor.FishVoices()
+        try:
+            turns = clip.get("turns", [])
+            for i, turn in enumerate(turns):
+                block = blocks.get(turn.get("translation_id"))
+                voice = data["voices"].get(turn["role"])
+                if not block or not voice or not coverage.ready([block]):
+                    continue
+                lo, hi = clip["start"]+turn["start"], clip["start"]+turn["end"]
+                if any(row["source_start"] < hi and row["source_end"] > lo for row in issues):
+                    continue
+                nearby = [item["english"] for item in turns[max(0, i-1):i+2] if item is not turn]
+                source = block.get("verified_source_text") or block["source_text"]
+                identity = editor.stable_id([clip["source_sha256"], block["id"], turn, voice, fish.model,
+                                             data.get("dub_style"), source, nearby, captions, "partial-dub-v1"])
+                receipt = saved.get(identity) or {}
+                file = receipt.get("wav") or ""
+                if (re.fullmatch(r"[0-9a-f]{20}\.wav", file) and (work / file).is_file()
+                        and source_hash(work / file) == receipt.get("sha256")):
+                    continue
+                try:
+                    artifact, spoken, cues = editor.dub_turn(
+                        turn, voice, work, fish, None, speech, available_end=turn["end"], build_captions=captions,
+                        raw_root=self.folder / "fish-raw", russian_pronunciation=True, narration_style=style,
+                        nearby=nearby, verified_english=source, cache_only=cache_only)
+                except dub_recovery.CachedTakeUnavailable:
+                    continue
+                except editor.DubVerificationError as error:
+                    saved[identity] = dict(status="needs_audio_review", reason=str(error), source_bounds=[lo, hi])
+                else:
+                    saved[identity] = dict(status="verified", wav=artifact.name, sha256=source_hash(artifact),
+                                           source_bounds=[lo, hi], block_id=block["id"],
+                                           word_count=len(spoken["heard_words"]), captions=cues)
+                editor.write_json(path, saved)
+        finally:
+            fish.close()
+
     def preview(self) -> None:
         data = self.read()
         clips = data["clips"]
@@ -1914,8 +1967,15 @@ class Job:
                 clip.get("title_error") or not (clip.get("overlay_title") or {}).get("text"))
             self._ad(data, clip)
             if dubbing and clip.get("translation_status") == coverage.NEEDS_REVIEW:
+                if data.get("studio_finalize") and asr_review.blocks_dubbing(clip, automatic=auto):
+                    self.prepare_confirmed_audio(data, clip, speech, cache_only=True)
                 raise coverage.ReviewRequired(f"«{clip['title']}»: подтвердите полный перевод и времена перед дубляжом.")
             if dubbing and asr_review.blocks_dubbing(clip, automatic=auto):
+                if data.get("studio_finalize"):
+                    from .production_operations import source_operation
+
+                    self.prepare_confirmed_audio(data, clip, speech,
+                        cache_only=bool(data.get("reuse_translations_only") or source_operation(data, clip["id"])))
                 raise asr_review.ReviewRequired("Сверьте отмеченные места с оригиналом и подтвердите проверку в редакторе.")
             if dubbing and not clip.get("dub_original") and not clip.get("turns"):
                 raise coverage.ReviewRequired("Подготовьте и подтвердите перевод всех реплик этого клипа.")
@@ -2261,7 +2321,6 @@ class Job:
 
                                 evidence_source = verified_english or repair_block["source_text"]
                                 has_entity = bool(turn.get("phonetic_repair") or
-                                    "«" in turn["russian"] or
                                     re.search(r"\b[A-Za-z]{2,}", turn["russian"]) or
                                     re.search(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", evidence_source))
                                 if has_entity and not compact:
@@ -2276,7 +2335,7 @@ class Job:
                                                source_fingerprint=editor.stable_id(repair_block["source_text"]),
                                                translation_fingerprint=editor.stable_id(repair_block["adapted_text"]))
                                 original_acoustics = error.acoustic_evidence or {}
-                                if strategy_for_turn == "verify_source_bound_pronunciation" and not compact:
+                                if strategy_for_turn == "verify_source_bound_pronunciation_v2" and not compact:
                                     at = clip["start"] + turn["start"]
                                     end_at = clip["start"] + turn["end"]
                                     readings = self._source_identity_readings(clip, turn, repair_block, fingerprint)
@@ -2596,10 +2655,10 @@ class Job:
                                 tts_text = phonetic["tts_text"] if phonetic else text
                                 revision = editor.stable_id([tts_text, data["voices"][role], fish.model])
                                 strategy = data.get("recovery_strategy")
-                                revision_field = ("source_bound_name_revision" if strategy == "verify_source_bound_pronunciation"
+                                revision_field = ("source_bound_name_revision" if strategy == "verify_source_bound_pronunciation_v2"
                                                   else "verified_name_revision")
                                 name_retry = (strategy in {"attest_name_against_verified_wav",
-                                                           "verify_source_bound_pronunciation"}
+                                                           "verify_source_bound_pronunciation_v2"}
                                               and not journal.get(revision_field))
                                 if (revision in attempts or (not name_retry
                                         and len(attempts) + bool(journal.get("pronunciation_attempt")) >= 4 + component_check)):

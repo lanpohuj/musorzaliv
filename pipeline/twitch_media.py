@@ -208,6 +208,8 @@ def youtube_caption_words(url, folder, fingerprint, *, cached_only=False):
     from tempfile import TemporaryDirectory
     from .speech_integrity import write_json
 
+    if not url:
+        return []
     try:
         url = youtube_url(url)
     except SourceError:

@@ -112,7 +112,7 @@ def reconcile(state, issues, ready, *, now):
                     strategies.append("split_identical_negative_predicate")
             if stage == "dub" and segment and "«" in (segment.get("expected") or ""):
                 strategies.append("attest_name_against_verified_wav")
-                strategies.append("verify_source_bound_pronunciation")
+                strategies.append("verify_source_bound_pronunciation_v2")
             unavailable = previous.get("unavailable_strategies", {})
             # An explicit resume can recheck capabilities without resetting performed attempts.
             if stage == "source_speech" and not active:

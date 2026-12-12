@@ -912,6 +912,8 @@ class EditingModel:
                 "Preserve the name's full identity and every surrounding fact. Provide canonical_name and spoken_form. "
                 "For phonetic_component, keep text exactly equal to the current Russian display text. "
                 "Give a CORRECT_PRONUNCIATION for the whole source-attested name with a new Cyrillic spoken_form. "
+                "If the context supplies a source spelling and quoted display form, use the exact source spelling "
+                "as canonical_name and the exact unquoted Russian name as display_form. "
                 "Focus on the disputed component's English phonemes. Preserve consonant clusters and do not "
                 "add syllables for silent English letters. Reuse clear components of the name and change only "
                 "the ambiguous component. Use only Cyrillic letters, spaces and hyphens in spoken_form. "
@@ -1227,7 +1229,7 @@ class LocalSpeech:
     def review_audio(self, audio: Path, source_start: float, language: str | None):
         with self._read_lock:
             return asr_review.inspect(audio, source_start, language, False, self.read,
-                                      detected_language=lambda: self.detected_language)
+                                      detected_language=lambda: self.detected_language, retry=False)
 
     def from_video(self, video: Path, work: Path, has_audio: bool, vad_filter: bool = True, *,
                    start=0., end=None, language="en", assess=None) -> list[dict]:

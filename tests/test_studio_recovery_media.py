@@ -21,6 +21,12 @@ from pipeline.twitch_web import create_app
                      "Requires macOS Vision and local speech")
 class StudioRecoveryMediaTests(unittest.TestCase):
     def test_uploaded_fixture_recovers_dub_with_ocr_and_exports_via_assemble(self):
+        self._exercise_dub_route(source_gap=False)
+
+    def test_source_gap_recovery_reaches_same_verified_russian_mp4(self):
+        self._exercise_dub_route(source_gap=True)
+
+    def _exercise_dub_route(self, *, source_gap):
         if not dub_acoustics.model_path() or not editor.cached_dub_verifier():
             self.skipTest("Local acoustic models are unavailable")
         voices = subprocess.check_output(["say", "-v", "?"], text=True)
@@ -70,8 +76,16 @@ class StudioRecoveryMediaTests(unittest.TestCase):
                     return schema(lines=lines),{'input':0,'output':0}
 
             manager=Jobs(root/'jobs',root/'exports')
+            original_review = Job._reviewed_speech
+            def reviewed(job, speech, folder, has_audio, start, end, language, vad, **kwargs):
+                transcript = original_review(job, speech, folder, has_audio, start, end, language, vad, **kwargs)
+                if source_gap and start == 0. and end == 7. and language is None:
+                    transcript.review = dict(transcript.review, status="uncertain", intervals=[
+                        dict(source_start=6.6, source_end=6.85, reason="vad_without_asr")])
+                return transcript
             try:
                 with (patch.object(Job,'create_editor',return_value=RiverFixture()),
+                      patch.object(Job,'_reviewed_speech', reviewed),
                       patch.object(editor,'analysis_config',return_value=('River',RIVER_MODEL,True)),
                       patch.object(editor,'FishVoices',FishFixture),
                       patch.object(Jobs,'reusable_voices',return_value={'streamer':'fixture','guest':'fixture'}),
@@ -99,12 +113,17 @@ class StudioRecoveryMediaTests(unittest.TestCase):
                                                  hook='Виктор у ворот',payoff='Проверка игровых имён',notes='')])
                     ok(client.post(endpoint+'/manual-annotations',headers=headers,json={'annotation':annotation}))
                     ok(client.post(endpoint+'/action',headers=headers,json={'action':'assemble'}))
-                    state=wait({'done','review','paused','failed'})
+                    state=wait({'done','failed'} if source_gap else {'done','review','paused','failed'})
                     folders=list((root/'jobs').glob('*/source-frame-labels-v1.json'))
                     assert folders
                     assert state['status']=='done', (state.get('error'), state.get('auto_issues'))
                     assert len(FishFixture.calls) == 2
                     assert 'human_verified' not in json.dumps(state)
+                    if source_gap:
+                        attempts = [attempt for row in state["production_operations"].values()
+                                    if row["stage"] == "source_speech" for attempt in row.get("attempts", [])]
+                        assert any(row["result"] == "nonessential_confirmed" and row["executed"]
+                                   for row in attempts), attempts
                     reports = list((root/'jobs').glob('*/*/dub-recovery.json'))
                     assert any('LOW_CONFIDENCE' in report.read_text() or '"CLASSIFY"' in report.read_text() for report in reports)
                     item,=state['exports']

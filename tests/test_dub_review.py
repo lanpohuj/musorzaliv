@@ -7,6 +7,17 @@ from pipeline import dub_recovery, dub_timing, twitch_editor as editor
 
 
 class DubReviewTests(TestCase):
+    def test_final_mix_corroborates_verified_waveform_without_waiving_conflicting_facts(self):
+        measured = dict(correlations=[.998], word_errors_s=[.001], gain_db=[-.5],
+                        ending=dict(correlation=.99, error_s=0., gain_db=-.8))
+        expected = "Нельзя оставить два ящика."
+        self.assertEqual(dub_timing.final_mix_verdict(
+            expected, "Нельзя бросить два ящика.", "Нельзя оставить два ящика.", measured),
+            "waveform_corroborated")
+        for wrong in ("Можно оставить два ящика.", "Нельзя оставить три ящика."):
+            self.assertEqual(dub_timing.final_mix_verdict(expected, wrong, wrong, measured), "critical_conflict")
+        self.assertEqual(dub_timing.final_mix_verdict(
+            expected, "Нельзя бросить два ящика.", "", None), "inconclusive")
     def test_tail_needs_exact_verified_translation_and_complete_audio(self):
         turn = dict(start=1., end=3.4, tts_seconds=2.4, english="Take it, then close the door.",
                     russian="Возьми это.", translation_id="line",

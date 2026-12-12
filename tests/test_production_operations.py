@@ -26,6 +26,52 @@ class ProductionOperationsTests(unittest.TestCase):
         self.assertIsNone(production_operations.next_due(rows, 100))
         self.assertEqual(production_operations.next_scheduled(rows), rows["first"])
 
+    def test_processed_audio_variants_have_distinct_samples_and_cache_identity(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from pipeline import source_acoustics as acoustic, twitch_media as media
+        from pipeline.speech_integrity import source_hash
+
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            track = folder / "stereo.wav"
+            media.ffmpeg("-f", "lavfi", "-i", "aevalsrc=0.2*sin(2*PI*440*t)|0.1*sin(2*PI*670*t):d=2",
+                         "-c:a", "pcm_s16le", str(track))
+            fingerprint = source_hash(track)
+            left, right, mid, side = acoustic.VARIANTS["check_stereo_channels"]
+            artifacts = [acoustic.audio_variant(track, folder, fingerprint, .15, 1.55, variant)
+                         for variant in (left, right, mid, side)]
+            self.assertEqual(len({path for path, _ in artifacts}), 4)
+            self.assertEqual(len({proof["audio_sha256"] for _, proof in artifacts}), 4)
+            self.assertTrue(all(proof["bounds"] == [.15, 1.55] for _, proof in artifacts))
+
+    def test_recovered_subset_keeps_existing_words_and_unaccounted_spans(self):
+        from pipeline import asr_review as asr
+
+        prior = dict(start=.1, end=.7, text="Prior words")
+        issue = dict(source_start=11., source_end=13., reason="vad_without_asr")
+        review = dict(intervals=[issue], status="uncertain")
+        original = asr.SpeechRows([prior], review)
+        word_rows = [dict(words=[dict(word="Go", start=1.3, end=1.5, probability=.96),
+                               dict(word="now", start=1.5, end=1.85, probability=.97)])]
+        primary = asr.SpeechRows(word_rows, dict(vad_spans=[[11.2, 12.1]]))
+        alternate = asr.SpeechRows(word_rows, dict(vad_spans=[[11.2, 12.1]]))
+        result = asr.corroborated_timed_subset(original, primary, alternate, 10., 10., 11., 13.)
+        self.assertEqual(result[0], prior)
+        self.assertEqual(result[1]["text"], "Go now")
+        self.assertEqual([(x["source_start"], x["source_end"]) for x in result.review["intervals"]],
+                         [(11., 11.3), (11.85, 13.)])
+        self.assertEqual(original.review["intervals"], [issue])
+
+    def test_source_pronunciation_requires_same_entity_in_local_and_caption_context(self):
+        source = "I will visit Zorivan to buy tools."
+        translated = "Я зайду в «Зориван» за инструментами."
+        evidence = dub_recovery.source_bound_entity(source, translated, [source, source], source,
+                                                    ["Я зайду в Zorivan за инструментами."])
+        self.assertEqual(evidence["source_spelling"], "Zorivan")
+        self.assertIsNone(dub_recovery.source_bound_entity(
+            source, translated, [source, source.replace("Zorivan", "Gorivan")], source, [source]))
+
     def test_distinct_recovery_is_queued_and_then_exhausted(self):
         clip = {"id": "fixture", "selected": True, "start": 1., "end": 8., "scripted": True,
                 "manual_error": "Акустическая проверка"}

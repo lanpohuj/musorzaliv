@@ -142,7 +142,9 @@ def preview_selected(worker, *, only=None):
         if (state.get("prepare_focus_ids") is None or clip["id"] in state["prepare_focus_ids"])
         and (only is None or clip["id"] in only)
         and (not state.get("auto_retry_clip") or clip["id"] == state["auto_retry_clip"])
-        and clip["selected"] and (not state.get("dubbing") or clip.get("scripted"))
+        and clip["selected"] and (not state.get("dubbing") or clip.get("scripted")
+             or state.get("studio_finalize") and clip.get("translation_blocks")
+             and (clip.get("asr_review") or {}).get("intervals"))
         and (not worker.exportable_preview(state, clip)
              or state.get("studio_finalize") and (clip.get("dub_gaps") or clip.get("manual_error")))
     ]
