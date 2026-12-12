@@ -34,3 +34,13 @@ class SourceWordFusionTests(unittest.TestCase):
         self.assertIsNone(asr_review.fuse_source_words(original, issue, 100., 100., [
             ("small", "whisper", "mix", primary), ("turbo", "whisper", "mix", wrong)
         ], [("zipformer", "mix", zipformer)]))
+
+    def test_leaves_unverified_gap_between_corroborated_words(self):
+        issue = dict(source_start=101., source_end=102., reason="vad_without_asr")
+        original = asr_review.SpeechRows([], dict(intervals=[issue], status="uncertain"))
+        observations = reading(("do", 1., 1.25, .99), ("go", 1.30, 2., .98))
+        result = asr_review.fuse_source_words(original, issue, 100., 100., [
+            ("small", "whisper", "mix", observations), ("turbo", "whisper", "mix", observations),
+        ])
+        self.assertEqual([(i["source_start"], i["source_end"]) for i in result.review["intervals"]],
+                         [(101.25, 101.3)])

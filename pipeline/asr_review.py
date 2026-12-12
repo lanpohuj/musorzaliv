@@ -357,11 +357,11 @@ def fuse_source_words(original, issue, clip_start, window_start, readings, zip_r
     remaining = [interval for interval in original.review["intervals"] if interval is not issue]
     cursor = lo
     for a, b in _coverage(new):
-        a, b = a+clip_start, b+clip_start
-        if a-cursor > .08:
-            remaining.append(_issue(cursor-clip_start, min(a, hi)-clip_start, clip_start, issue["reason"]))
+        a, b = min(hi, a+clip_start), min(hi, b+clip_start)
+        if a-cursor > .005:
+            remaining.append(_issue(cursor-clip_start, a-clip_start, clip_start, issue["reason"]))
         cursor = max(cursor, b)
-    if hi-cursor > .08:
+    if hi-cursor > .005:
         remaining.append(_issue(cursor-clip_start, hi-clip_start, clip_start, issue["reason"]))
     rows = sorted([*original, *new], key=lambda row: row["start"])
     spans = _coverage(rows)
