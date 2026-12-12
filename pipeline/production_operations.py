@@ -17,6 +17,7 @@ SOURCE_STRATEGIES = (
     "separate_vocals_and_effects",
     "corroborate_with_zipformer",
     "align_source_captions_to_processed_speech",
+    "fuse_timed_words_v1",
 )
 
 
@@ -114,6 +115,7 @@ def reconcile(state, issues, ready, *, now):
                 if split_coordinated_negative(segment["expected"]):
                     strategies.append("split_identical_negative_predicate")
             if stage == "dub" and segment and "«" in (segment.get("expected") or ""):
+                strategies.insert(0, "recheck_source_anchored_acoustics_v3")
                 strategies.append("attest_name_against_verified_wav")
                 strategies.append("verify_source_bound_pronunciation_v2")
                 strategies.append("audit_contextual_entity_rephrase")

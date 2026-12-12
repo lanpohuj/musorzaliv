@@ -1897,7 +1897,8 @@ class Job:
             for i, turn in enumerate(turns):
                 block = blocks.get(turn.get("translation_id"))
                 voice = data["voices"].get(turn["role"])
-                if not block or not voice or not coverage.ready([block]):
+                if not block or not voice or not coverage.ready([dict(block, timing_status="ready")
+                        if block.get("timing_status") in {"tts_review", "rechecking_audio"} else block]):
                     continue
                 lo, hi = clip["start"]+turn["start"], clip["start"]+turn["end"]
                 if any(row["source_start"] < hi and row["source_end"] > lo for row in issues):
@@ -1911,19 +1912,41 @@ class Job:
                 if (re.fullmatch(r"[0-9a-f]{20}\.wav", file) and (work / file).is_file()
                         and source_hash(work / file) == receipt.get("sha256")):
                     continue
+                attempts = []
+
+                def synthesize(line, *, tts_model=None, **options):
+                    current = fish.model
+                    if tts_model:
+                        fish.model = fish.recovery_model = tts_model
+                    try:
+                        return editor.dub_turn(
+                            line, voice, work, fish, None, speech, available_end=line["end"],
+                            build_captions=captions, raw_root=self.folder / "fish-raw",
+                            russian_pronunciation=True, narration_style=style, nearby=nearby,
+                            verified_english=source, **options)
+                    finally:
+                        fish.model, fish.recovery_model = current, None
+
+                def record_attempt(action, error, **details):
+                    attempts.append(dict(action=action, diagnostic=dub_recovery.classify_failure(
+                        turn["russian"], error.readings, timing=error.timing_status == dub_timing.TIMING_REVIEW,
+                        alignment=error.alignment, silent=error.silent).record(), **details))
+
                 try:
-                    artifact, spoken, cues = editor.dub_turn(
-                        turn, voice, work, fish, None, speech, available_end=turn["end"], build_captions=captions,
-                        raw_root=self.folder / "fish-raw", russian_pronunciation=True, narration_style=style,
-                        nearby=nearby, verified_english=source, cache_only=cache_only)
+                    artifact, spoken, cues = dub_recovery.recover_take(
+                        turn, source, synthesize, dict(receipt.get("checkpoint") or {}), record_attempt,
+                        cache_only=cache_only, allow_paid_fallback=False,
+                        recheck=lambda: synthesize(turn, cache_only=True, recheck_audio=True),
+                        fallback_models=editor.FISH_RECOVERY_MODELS)
                 except dub_recovery.CachedTakeUnavailable:
                     continue
                 except editor.DubVerificationError as error:
-                    saved[identity] = dict(status="needs_audio_review", reason=str(error), source_bounds=[lo, hi])
+                    saved[identity] = dict(status="needs_audio_review", reason=str(error), source_bounds=[lo, hi],
+                                           block_id=block["id"], attempts=attempts)
                 else:
                     saved[identity] = dict(status="verified", wav=artifact.name, sha256=source_hash(artifact),
                                            source_bounds=[lo, hi], block_id=block["id"],
-                                           word_count=len(spoken["heard_words"]), captions=cues)
+                                           word_count=len(spoken["heard_words"]), captions=cues, attempts=attempts)
                 editor.write_json(path, saved)
         finally:
             fish.close()
@@ -3610,7 +3633,9 @@ class Jobs:
                     action = "assemble"
                     job.update(status=BUSY[action], operation=action, production_status="recovering",
                                auto_stage="script", prepare_focus_ids=[clip_id], prepare_defer_export=False,
-                               studio_finalize=True, repair_delivery=True, reuse_translations_only=False,
+                               studio_finalize=True, repair_delivery=True, reuse_translations_only=bool(
+                                   state.get("recovery_cache_only") or queued["next_action"]
+                                   == "recheck_source_anchored_acoustics_v3"),
                                production_operations=records, recovery_operations=running,
                                recovery_strategy=queued["next_action"], preview_focus=None, translation_focus=None,
                                error=None, progress=dict(message="Продолжаю восстановление клипа", done=0, total=1))
@@ -3837,7 +3862,8 @@ class Jobs:
                     ready = all(c.get("scripted") or not state.get("dubbing") for c in state["clips"]
                                 if c["selected"] and (requested is None or c["id"] in requested))
                     changes = {**(changes or {}), **({"auto_stage": "preview"} if ready else {}),
-                               "reuse_translations_only": False, "river_deferred": None,
+                               "reuse_translations_only": bool((changes or {}).get("recovery_cache_only")),
+                               "river_deferred": None,
                                "river_resume_stage": state.get("auto_stage"),
                                "river_retry_confirmation": None, "river_uncertain": pending}
                 else:

@@ -11,7 +11,7 @@ from .twitch_media import EditError
 
 # Source anchors must occur in the English turn or its verified adjacent context.
 # Each rule covers one entity rather than allowing arbitrary phonetic substitutions.
-ENTITY_READING_VERSION = "ru-entity-readings-v2"
+ENTITY_READING_VERSION = "ru-entity-readings-v3"
 ENTITY_READINGS = (
     (r"\bfelipe\b", r"\b(?:фелипе|фелипом|филиппе|филиппи|филиппом|феллиппом)\b", "фелипе"),
     (r"\bpower play\b", r"\b(?:пауэр[ -]?пле[йя]|power\s*play)\b", "пауэрплей"),

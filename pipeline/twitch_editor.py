@@ -1587,6 +1587,9 @@ def verified_dub_words(target, turn, duration, speech, build_captions, *, verifi
             readings = dub_acoustics.entity_readings([*errors, third] if third else errors, phonetic, reference)
             measured_proof = dub_acoustics.assess(ctc, vocab, reference, duration,
                                                  independent_readings=readings)
+            if (measured_proof["verified"] and dub_acoustics.reference(reference) != dub_acoustics.reference(expected)
+                    and len(measured_proof["words"]) == len(dub_acoustics.reference(expected).split())):
+                measured_proof["entity_sound_variant"] = reference
             if measured_proof["verified"] or measured_proof.get("similarity", -1) >= proof.get("similarity", -1):
                 proof = measured_proof
             if proof["verified"]:

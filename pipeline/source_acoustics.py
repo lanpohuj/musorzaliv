@@ -136,13 +136,25 @@ def separator(vocals, accompaniment, checksums):
     return sherpa.OfflineSourceSeparation(config)
 
 
-def separate_interval(source, start, end, target, models, checksums):
+@lru_cache(maxsize=16)
+def _audio_streams(source, fingerprint):
+    result = media.run_media([media.executable("ffprobe"), "-v", "error", "-select_streams", "a",
+                              "-show_entries", "stream=index,codec_name,channels,channel_layout:stream_tags=language,title",
+                              "-of", "json", str(source)], timeout=30)
+    return tuple(json.loads(result)["streams"])
+
+
+def audio_streams(source, fingerprint):
+    return _audio_streams(source, fingerprint)
+
+
+def separate_interval(source, start, end, target, models, checksums, *, track=0):
     from scipy.signal import correlate, correlation_lags, resample_poly
 
     with TemporaryDirectory(dir=target.parent, prefix="separation-") as directory:
         original = Path(directory) / "stereo.wav"
         media.ffmpeg("-ss", str(start), "-i", str(source), "-t", str(end-start),
-                     "-map", "0:a:0", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(original))
+                     "-map", f"0:a:{track}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(original))
         with wave.open(str(original), "rb") as audio:
             pcm = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
         samples = np.ascontiguousarray(pcm.reshape(-1, 2).T, dtype=np.float32) / 32768
@@ -179,10 +191,12 @@ def separate_interval(source, start, end, target, models, checksums):
     return dict(raw_shift_samples=shift, reconstruction_similarity=round(float(similarity), 4))
 
 
-def audio_variant(source, folder, fingerprint, start, end, variant):
+def audio_variant(source, folder, fingerprint, start, end, variant, *, track=0):
     provenance = dict(version=VERSION, source_sha256=fingerprint, bounds=[start, end],
                       time_reference="source_video_s", filter=variant.graph, variant=variant.name,
                       sample_rate=media.ASR_SAMPLE_RATE, channels=1)
+    if track:
+        provenance["audio_track"] = track
     models = separation_models() if variant.name == "spleeter_vocals" else None
     if models:
         from .speaker_diarization import local_runtime
@@ -199,9 +213,10 @@ def audio_variant(source, folder, fingerprint, start, end, variant):
             temp = Path(directory) / "audio.wav"
             filters = ["-af", variant.graph] if variant.graph else []
             if models:
-                alignment = separate_interval(source, start, end, temp, models, tuple(provenance["model_hashes"]))
+                alignment = separate_interval(source, start, end, temp, models, tuple(provenance["model_hashes"]),
+                                              track=track)
             else:
-                media.ffmpeg("-ss", str(start), "-i", str(source), "-t", str(end-start), "-map", "0:a:0",
+                media.ffmpeg("-ss", str(start), "-i", str(source), "-t", str(end-start), "-map", f"0:a:{track}",
                              *filters, "-ar", str(media.ASR_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(temp))
             with wave.open(str(temp), "rb") as audio:
                 seconds = audio.getnframes() / audio.getframerate()
@@ -242,6 +257,67 @@ def pcm_evidence(path, start, end):
                 rms_dbfs=round(20*np.log10(max(rms, 1.)/32768), 2), exact_digital_silence=peak == 0.)
 
 
+FUSION_STRATEGY = "fuse_timed_words_v1"
+
+
+def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, streams, captions, evidence):
+    from . import source_alignment
+
+    folder = job.folder / clip["id"]
+    language = original.review.get("language")
+    zip_model = zipformer_model() if language == "en" else None
+    variants = (MIX, VARIANTS["denoise_speech_band"][0])
+    readings, zip_readings, alignments = [], [], []
+    ctc_model = source_alignment.assets() if language == "en" else None
+    failures = 0
+    for track, stream in enumerate(streams):
+        prepared = variants
+        if stream.get("channels") == 2 and separation_models():
+            prepared = (*variants, VARIANTS["separate_vocals_and_effects"][0])
+        for variant in prepared:
+            path, proof = audio_variant(job.source, folder, fingerprint, start, end, variant, track=track)
+            identity = f"{track}:{variant.name}"
+            details = dict(audio=path.name, provenance=proof, asr=[])
+            evidence["variants"].append(details)
+            for reader in readers:
+                rows, cache, model = recognize(reader, folder, path, proof, language)
+                details["asr"].append(dict(cache=cache, model=model))
+                if rows.review["status"] == "retryable_failure":
+                    failures += 1
+                else:
+                    readings.append((model["model"], "whisper", identity, rows))
+            if zip_model:
+                zip_reading, cache = recognize_zipformer(path, proof, zip_model)
+                zip_readings.append(("zipformer-small-en-2023-06-26", identity, zip_reading))
+                details["zipformer"] = dict(cache=cache, text=zip_reading["text"])
+            if ctc_model and variant in (MIX, variants[1]):
+                logits, vocab, decoded, model = source_alignment.recognize(path, proof, ctc_model)
+                details["ctc"] = dict(decoded=decoded.get("free_text"), model=model, verified=[])
+                if logits is None:
+                    continue
+                hypotheses = [(word["word"], start+word["start"], "zipformer") for word in
+                              (zip_reading["words"] if zip_model else [])]
+                hypotheses.extend((word["word"], word["source_video_s"], "youtube_en_orig") for word in captions)
+                lo, hi = issue["source_start"], issue["source_end"]
+                for spelling, onset, origin in hypotheses:
+                    word = tokens(spelling)
+                    if not (lo-.23 <= onset <= hi+.1 and len(word) == 1 and len(word[0]) >= 2):
+                        continue
+                    for aligned in source_alignment.supports(logits, vocab, spelling, onset, start):
+                        measured = dict(word=aligned, model=model, audio_variant=identity, hypothesis_origin=origin,
+                                        hypothesis_source_video_s=onset)
+                        alignments.append(measured)
+                        details["ctc"]["verified"].append(measured)
+    evidence["artifact_identity"] = editor.stable_id(evidence["variants"])
+    result = asr_review.fuse_source_words(original, issue, clip["start"], start, readings, zip_readings, captions,
+                                          alignments)
+    if result is None:
+        return original, "retryable_failure" if failures and not readings else "unresolved", evidence
+    lo, hi = issue["source_start"], issue["source_end"]
+    remains = any(row["source_start"] < hi and row["source_end"] > lo for row in result.review["intervals"])
+    return result, "partially_resolved" if remains else "verified", evidence
+
+
 def review_window(job, clip, original, operation, primary, alternate, fingerprint, speaker_map):
     folder = job.folder / clip["id"]
     strategy = operation["next_action"]
@@ -260,8 +336,18 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
     evidence = dict(bounds=[lo, hi], time_reference="source_video_s", context_bounds=[start, end],
                     speaker_spans=speakers, speaker_time_reference="clip_relative_s",
                     speaker_role="unknown", editorial_relevance="unknown", variants=[])
-    channels = int(media.run_media([media.executable("ffprobe"), "-v", "error", "-select_streams", "a:0",
-                                   "-show_entries", "stream=channels", "-of", "csv=p=0", str(job.source)]).strip())
+    streams = audio_streams(job.source, fingerprint)
+    if not streams:
+        return original, "not_applicable", dict(evidence, reason="no_audio_streams")
+    evidence["streams"] = list(streams)
+    if strategy == FUSION_STRATEGY:
+        state = job.read()
+        captions = media.youtube_caption_words(state.get("youtube_url") or state.get("source_url"),
+                                              job.folder, fingerprint, cached_only=True)
+        evidence["source_captions"] = [item for item in captions if lo-.3 <= item["source_video_s"] <= hi+.3]
+        return review_fusion(job, clip, original, issue, (primary, alternate), fingerprint,
+                             start, end, streams, evidence["source_captions"], evidence)
+    channels = streams[0]["channels"]
     variants = [item for item in VARIANTS[strategy] if not item.stereo or channels == 2]
     if not variants:
         return original, "not_applicable", dict(evidence, reason="source_has_no_stereo_track")

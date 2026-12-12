@@ -7,6 +7,14 @@ from pipeline import dub_recovery, dub_timing, twitch_editor as editor
 
 
 class DubReviewTests(TestCase):
+    def test_ctc_references_can_verify_an_initial_double_consonant_as_a_single_sound(self):
+        from pipeline.dub_acoustics import reference_variants
+
+        text = "Зайдём в «Аннелор» за покупками."
+        self.assertIn("Зайдём в «Анелор» за покупками.",
+                      list(reference_variants(text, text, "We will stop at Annelor.")))
+        self.assertNotIn("Зайдём в «Анелор» за покупками.",
+                         list(reference_variants(text, text, "We will stop at Anelor.")))
     def test_final_mix_corroborates_verified_waveform_without_waiving_conflicting_facts(self):
         measured = dict(correlations=[.998], word_errors_s=[.001], gain_db=[-.5],
                         ending=dict(correlation=.99, error_s=0., gain_db=-.8))

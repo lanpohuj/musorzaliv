@@ -277,6 +277,99 @@ def corroborated_context_words(original, primary, alternate, clip_start, window_
     return None
 
 
+def fuse_source_words(original, issue, clip_start, window_start, readings, zip_readings=(), captions=(),
+                      alignments=()):
+    """Combine timed agreement without voting repeatedly for channels of one model."""
+    lo, hi = issue["source_start"], issue["source_end"]
+    hits = []
+    for model, family, variant, rows in readings:
+        for row in rows:
+            for word in row.get("words", []):
+                key = tokens(word.get("word", ""))
+                a, b = word["start"]+window_start, word["end"]+window_start
+                score = word.get("probability", 0.)
+                if (len(key) == 1 and score >= .80 and b > a and lo <= (a+b)/2 < hi
+                        and any(min(y, b)-max(x, a) >= min(.06, (b-a)/2)
+                                for x, y in rows.review.get("vad_spans", []))):
+                    hits.append(dict(key=key[0], word=word["word"], start=a, end=b, confidence=score,
+                                     model=model, family=family, audio_variant=variant))
+
+    def same_slot(a, b):
+        common = min(a["end"], b["end"])-max(a["start"], b["start"])
+        return common >= .54*min(a["end"]-a["start"], b["end"]-b["start"]) and abs(
+            a["start"]-b["start"]) <= .24
+
+    candidates = []
+    occupied = [(clip_start+row["start"], clip_start+row["end"]) for row in original]
+    for hit in sorted(hits, key=lambda h: (-h["confidence"], h["start"])):
+        a, b = hit["start"], hit["end"]
+        if a < clip_start or any(x < b-.012 and y > a+.012 for x, y in occupied):
+            continue
+        related = [word for word in hits if same_slot(hit, word)]
+        matching = {word["model"]: word for word in sorted(related, key=lambda h: h["confidence"])
+                    if word["key"] == hit["key"]}
+        if any(word["key"] != hit["key"] and word["confidence"] >= .86 for word in related):
+            continue
+        zip_matches = [dict(model=model, family="zipformer", audio_variant=variant,
+                            source_video_s=word["start"]+window_start)
+                       for model, variant, reading in zip_readings for word in reading["words"]
+                       if tokens(word["word"]) == [hit["key"]]
+                       and abs(word["start"]+window_start-a) <= .24]
+        caption_matches = [word for word in captions if tokens(word["word"]) == [hit["key"]]
+                           and abs(word["source_video_s"]-a) <= .19]
+        acoustic_agreement = sum(word["confidence"] >= .89 for word in matching.values()) >= 2
+        if not ((hit["confidence"] >= .87 and zip_matches)
+                or (acoustic_agreement and (caption_matches or hit["confidence"] >= .96))):
+            continue
+        candidates.append(dict(word=hit["word"], start=round(a-clip_start, 4), end=round(b-clip_start, 4),
+                               probability=hit["confidence"], evidence=dict(
+                                   time_reference="source_video_s", acoustic=list(matching.values()),
+                                   zipformer=zip_matches, captions=caption_matches)))
+        occupied.append((a, b))
+    for entry in alignments:
+        word = entry["word"]
+        a, b = word["start"]+window_start, word["end"]+window_start
+        if (not lo <= (a+b)/2 < hi or a < clip_start
+                or any(x < b-.012 and y > a+.012 for x, y in occupied)):
+            continue
+        span = dict(start=a, end=b)
+        if any(hit["key"] != tokens(word["word"])[0] and hit["confidence"] >= .88 and same_slot(span, hit)
+               for hit in hits):
+            continue
+        if not any(x < b and y > a for _, _, _, rows in readings for x, y in rows.review.get("vad_spans", [])):
+            continue
+        candidates.append(dict(word=word["word"].lower(), start=round(a-clip_start, 4),
+                               end=round(b-clip_start, 4), evidence=dict(
+                                   time_reference="window_relative_s", window_start=window_start,
+                                   forced_alignment=entry)))
+        occupied.append((a, b))
+    if not candidates:
+        return None
+    lines = []
+    for word in sorted(candidates, key=lambda w: w["start"]):
+        if lines and word["start"]-lines[-1][-1]["end"] <= .32:
+            lines[-1].append(word)
+        else:
+            lines.append([word])
+    new = [dict(start=words[0]["start"], end=words[-1]["end"], words=words,
+                text=" ".join(w["word"].strip() for w in words),
+                timing_evidence="word_evidence_fusion_v1") for words in lines]
+    remaining = [interval for interval in original.review["intervals"] if interval is not issue]
+    cursor = lo
+    for a, b in _coverage(new):
+        a, b = a+clip_start, b+clip_start
+        if a-cursor > .08:
+            remaining.append(_issue(cursor-clip_start, min(a, hi)-clip_start, clip_start, issue["reason"]))
+        cursor = max(cursor, b)
+    if hi-cursor > .08:
+        remaining.append(_issue(cursor-clip_start, hi-clip_start, clip_start, issue["reason"]))
+    rows = sorted([*original, *new], key=lambda row: row["start"])
+    spans = _coverage(rows)
+    return SpeechRows(rows, dict(original.review, status="uncertain" if remaining else "success",
+                                 intervals=remaining, confirmed_seconds=_duration(spans),
+                                 confirmed_spans=_absolute(spans, clip_start)))
+
+
 def corroborated_timed_subset(original, primary, alternate, clip_start, window_start, start, end,
                              *, source_captions=()):
     """Add a corroborated timed phrase, keeping all unaccounted time."""

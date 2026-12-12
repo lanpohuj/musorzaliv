@@ -142,6 +142,7 @@ class Action(BaseModel):
     prepare_clip_ids: list[str] | None = Field(default=None, max_length=512)
     retry_failed: bool = False
     defer_export: bool = False
+    local_recovery_only: bool = False
     restyle_clip_ids: list[str] | None = Field(None, min_length=1, max_length=512)
 
 
@@ -1162,7 +1163,8 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
                     batch_editorial_titles=not state.get("manual_mode") or state.get("dubbing",True),
                     translation_focus=None, preview_focus=None,
-                    reuse_translations_only=False, river_deferred=None, river_deferred_until=None,
+                    reuse_translations_only=options.local_recovery_only, recovery_cache_only=options.local_recovery_only,
+                    river_deferred=None, river_deferred_until=None,
                     voices=(state.get("voices") or manager.reusable_voices(state)) if state.get("dubbing") else state.get("voices"),
                     **layer_changes,
                 ))

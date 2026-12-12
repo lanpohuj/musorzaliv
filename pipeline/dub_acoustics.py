@@ -62,7 +62,7 @@ def reference_variants(display, expected, source):
     if spoken != expected:
         yield spoken
     variant = expected
-    if re.search(r"\b[A-Z][a-z]+([a-z])\1[a-z]*\b", source):
+    if re.search(r"\b[A-Z][a-z]*([a-z])\1[a-z]*\b", source):
         for word in re.findall(r"\b[А-ЯЁ][а-яё]+\b", display):
             shorter = re.sub(r"([бвгджзклмнпрстфхцчшщ])\1", r"\1", word, flags=re.I)
             if shorter != word:

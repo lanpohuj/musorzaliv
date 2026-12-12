@@ -353,6 +353,9 @@ def publish(clip, blocks, *, audio_pending=False):
     complete = ready(blocks, audio_pending=audio_pending)
     clip.update(translation_blocks=blocks, translation_status="verified" if complete else NEEDS_REVIEW,
                 scripted=complete,
+                speaker_attribution={b["id"]: dict(speaker_role=b.get("source_speaker") or "unknown",
+                    dubbing_voice=b["speaker"] if b["speaker"] in {"streamer", "guest"} else "streamer")
+                    for b in blocks},
                 turns=[dict(translation_id=b["id"], start=b["start"], end=b["end"], role=b["speaker"] if b["speaker"] in {"streamer", "guest"} else "streamer",
                             voice_assignment="default" if b["speaker"] == "unknown" else "assigned",
                             english=b["source_text"], russian=b["adapted_text"], emotion=b["emotion"],
