@@ -1414,6 +1414,9 @@ class Job:
             if style and stage in {"adapt","full","missing-repair","semantic-repair"}:
                 context = {**context,"narration_style":style.model_dump()}
                 policy = [narration.VERSION]
+            strategy = state.get("recovery_strategy")
+            if strategy == "audit_existing_translation_with_context":
+                policy = [*policy, strategy]
             value, tokens = self._cloud_cache([coverage.VERSION, stage, identity, rows, context, clip.get("translation_retry", 0), *policy], schema,
                                              lambda: engine.translation_stage(stage, rows, context, schema), trace=trace)
             for key in usage:
@@ -1421,6 +1424,12 @@ class Job:
             return value
 
         previous = clip.get("translation_blocks", [])
+        if state.get("recovery_strategy") == "audit_existing_translation_with_context":
+            previous = [dict(row) for row in previous]
+            for row in previous:
+                if row["coverage_status"] not in {"equivalent", "human_verified"} and not row.get("manual_text"):
+                    for field in ("missing_repair_attempted", "missing_audit_attempted", "repair_attempted"):
+                        row.pop(field, None)
         if clip.get("editorial_end_repair") or state.get("manual_mode") and state.get("status") == "automating":
             available = {old["id"] for old in previous}
             previous = [*previous, *(row for row in coverage.reuse_trimmed_translation(blocks, previous)
@@ -1490,7 +1499,7 @@ class Job:
                     clip.update(ad_at=None, ad_enabled=False)
                 return self._script_clip(clip, model, speech, has_audio, translation_trace=translation_trace)
         incomplete_source = bool(transcript.review["intervals"] and not clip.get("speech_reviewed"))
-        if incomplete_source and not (transcript and translation_trace and not state.get("manual_mode")
+        if incomplete_source and not (transcript and translation_trace and manual_trace is None
                                       and state.get("recovery_strategy") == "corroborate_timed_source_evidence"):
             clip.update(scripted=False, preview_key=None)
             raise asr_review.ReviewRequired("Проверьте отмеченные участки исходной речи перед переводом и дубляжом.")
@@ -1499,6 +1508,8 @@ class Job:
                 and not needs_manual_review and not self._needs_source_identity_review(state, clip)):
             return False
         proxy = folder / "script.partial.mp4"
+        if incomplete_source and detected == "ru":
+            raise asr_review.ReviewRequired("Остались спорные участки исходной речи.")
         if detected == "ru" or transcript.review["status"] == "no_speech_confirmed":
             clip.update(turns=[], scripted=True, script_key=identity, asr=provenance, dub_original=True,
                         transcript_file=transcript_path.name, source_sha256=fingerprint,
@@ -3247,6 +3258,9 @@ class Jobs:
         for state in self.all(include_pending=True):
             if state["status"] == "automating":
                 job = self.get(state["id"])
+                if job.pause_marker.exists():
+                    job.update(status="paused", production_status="paused", progress=None)
+                    continue
                 record = job.update(river_retry_confirmation=None)
                 action = record.get("operation")
                 self.submit_job(job, action if action in {"automatic", "prepare", "assemble"} else "automatic")
@@ -3457,6 +3471,9 @@ class Jobs:
             if state["status"] == "paused" and retry.get("next_retry_at") is not None:
                 return job.update(provider_retry=dict(retry, next_retry_at=None),
                                   production_status="paused", error=None)
+            if state["status"] == "automating":
+                job.pause_marker.touch()
+                return dict(job.read(), pause_requested=True)
             if state["status"] != "analyzing":
                 raise media.EditError("Сейчас нет анализа или запланированного повтора.")
             job.pause_marker.touch()
@@ -3482,7 +3499,10 @@ class Jobs:
                 raise media.EditError("Выберите режим нарезки.")
             if dubbing is None:
                 dubbing = state.get("dubbing", True)
-            if state.get("auto_stage") in {"review", "finished"} or not state.get("source_info"):
+            incomplete = state.get("production_status") in {"partial_result", "unresolved"} and bool(
+                any(clip["selected"] for clip in state["clips"]))
+            if ((state.get("auto_stage") in {"review", "finished"} and not incomplete)
+                    or not state.get("source_info")):
                 raise media.EditError("Обработка недоступна для этого состояния задачи.")
             if mode == "manual" and (not state.get("manual_mode") or not any(c["selected"] for c in state["clips"])):
                 raise media.EditError("Добавьте ручную разметку.")
@@ -3503,7 +3523,7 @@ class Jobs:
                 initial_stage = "script" if dubbing else "preview"
             return self.start(job, "automatic", river_confirmation=river_confirmation,
                                  changes=dict(automatic_mode=mode, dubbing=dubbing,
-                                              auto_stage=state.get("auto_stage") or initial_stage,
+                                              auto_stage="script" if incomplete else state.get("auto_stage") or initial_stage,
                                               prepare_focus_ids=None, studio_finalize=True, repair_delivery=True,
                                               budget_usd=budget_usd, start_when_ready=False,
                                               voices=voices or dict(streamer=None, guest=None),

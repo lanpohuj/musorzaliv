@@ -688,7 +688,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                 positive_env("TWITCH_RIVER_JOB_BUDGET_USD", None),
                 estimated_per_review=river_cost(dict(input_tokens=boards*1600+6000, output_tokens=8192), model)
                 if priced_river else None)
-        state["pause_requested"] = state["status"] == "analyzing" and job.pause_marker.exists()
+        state["pause_requested"] = state["status"] in {"analyzing", "automating"} and job.pause_marker.exists()
         state["fish_price"] = fish_price()
         if state.get("source_info") and state.get("source") and job.source.is_file() and (state.get("candidate_library") or state.get("clips") or state.get("story_map")):
             source = state.get("editorial_source") or source_hash(job.source)

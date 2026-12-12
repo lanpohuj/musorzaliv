@@ -525,8 +525,9 @@ def run(job):
             rows = production_operations.reconcile(state, issues, already_exported | exported.keys(), now=time())
             queued = production_operations.next_due(rows, time())
             queue_changes = dict(production_operations=rows, recovery_operations=[], recovery_strategy=None)
+        stopped = bool(queued and job.pause_marker.exists())
         job.update(status="paused" if queued else "review" if incomplete else "done",
-                   production_status="recovery_queued" if queued else production_status, provider_retry=None,
+                   production_status="paused" if stopped else "recovery_queued" if queued else production_status, provider_retry=None,
                    auto_stage="recovery" if queued else "blocked" if incomplete and queue_changes else "finished",
                    export_focus_ids=None, auto_retry_clip=None,
                    auto_issues=issues, files=files, error=notice, progress=None, prepare_focus_ids=None,

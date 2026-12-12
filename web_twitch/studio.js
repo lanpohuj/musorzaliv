@@ -722,7 +722,10 @@ function renderActions() {
     }), "primary"));
     return;
   }
-  if (job.status === "automating") return;
+  if (job.status === "automating") {
+    if (!job.pause_requested) add("Приостановить после текущей операции", "pause");
+    return;
+  }
   if (job.auto_stage === "finished") {
     // Details and targeted retries belong to the clip workspace.
   } else if (!job.automatic_mode && job.source_info && ["source_ready", "review", "scripted", "preview", "done"].includes(job.status)) {

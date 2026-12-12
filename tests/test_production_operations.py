@@ -32,3 +32,69 @@ class ProductionOperationsTests(unittest.TestCase):
         self.assertEqual(sum(r["stage"] == "source_speech" and r["segment_id"] is not None for r in rows.values()), 2)
         translation = next(r for r in rows.values() if r["stage"] == "translation")
         self.assertEqual(translation["status"], "waiting_dependency")
+
+    def test_caption_evidence_requires_contiguous_words_and_keeps_rest_of_gap(self):
+        from pipeline import asr_review as asr
+
+        issue = dict(source_start=11., source_end=12.6, reason="vad_without_asr")
+        original = asr.SpeechRows([], dict(status="uncertain", intervals=[issue], attempts=1))
+        primary = asr.SpeechRows([], dict(intervals=[dict(issue, alternatives=["Go now"])]))
+        alternate = asr.SpeechRows([], dict(intervals=[]))
+        cloud = [dict(text="Go", start=1.02, end=1.28), dict(text="now", start=1.30, end=1.91)]
+        captions = [dict(word="Go", source_video_s=11.05), dict(word="now", source_video_s=11.38)]
+        recovered = asr.cross_checked_cloud_words(original, primary, alternate, cloud, 10., 10., 11., 12.6,
+                                                  source_captions=captions)
+        self.assertEqual(recovered[0]["text"], "Go now")
+        self.assertEqual(recovered.review["intervals"][0]["source_start"], 11.91)
+        captions[1]["source_video_s"] = 15
+        self.assertIsNone(asr.cross_checked_cloud_words(original, primary, alternate, cloud, 10., 10., 11., 12.6,
+                                                        source_captions=captions))
+
+    def test_local_render_failure_resumes_after_restart_to_one_valid_mp4(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from pipeline import twitch_media as media
+        from pipeline.twitch_web import curated_clip
+        from pipeline.twitch_workflow import Jobs
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = Jobs(root / "jobs", root / "out")
+            job = manager.create("", "Fixture", dubbing=False, overlay_mode="title_only")
+            source = job.folder / "source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=256x144:rate=30", "-t", "2",
+                         "-c:v", "libx264", str(source))
+            job.update(source=source.name)
+            job.prepare_source()
+            clip = curated_clip(job.read(), 0., 2., "Конкретный сюжет")
+            clip.update(camera_mode="off", selected=True, overlay_title=dict(
+                bounds=[0., 2.], origin="manual", text="Конкретный сюжет"))
+            job.update(clips=[clip], status="review")
+            original = media.render
+            failures = []
+
+            def render(*args, **kwargs):
+                if not kwargs.get("preview") and not failures:
+                    failures.append("render")
+                    raise media.EditError("Temporary local renderer failure")
+                return original(*args, **kwargs)
+
+            with patch.object(media, "render", side_effect=render):
+                manager.start(job, "assemble", changes=dict(
+                    studio_finalize=True, repair_delivery=True, prepare_focus_ids=[clip["id"]], auto_stage="script"))
+                manager.worker.shutdown(wait=True)
+                self.assertEqual(job.read()["production_status"], "recovery_queued")
+                manager.close()
+                restarted = Jobs(root / "jobs", root / "out")
+                self.addCleanup(restarted.close)
+                restarted.recover()
+                restarted.resume_due()
+                restarted.resume_due()
+                restarted.worker.shutdown(wait=True)
+            self.assertEqual(job.read()["status"], "done")
+            (output,) = tuple(job.output.glob("*.mp4"))
+            media.verify_export(output, (1080, 1920), 2.)
+            self.assertTrue(all(row["status"] == "complete"
+                                for row in job.read()["production_operations"].values()))
