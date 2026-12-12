@@ -1041,8 +1041,8 @@ class Job:
             if clip.get("script_key"):
                 identities.insert(0, clip["script_key"])
         if operation:
-            repaired = self._recover_source_window(clip, speech, transcript, fingerprint, speaker_map, operation)
-            clip["_source_recovery_changed"] = list(repaired) != list(transcript)
+            repaired, recovery = self._recover_source_window(clip, speech, transcript, fingerprint, speaker_map, operation)
+            clip["_source_recovery_changed"] = repaired is not transcript
         elif automatic and has_audio and transcript.review["intervals"] and not isinstance(persisted, list):
             repaired = self._retry_clip_speech(clip, speech, transcript, fingerprint)
         else:
@@ -1069,10 +1069,18 @@ class Job:
         transcript_path = folder / f"speech-{identity}.json"
         if editor.read_json(transcript_path) != transcript:
             editor.write_json(transcript_path, transcript)
+        if operation:
+            changes = None
+            if recovery["changed"]:
+                changes = dict(transcript_file=transcript_path.name, asr_review=clip["asr_review"],
+                               source_sha256=fingerprint, asr=provenance, scripted=False, preview_key=None)
+            production_operations.record_source_result(
+                self, operation, operation["next_action"], recovery["result"], recovery["evidence"],
+                now=time(), clip_changes=changes)
         return identity, fingerprint, provenance, transcript_path, transcript, detected
 
     def _recover_source_window(self, clip, speech, transcript, fingerprint, speakers, operation):
-        from . import production_operations, source_acoustics
+        from . import source_acoustics
 
         strategy = operation["next_action"]
         base = transcript.cache_name
@@ -1093,13 +1101,11 @@ class Job:
                            changed=repaired is not transcript)
             if result not in {"retryable_failure", "waiting_resource", "waiting_provider"}:
                 editor.write_json(marker, payload)
-        production_operations.record_source_result(
-            self, operation, strategy, payload["result"], payload["evidence"], now=time())
         if not payload["changed"]:
-            return transcript
+            return transcript, payload
         repaired = asr_review.SpeechRows(payload["rows"], payload["review"])
         repaired.cache_name = base
-        return repaired
+        return repaired, payload
 
     def _retry_clip_speech(self, clip, speech, transcript, fingerprint):
         """Retry a few unresolved source intervals and adopt only independently timed speech."""

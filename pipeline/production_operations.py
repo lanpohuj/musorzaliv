@@ -28,7 +28,7 @@ def source_operation(state, clip_id):
                  and records[key]["stage"] == "source_speech"), None)
 
 
-def record_source_result(job, operation, strategy, result, evidence, *, now):
+def record_source_result(job, operation, strategy, result, evidence, *, now, clip_changes=None):
     """Commit evidence only for the interval whose handler returned."""
     state = job.read()
     rows = state["production_operations"]
@@ -51,7 +51,11 @@ def record_source_result(job, operation, strategy, result, evidence, *, now):
     else:
         rows[key] = dict(row, attempts=[*row.get("attempts", []), attempt],
                          artifact_identity=evidence.get("artifact_identity"))
-    job.update(production_operations=rows)
+    changes = {"production_operations": rows}
+    if clip_changes:
+        changes["clips"] = [{**clip, **clip_changes} if clip["id"] == row["clip_id"] else clip
+                            for clip in state["clips"]]
+    job.update(**changes)
 
 
 def reconcile(state, issues, ready, *, now):

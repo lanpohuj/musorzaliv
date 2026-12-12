@@ -44,3 +44,39 @@ class SourceWordFusionTests(unittest.TestCase):
         ])
         self.assertEqual([(i["source_start"], i["source_end"]) for i in result.review["intervals"]],
                          [(101.25, 101.3)])
+
+    def test_source_alignment_rejects_wrong_text_and_distant_anchor(self):
+        import numpy as np
+        from pipeline import source_alignment
+
+        vocab = {"<pad>": 0, "|": 1, "N": 2, "O": 3, "W": 4, "T": 5}
+        logits = np.full((150, len(vocab)), -14., dtype=np.float32)
+        decoded = [0] * len(logits)
+        decoded[51], decoded[54], decoded[57] = 2, 3, 4
+        logits[np.arange(len(decoded)), decoded] = 0.
+        supported = source_alignment.supports(logits, vocab, "now", 101., 100.)
+        self.assertEqual([x["unit"] for x in supported[0]["graphemes"]], ["N", "O", "W"])
+        self.assertGreater(supported[0]["start"], 1.)
+        self.assertEqual(source_alignment.supports(logits, vocab, "not", 101., 100.), [])
+        self.assertEqual(source_alignment.supports(logits, vocab, "now", 102., 100.), [])
+
+    def test_ffprobe_and_real_extraction_keep_separate_streams(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from pipeline import source_acoustics as acoustics, twitch_media as media
+        from pipeline.speech_integrity import source_hash
+
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = folder / "audio.mkv"
+            media.ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                         "-f", "lavfi", "-i", "sine=frequency=1000:duration=1",
+                         "-map", "0:a", "-map", "1:a", "-metadata:s:a:0", "language=eng",
+                         "-metadata:s:a:1", "language=jpn", "-c:a", "pcm_s16le", str(source))
+            digest = source_hash(source)
+            tracks = acoustics.audio_streams(source, digest)
+            self.assertEqual([stream["tags"]["language"] for stream in tracks], ["eng", "jpn"])
+            first, _ = acoustics.audio_variant(source, folder, digest, 0., .5, acoustics.MIX)
+            second, identity = acoustics.audio_variant(source, folder, digest, 0., .5, acoustics.MIX, track=1)
+            self.assertEqual(identity["audio_track"], 1)
+            self.assertNotEqual(source_hash(first), source_hash(second))

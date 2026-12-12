@@ -51,6 +51,26 @@ class ProductionOperationsTests(unittest.TestCase):
         self.assertFalse(persisted["unavailable_strategies"][row["next_action"]]["executed"])
         self.assertEqual(persisted["next_action"], "check_stereo_channels")
 
+    def test_consumed_source_attempt_and_revised_transcript_are_committed_together(self):
+        from unittest.mock import Mock
+
+        clip = dict(id="fixture", selected=True, start=1., end=8., asr_review=dict(
+            intervals=[dict(source_start=2., source_end=3., reason="vad_without_asr")]))
+        state = dict(clips=[clip], dubbing=True)
+        state["production_operations"] = production_operations.reconcile(
+            state, [dict(id="fixture", reason="ASR")], set(), now=100)
+        row = production_operations.next_due(state["production_operations"], 100)
+        state["recovery_operations"] = [row["operation_id"]]
+        job = Mock()
+        job.read.return_value = state
+        patch = dict(transcript_file="speech-verified.json", asr_review=dict(intervals=[]), scripted=False)
+        production_operations.record_source_result(job, row, row["next_action"], "verified",
+                                                   {}, now=101, clip_changes=patch)
+        job.update.assert_called_once()
+        update = job.update.call_args.kwargs
+        self.assertEqual(update["clips"], [{**clip, **patch}])
+        self.assertEqual(update["production_operations"][row["operation_id"]]["attempts"][0]["result"], "verified")
+
     def test_future_source_operation_remains_scheduled(self):
         rows = {
             "later": dict(status="queued", next_retry_at=110),
