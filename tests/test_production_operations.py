@@ -72,6 +72,19 @@ class ProductionOperationsTests(unittest.TestCase):
         self.assertIsNone(dub_recovery.source_bound_entity(
             source, translated, [source, source.replace("Zorivan", "Gorivan")], source, [source]))
 
+    def test_zipformer_correspondence_requires_same_timed_phrase(self):
+        from pipeline.source_acoustics import corroborating_zip_timing
+
+        expected = [dict(words=[dict(word="Close", start=1.1, probability=.9),
+                                dict(word="the", start=1.43, probability=.9),
+                                dict(word="door", start=1.66, probability=.9)])]
+        aligned = dict(words=[dict(word="close", start=.1), dict(word="the", start=.43),
+                              dict(word="door", start=.66)])
+        self.assertTrue(corroborating_zip_timing(aligned, expected, 1., 1., 2.))
+        self.assertFalse(corroborating_zip_timing(aligned, expected, 1.8, 1., 2.))
+        aligned["words"][-1]["word"] = "window"
+        self.assertFalse(corroborating_zip_timing(aligned, expected, 1., 1., 2.))
+
     def test_distinct_recovery_is_queued_and_then_exhausted(self):
         clip = {"id": "fixture", "selected": True, "start": 1., "end": 8., "scripted": True,
                 "manual_error": "Акустическая проверка"}

@@ -15,6 +15,7 @@ SOURCE_STRATEGIES = (
     "denoise_speech_band",
     "enhance_center_dialogue",
     "separate_vocals_and_effects",
+    "corroborate_with_zipformer",
 )
 
 

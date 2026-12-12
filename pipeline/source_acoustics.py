@@ -10,7 +10,7 @@ import json
 import numpy as np
 
 from . import asr_review, twitch_editor as editor, twitch_media as media
-from .speech_integrity import source_hash
+from .speech_integrity import source_hash, tokens
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,8 @@ VARIANTS = {
     ),
     "separate_vocals_and_effects": (Variant("spleeter_vocals", "", True),),
 }
+VARIANTS["corroborate_with_zipformer"] = (MIX, *VARIANTS["denoise_speech_band"],
+                                       *VARIANTS["separate_vocals_and_effects"])
 VERSION = "source-acoustics-v1"
 SEPARATION_ROOT = Path(__file__).resolve().parents[1] / ".local-data" / "source-acoustics"
 
@@ -42,6 +44,65 @@ SEPARATION_ROOT = Path(__file__).resolve().parents[1] / ".local-data" / "source-
 @lru_cache(maxsize=2)
 def local_reader(configuration):
     return editor.LocalSpeech({"whisper": json.loads(configuration)})
+
+
+def zipformer_model():
+    model = SEPARATION_ROOT / "sherpa-onnx-zipformer-small-en-2023-06-26"
+    paths = tuple(model / name for name in ("tokens.txt", "encoder-epoch-99-avg-1.int8.onnx",
+                                           "decoder-epoch-99-avg-1.onnx", "joiner-epoch-99-avg-1.int8.onnx"))
+    return paths if all(path.is_file() for path in paths) else None
+
+
+@lru_cache(maxsize=1)
+def zipformer_reader(paths, checksums):
+    from .speaker_diarization import local_runtime
+
+    sherpa = local_runtime()
+    if sherpa is None:
+        raise media.EditError("Локальный Zipformer недоступен без Sherpa ONNX.")
+    names = ("tokens", "encoder", "decoder", "joiner")
+    return sherpa.OfflineRecognizer.from_transducer(
+        **dict(zip(names, map(str, paths), strict=True)), num_threads=2, provider="cpu")
+
+
+def recognize_zipformer(path, provenance, paths):
+    from faster_whisper.audio import decode_audio
+
+    checksums = tuple(source_hash(model) for model in paths)
+    binding = dict(audio=provenance, model="zipformer-small-en-2023-06-26",
+                   weights=checksums, runtime=version("sherpa-onnx"), provider="cpu")
+    cache = path.with_name(f"zipformer-{editor.stable_id(binding)}.json")
+    result = editor.read_json(cache)
+    if result is None:
+        reader = zipformer_reader(paths, checksums)
+        stream = reader.create_stream()
+        stream.accept_waveform(16000, decode_audio(str(path)))
+        reader.decode_stream(stream)
+        response = stream.result
+        words = []
+        for value, expression_time in zip(response.tokens, response.timestamps, strict=True):
+            if not words or value.startswith((" ", "▁")):
+                words.append(dict(word=value.lstrip(" ▁"), start=float(expression_time)))
+            else:
+                words[-1]["word"] += value
+        result = dict(text=response.text, words=words, provenance=binding)
+        editor.write_json(cache, result)
+    return result, cache.name
+
+
+def corroborating_zip_timing(reading, verified_rows, offset, lo, hi):
+    """Corroborate complete timed words with an independently decoded phrase."""
+    expected = [word for row in verified_rows for word in row.get("words", []) if tokens(word["word"])]
+    if not expected or len(expected) < 2 or any(word.get("probability", 0.) < .82 for word in expected):
+        return False
+    words = reading["words"]
+    matches = 0
+    for index in range(len(words)-len(expected)+1):
+        section = words[index:index+len(expected)]
+        if all(tokens(a["word"]) == tokens(b["word"]) and abs(a["start"]+offset-b["start"]) <= .35
+               for a, b in zip(section, expected, strict=True)):
+            matches += lo-.15 <= section[0]["start"]+offset < hi
+    return matches == 1
 
 
 def separation_models():
@@ -198,6 +259,15 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
         return original, "not_applicable", dict(evidence, reason="source_has_no_stereo_track")
     if strategy == "separate_vocals_and_effects" and separation_models() is None:
         return original, "waiting_resource", dict(evidence, reason="local_source_separation_weights_unavailable")
+    zip_model = None
+    if strategy == "corroborate_with_zipformer":
+        if language != "en":
+            return original, "not_applicable", dict(evidence, reason="zipformer_model_requires_english")
+        zip_model = zipformer_model()
+        if zip_model is None:
+            return original, "waiting_resource", dict(evidence, reason="zipformer_weights_unavailable")
+        if separation_models() is None:
+            variants = [variant for variant in variants if variant.name != "spleeter_vocals"]
     state = job.read()
     captions = media.youtube_caption_words(state.get("youtube_url") or state.get("source_url"),
                                           job.folder, fingerprint, cached_only=True)
@@ -219,6 +289,17 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
         repaired = asr_review.corroborated_context_words(original, a, b, clip["start"], start, lo, hi)
         if repaired is None:
             repaired = asr_review.corroborated_timed_subset(original, a, b, clip["start"], start, lo, hi)
+        if zip_model:
+            zip_reading, zip_cache = recognize_zipformer(path, provenance, zip_model)
+            evidence["variants"][-1]["zipformer"] = dict(cache=zip_cache, text=zip_reading["text"])
+            if repaired is None:
+                for side in (a, b):
+                    subset = asr_review.merge_verified_retry(original, side, clip["start"], lo, hi, retry_start=start)
+                    if subset is not None and corroborating_zip_timing(
+                            zip_reading, [row for row in subset if row not in original], start-clip["start"],
+                            lo-clip["start"], hi-clip["start"]):
+                        repaired = subset
+                        break
         if (repaired is None and old_context and old_review.get("source_sha256") == fingerprint):
             cloud_cache = Path(old_context["cloud_cache"])
             cloud = editor.read_json(folder / cloud_cache.name)
