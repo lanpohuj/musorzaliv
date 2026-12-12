@@ -20,6 +20,13 @@ SOURCE_STRATEGIES = (
     "fuse_timed_words_v1",
     "align_timed_decoder_hypotheses_v1",
 )
+SOURCE_HANDLER_REVISIONS = {"fuse_timed_words_v1": 2, "align_timed_decoder_hypotheses_v1": 2}
+
+
+def current_attempt(attempt):
+    revision = SOURCE_HANDLER_REVISIONS.get(attempt["strategy"])
+    return (attempt["result"] != "retryable_failure" or revision is None
+            or attempt.get("handler_revision") == revision)
 
 
 def source_operation(state, clip_id):
@@ -37,9 +44,10 @@ def record_source_result(job, operation, strategy, result, evidence, *, now, cli
     row = rows[key]
     if key not in (state.get("recovery_operations") or ()) or strategy != row["next_action"]:
         return
-    if any(item["strategy"] == strategy for item in row.get("attempts", [])):
+    if any(item["strategy"] == strategy and current_attempt(item) for item in row.get("attempts", [])):
         return
     attempt = dict(strategy=strategy, result=result, completed_at=now, evidence=evidence,
+                   handler_revision=SOURCE_HANDLER_REVISIONS.get(strategy, 1),
                    executed=result not in {"waiting_resource", "waiting_provider", "not_applicable"})
     if result in {"waiting_resource", "waiting_provider"}:
         unavailable = {**row.get("unavailable_strategies", {}), strategy: attempt}
@@ -108,7 +116,14 @@ def reconcile(state, issues, ready, *, now):
             dependencies.append(key)
             previous = previous_records.get(key, {})
             attempts = list(previous.get("attempts", []))
-            attempted = [item["strategy"] for item in attempts]
+            attempted = list(dict.fromkeys(item["strategy"] for item in attempts if current_attempt(item)))
+            retryable_failures = dict(previous.get("retryable_failures", {}))
+            last_failure = previous.get("last_failure") or {}
+            for name in retryable_failures.copy():
+                prior = next((item for item in reversed(attempts) if item["strategy"] == name), None)
+                latest = last_failure if last_failure.get("strategy") == name else prior
+                if latest and not current_attempt(latest):
+                    retryable_failures.pop(name)
             active_strategy = state.get("recovery_strategy") or strategy
             if stage != "source_speech" and key in active and active_strategy not in attempted:
                 attempts.append(dict(strategy=active_strategy, result="unresolved", completed_at=now))
@@ -137,7 +152,7 @@ def reconcile(state, issues, ready, *, now):
                                 error_code=(segment or {}).get("reason") or stage,
                                 attempts=attempts, attempted_strategies=attempted,
                                 unavailable_strategies=unavailable,
-                                retryable_failures=previous.get("retryable_failures", {}),
+                                retryable_failures=retryable_failures,
                                 last_failure=previous.get("last_failure"),
                                 remaining_strategies=remaining,
                                 next_action=remaining[0] if remaining else None,

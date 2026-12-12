@@ -1080,12 +1080,15 @@ class Job:
         return identity, fingerprint, provenance, transcript_path, transcript, detected
 
     def _recover_source_window(self, clip, speech, transcript, fingerprint, speakers, operation):
-        from . import source_acoustics
+        from . import production_operations, source_acoustics
 
         strategy = operation["next_action"]
         base = transcript.cache_name
-        key = editor.stable_id([source_acoustics.VERSION, operation["operation_id"], strategy,
-                                fingerprint, base, list(transcript), transcript.review["intervals"]])
+        identity = [source_acoustics.VERSION, operation["operation_id"], strategy,
+                    fingerprint, base, list(transcript), transcript.review["intervals"]]
+        if revision := production_operations.SOURCE_HANDLER_REVISIONS.get(strategy):
+            identity.append(revision)
+        key = editor.stable_id(identity)
         marker = self.folder / clip["id"] / f"source-recovery-{key}.json"
         payload = editor.read_json(marker)
         if payload is None:

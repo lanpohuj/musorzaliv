@@ -71,6 +71,22 @@ class ProductionOperationsTests(unittest.TestCase):
         self.assertEqual(update["clips"], [{**clip, **patch}])
         self.assertEqual(update["production_operations"][row["operation_id"]]["attempts"][0]["result"], "verified")
 
+    def test_updated_handler_reopens_failed_strategy_without_resetting_other_attempts(self):
+        interval = dict(source_start=2., source_end=3., reason="vad_without_asr")
+        clip = dict(id="fixture", selected=True, start=1., end=8., asr_review=dict(intervals=[interval]))
+        state = dict(clips=[clip], dubbing=True)
+        issues = [dict(id="fixture", reason="ASR")]
+        state["production_operations"] = production_operations.reconcile(state, issues, set(), now=100)
+        row = production_operations.next_due(state["production_operations"], 100)
+        failed = "fuse_timed_words_v1"
+        row["attempts"] = [dict(strategy=kind, result="retryable_failure" if kind == failed else "unresolved")
+                           for kind in production_operations.SOURCE_STRATEGIES]
+        row["retryable_failures"] = {failed: 2}
+        updated = production_operations.reconcile(state, issues, set(), now=110)[row["operation_id"]]
+        self.assertEqual(updated["remaining_strategies"], [failed])
+        self.assertEqual(updated["attempts"], row["attempts"])
+        self.assertNotIn(failed, updated["retryable_failures"])
+
     def test_future_source_operation_remains_scheduled(self):
         rows = {
             "later": dict(status="queued", next_retry_at=110),

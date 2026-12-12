@@ -281,7 +281,8 @@ def audio_event_evidence(path, provenance, lo, hi):
         return {"status": "waiting_resource", "resource": "sherpa-onnx"}
     from faster_whisper.audio import decode_audio
 
-    binding = dict(method="ced-audioset-tiny-int8-v1", weights=list(weights),
+    minimum_samples = 3200
+    binding = dict(method="ced-audioset-tiny-int8-v2", weights=list(weights), minimum_samples=minimum_samples,
                    runtime=version("sherpa-onnx"), audio=provenance["audio_sha256"],
                    target=[lo, hi], context=provenance["bounds"], time_reference="source_video_s")
     cache = path.with_name(f"audio-events-{editor.stable_id(binding)}.json")
@@ -290,16 +291,20 @@ def audio_event_evidence(path, provenance, lo, hi):
         return saved
     samples = decode_audio(str(path))
     offset = provenance["bounds"][0]
-    tags = {}
+    tags, padding = {}, {}
     for name, start, end in (("target", lo, hi), ("context", lo-1, hi+1)):
         audio = samples[max(0, round((start-offset)*16000)):max(0, round((end-offset)*16000))]
         if not audio.size:
             continue
+        extra = max(0, minimum_samples-audio.size)
+        if extra:
+            padding[name] = extra
+            audio = np.pad(audio, (extra//2, extra-extra//2))
         stream = tagger.create_stream()
         stream.accept_waveform(16000, audio)
         tags[name] = [dict(label=item.name, score=round(item.prob, 5)) for item in tagger.compute(stream)]
     # AudioSet tags are multilabel estimates. Speech and effects may coexist.
-    result = dict(binding, tags=tags, status="observed", editorial_relevance="unknown")
+    result = dict(binding, tags=tags, zero_padding_samples=padding, status="observed", editorial_relevance="unknown")
     editor.write_json(cache, result)
     return result
 
@@ -324,13 +329,21 @@ def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, 
         if stream.get("channels") == 2 and separation_models():
             prepared = (*variants, VARIANTS["separate_vocals_and_effects"][0])
         for variant in prepared:
-            path, proof = audio_variant(job.source, folder, fingerprint, start, end, variant, track=track)
+            try:
+                path, proof = audio_variant(job.source, folder, fingerprint, start, end, variant, track=track)
+            except (media.EditError, OSError, RuntimeError) as error:
+                evidence["variants"].append(dict(audio_track=track, variant=variant.name, failure=str(error)))
+                failures += 1
+                continue
             identity = f"{track}:{variant.name}"
             details = dict(audio=path.name, provenance=proof, asr=[])
             evidence["variants"].append(details)
             local_hypotheses = []
             if variant == MIX:
-                details["audio_events"] = audio_event_evidence(path, proof, issue["source_start"], issue["source_end"])
+                try:
+                    details["audio_events"] = audio_event_evidence(path, proof, issue["source_start"], issue["source_end"])
+                except (OSError, RuntimeError, ValueError) as error:
+                    details["audio_events"] = dict(status="unavailable", error=str(error))
             for reader in readers:
                 rows, cache, model = recognize(reader, folder, path, proof, language)
                 details["asr"].append(dict(cache=cache, model=model))
