@@ -223,6 +223,40 @@ def same_atomic_facts(original, candidate):
             and tuple(x for x in old if x not in negations) == tuple(x for x in new if x not in negations))
 
 
+def shared_verified_name(source, text, verified_takes):
+    """Reuse a proven quoted pronunciation anchored to the same source token."""
+    quoted_word = re.compile(r"«([А-Яа-яЁё]{5,})»")
+    consonants = str.maketrans(dict(zip("бвгджзклмнпрстфхцчшщ", (
+        "b", "v", "g", "d", "zh", "z", "k", "l", "m", "n", "p", "r", "s", "t", "f", "h", "ts", "ch", "sh", "shch"),
+        strict=True)))
+    vowels = frozenset("аеёиоуыэюя")
+
+    def latin_key(word):
+        return re.sub(r"[aeiouy]", "", word.casefold())
+
+    def source_terms(sentence, shape):
+        return {word for word in tokens(sentence) if re.fullmatch(r"[a-z]{5,}", word) and latin_key(word) == shape}
+
+    choices = set()
+    for match in quoted_word.finditer(text):
+        name = match[1].casefold()
+        shape = "".join(c for c in name if c not in vowels).translate(consonants)
+        shared = source_terms(source, shape)
+        if len(shared) != 1:
+            continue
+        for original, spoken in verified_takes:
+            if source_terms(original, shape) != shared:
+                continue
+            for old in quoted_word.finditer(spoken):
+                other = old[1].casefold()
+                if len(other) != len(name):
+                    continue
+                differences = [(a, b) for a, b in zip(name, other, strict=True) if a != b]
+                if len(differences) == 1 and all(v in vowels for v in differences[0]):
+                    choices.add(text[:match.start(1)] + old[1] + text[match.end(1):])
+    return choices.pop() if len(choices) == 1 else None
+
+
 def split_coordinated_negative(text):
     """Repeat the same predicate for two objects of 'нельзя … ни …, ни …'."""
     pattern = re.compile(r"(?<!\w)(?P<predicate>нельзя [а-яё]+(?:ть|ти)) ни "

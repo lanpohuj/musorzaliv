@@ -155,3 +155,10 @@ class ProductionOperationsTests(unittest.TestCase):
         self.assertEqual(revised, "Одна из проблем GTA 6: нельзя зарегистрировать самолёты. Лодки тоже нельзя зарегистрировать. Наверное, доступны два самолёта.")
         self.assertTrue(dub_recovery.same_atomic_facts(original, revised))
         self.assertIsNone(dub_recovery.split_coordinated_negative("Ни одна из них не готова."))
+
+    def test_verified_pronunciation_is_reused_only_for_same_source_name(self):
+        source = "Jason's gonado is still available."
+        current = "«Гонадо» Джейсона ещё доступна."
+        prior = [("Go downtown in Jason's gonado.", "Поезжай в центр на «Ганадо» Джейсона.")]
+        self.assertEqual(dub_recovery.shared_verified_name(source, current, prior), "«Ганадо» Джейсона ещё доступна.")
+        self.assertIsNone(dub_recovery.shared_verified_name("Jason's other car is still available.", current, prior))

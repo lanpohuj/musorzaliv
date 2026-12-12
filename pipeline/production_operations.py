@@ -69,6 +69,8 @@ def reconcile(state, issues, ready, *, now):
                 from .dub_recovery import split_coordinated_negative
                 if split_coordinated_negative(segment["expected"]):
                     strategies.append("split_identical_negative_predicate")
+            if stage == "dub" and segment and "«" in (segment.get("expected") or ""):
+                strategies.append("attest_name_against_verified_wav")
             remaining = [name for name in strategies if name not in attempted]
             exhausted = not remaining
             records[key] = dict(operation_id=key, clip_id=clip_id, segment_id=segment_id, stage=stage,

@@ -2207,8 +2207,9 @@ class Job:
                                     clauses = dub_recovery.semantic_delivery_parts(revised) if revised else None
                                     if clauses:
                                         try:
-                                            accepted = coverage.audit_split_negative(
-                                                repair_block, request, revised,
+                                            accepted = coverage.audit_delivery_rewrite(
+                                                repair_block, request, revised, strategy="split_identical_negative_predicate",
+                                                requirement="Verify the prohibition applies to both original objects.",
                                                 previous=delivery[i-1]["english"] if i else "",
                                                 following=delivery[i+1]["english"] if i+1 < len(delivery) else "")
                                         except RiverUncertain as pending:
@@ -2218,6 +2219,29 @@ class Job:
                                         else:
                                             if accepted:
                                                 yield dict(split_text=revised, split_parts=clauses, semantic_rewrite=True), False
+                                if data.get("recovery_strategy") == "attest_name_against_verified_wav":
+                                    takes = []
+                                    for row in recovery.values():
+                                        take = dub_recovery.committed_take(row)
+                                        name = take.get("wav", "") if take else ""
+                                        if re.fullmatch(r"[0-9a-f]{20}\.wav", name) and (work / name).is_file():
+                                            if source_hash(work / name) == take.get("sha256") and take.get("tts_text") and row.get("source"):
+                                                takes.append((row["source"], take["tts_text"]))
+                                    revised = dub_recovery.shared_verified_name(evidence_source, turn["russian"], takes)
+                                    if revised:
+                                        try:
+                                            accepted = coverage.audit_delivery_rewrite(
+                                                repair_block, request, revised, strategy="attest_name_against_verified_wav",
+                                                requirement="Verify that the quoted name refers to the exact same source entity.",
+                                                previous=delivery[i-1]["english"] if i else "",
+                                                following=delivery[i+1]["english"] if i+1 < len(delivery) else "")
+                                        except RiverUncertain as pending:
+                                            self.update(river_uncertain=pending.pending)
+                                        except RiverUnavailable as unavailable:
+                                            self.defer_river_dependency(unavailable)
+                                        else:
+                                            if accepted:
+                                                yield revised, False
                                 if (data.get("recovery_strategy") in {"verify_semantic_parts_and_cached_dub",
                                                                       "audit_and_synthesize_atomic_claims"}
                                         and not compact and not error.alignment and not turn.get("phonetic_repair")):
@@ -2469,14 +2493,18 @@ class Job:
                                 attempts = journal.setdefault("revisions", [])
                                 tts_text = phonetic["tts_text"] if phonetic else text
                                 revision = editor.stable_id([tts_text, data["voices"][role], fish.model])
-                                if (revision in attempts
-                                        or len(attempts) + bool(journal.get("pronunciation_attempt")) >= 4 + component_check):
+                                name_retry = (data.get("recovery_strategy") == "attest_name_against_verified_wav"
+                                              and not journal.get("verified_name_revision"))
+                                if (revision in attempts or (not name_retry
+                                        and len(attempts) + bool(journal.get("pronunciation_attempt")) >= 4 + component_check)):
                                     try:
                                         path, spoken, captions = synthesize_turn(
                                             revised, cache_only=True, pronunciation_text=tts_text if phonetic else None)
                                     except (dub_recovery.CachedTakeUnavailable, editor.DubVerificationError):
                                         continue
                                     break
+                                if name_retry:
+                                    journal["verified_name_revision"] = revision
                                 rejected.append(tts_text)
                                 attempts.append(revision)
                                 record("REPAIR", action="synthesize_revised_text", revision=revision)
@@ -2490,6 +2518,8 @@ class Job:
                                                or provider_error.provider == "Fish Audio"):
                                     attempts.remove(revision)
                                     rejected.remove(tts_text)
+                                    if journal.get("verified_name_revision") == revision:
+                                        journal.pop("verified_name_revision")
                                     record("WAIT", reason="synthesis_not_dispatched_or_refused", revision=revision)
                                 raise
                             except editor.DubVerificationError as revised_error:

@@ -506,7 +506,7 @@ def audit_neutral_source_reference(block, call, *, name, alternatives, previous,
         "coverage_status"] == "equivalent" else None
 
 
-def audit_split_negative(block, call, candidate, *, previous, following):
+def audit_delivery_rewrite(block, call, candidate, *, previous, following, strategy, requirement):
     from .dub_recovery import same_atomic_facts
 
     if not same_atomic_facts(block["adapted_text"], candidate):
@@ -515,8 +515,7 @@ def audit_split_negative(block, call, candidate, *, previous, following):
                full=block["translated_text"], russian=candidate)
     answers = unique_lines(call("audit-evidence-grounded-dub-repair", [row],
                                {"previous": previous, "following": following,
-                                "recovery_strategy": "split_identical_negative_predicate",
-                                "required": "Verify the prohibition applies to both original objects."},
+                                "recovery_strategy": strategy, "required": requirement},
                                AuditBatch).lines, {row["id"]})
     answer = answers.get(row["id"])
     return (answer is not None and answer.status == "equivalent"
