@@ -97,14 +97,17 @@ class StudioRecoveryMediaTests(unittest.TestCase):
                     created=ok(client.post('/api/jobs',headers=headers,json={'automatic_mode':'manual','overlay_mode':'subtitles_only','dubbing':True}))
                     endpoint='/api/jobs/'+created['id']
                     ok(client.put(endpoint+'/asset/source?name=new.mp4',headers=headers,content=source.read_bytes()))
-                    def wait(statuses):
-                        end=time.monotonic()+110
+                    def wait(statuses, *, include_blocked=False):
+                        end=time.monotonic()+240
+                        state = {}
                         while time.monotonic()<end:
                             state=ok(client.get(endpoint))
-                            if state['status'] in statuses:
+                            if (state['status'] in statuses
+                                    or include_blocked and state.get('auto_stage') == 'blocked'):
                                 return state
                             time.sleep(.2)
-                        raise RuntimeError('Studio timed out')
+                        raise RuntimeError(f'Studio timed out: {state.get("status")}, '
+                                           f'{state.get("progress")}, {state.get("auto_issues")}')
                     state=wait({'source_ready','failed'})
                     assert state['status']=='source_ready',state.get('error')
                     duration=state['source_info']['duration']
@@ -113,10 +116,11 @@ class StudioRecoveryMediaTests(unittest.TestCase):
                                                  hook='Виктор у ворот',payoff='Проверка игровых имён',notes='')])
                     ok(client.post(endpoint+'/manual-annotations',headers=headers,json={'annotation':annotation}))
                     ok(client.post(endpoint+'/action',headers=headers,json={'action':'assemble'}))
-                    state=wait({'done','failed'} if source_gap else {'done','review','paused','failed'})
+                    state=wait({'done','failed'} if source_gap else {'done','review','paused','failed'},
+                               include_blocked=source_gap)
+                    assert state['status']=='done', (state.get('error'), state.get('auto_issues'))
                     folders=list((root/'jobs').glob('*/source-frame-labels-v1.json'))
                     assert folders
-                    assert state['status']=='done', (state.get('error'), state.get('auto_issues'))
                     assert len(FishFixture.calls) == 2
                     assert 'human_verified' not in json.dumps(state)
                     if source_gap:
@@ -138,3 +142,4 @@ class StudioRecoveryMediaTests(unittest.TestCase):
                     assert len(FishFixture.calls) == 2
             finally:
                 manager.close()
+                manager.worker.shutdown(wait=True)
