@@ -367,6 +367,8 @@ def inspect_final_speech(mp4, work, timeline, duration, recognizer, *, measureme
                                         measured_turns.get(sample["start"]), equivalent=matches)
             if verdict == "critical_conflict":
                 raise media.EditError(f"Две проверки финального микса обнаружили расхождение числа или отрицания на {lo:.2f} с.")
+            if verdict == "inconclusive" and measurements is not None:
+                raise media.EditError(f"Разборчивость и содержание финального микса требуют проверки на {lo:.2f} с.")
             evidence.append(dict(**sample, heard=heard, vad_spans=[[round(lo+a, 3), round(lo+b, 3)] for a,b in activity],
                                  alternate_heard=alternate_heard, status=verdict, **checks))
     return {"version": 4, "time_reference": "output_s", "samples": evidence,

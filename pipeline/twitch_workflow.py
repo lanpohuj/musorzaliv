@@ -3293,6 +3293,9 @@ class Job:
                     evidence["visual_qa"] = media.verify_visual_export(output, prepared["duration"])
                     refreshed = True
                 if require_final_speech and not evidence.get("final_speech"):
+                    if data.get("studio_finalize") and not all(m.get("ending") for m in evidence.get("measurements") or []):
+                        evidence["measurements"] = media.measure_dub_sync(
+                            output, voice, prepared["timeline"], verify_endings=True)
                     evidence["final_speech"] = dub_timing.inspect_final_speech(output, work, prepared["timeline"],
                         prepared["duration"], self.local_speech, measurements=evidence.get("measurements"))
                     refreshed = True
