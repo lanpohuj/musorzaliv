@@ -2025,17 +2025,21 @@ class Job:
             missing_title = title_enabled and data.get("batch_editorial_titles") and (
                 clip.get("title_error") or not (clip.get("overlay_title") or {}).get("text"))
             self._ad(data, clip)
-            if dubbing and clip.get("translation_status") == coverage.NEEDS_REVIEW:
-                if data.get("studio_finalize") and asr_review.blocks_dubbing(clip, automatic=auto):
-                    self.prepare_confirmed_audio(data, clip, speech, cache_only=True)
-                raise coverage.ReviewRequired(f"«{clip['title']}»: подтвердите полный перевод и времена перед дубляжом.")
             if dubbing and asr_review.blocks_dubbing(clip, automatic=auto):
                 if data.get("studio_finalize"):
                     from .production_operations import source_operation
 
-                    self.prepare_confirmed_audio(data, clip, speech,
-                        cache_only=bool(data.get("reuse_translations_only") or source_operation(data, clip["id"])))
+                    cache_only = bool(data.get("reuse_translations_only") or source_operation(data, clip["id"])
+                                      or clip.get("translation_status") == coverage.NEEDS_REVIEW)
+                    self.prepare_confirmed_audio(data, clip, speech, cache_only=cache_only)
+                    count = len((clip.get("asr_review") or {}).get("intervals", []))
+                    if count:
+                        raise asr_review.ReviewRequired(
+                            f"Не подтверждена речь в исходнике. Спорных участков осталось {count}. "
+                            "Проверенные реплики и озвучка сохранены.")
                 raise asr_review.ReviewRequired("Сверьте отмеченные места с оригиналом и подтвердите проверку в редакторе.")
+            if dubbing and clip.get("translation_status") == coverage.NEEDS_REVIEW:
+                raise coverage.ReviewRequired(f"«{clip['title']}»: подтвердите полный перевод и времена перед дубляжом.")
             if dubbing and not clip.get("dub_original") and not clip.get("turns"):
                 raise coverage.ReviewRequired("Подготовьте и подтвердите перевод всех реплик этого клипа.")
             if (auto and clip.get("story_id") and clip.get("transcript_file")
