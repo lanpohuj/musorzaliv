@@ -265,6 +265,18 @@ def acoustic_entity_take(turn):
     return bool(evidence.get("verified") and evidence.get("entity_sound_variant"))
 
 
+def partial_dub_end(turn, blocks, pending, clip_start, clip_end, *, ad_at=None):
+    """Find the next boundary before which an independent take may end."""
+    end = turn["end"]
+    boundaries = [clip_end-clip_start]
+    starts = [min(b["source_start"], b.get("start", b["source_start"])) for b in blocks]
+    boundaries.extend(start for start in starts if start > turn["start"]+.001)
+    boundaries.extend(i["source_start"]-clip_start for i in pending if i["source_start"] >= clip_start+end-.001)
+    if ad_at is not None and ad_at >= end-.001:
+        boundaries.append(ad_at)
+    return max(end, min(boundaries))
+
+
 def final_speech_windows(timeline):
     """Sample complete approved Russian turns on the MP4 clock."""
     turns = [turn for turn in timeline if turn.get("heard_words")]

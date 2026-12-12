@@ -1888,7 +1888,7 @@ class Job:
 
     def prepare_confirmed_audio(self, data, clip, speech, *, cache_only):
         """Prepare independent translated blocks without opening the final render gate."""
-        from . import dub_recovery
+        from . import dub_acoustics, dub_recovery
         from .narration import Style
 
         if not data.get("voices") or clip.get("source_sha256") != source_hash(self.source):
@@ -1902,6 +1902,10 @@ class Job:
         issues = (clip.get("asr_review") or {}).get("intervals", [])
         style = Style.model_validate(data["dub_style"]) if data.get("dub_style") else None
         captions, _ = layers(render_mode(data, clip))
+        raw_root = self.folder / "fish-raw"
+        cache_revision = editor.stable_id([dub_recovery.ENTITY_READING_VERSION, speech.provenance("ru", False),
+            editor.dub_verifier_path() or editor.cached_dub_verifier(), dub_acoustics.provenance(),
+            raw_root.stat().st_mtime_ns if raw_root.is_dir() else None])
         fish = editor.FishVoices()
         try:
             turns = clip.get("turns", [])
@@ -1923,6 +1927,12 @@ class Job:
                 if (re.fullmatch(r"[0-9a-f]{20}\.wav", file) and (work / file).is_file()
                         and source_hash(work / file) == receipt.get("sha256")):
                     continue
+                slot_end = dub_timing.partial_dub_end(turn, blocks.values(), issues, clip["start"], clip["end"],
+                                                      ad_at=clip.get("ad_at") if clip.get("ad_enabled", True) else None)
+                revision = editor.stable_id([cache_revision, slot_end])
+                if (cache_only and receipt.get("status") == "needs_audio_review"
+                        and receipt.get("input_revision") == revision):
+                    continue
                 pending = dict(receipt.get("checkpoint") or {})
                 attempts = list(receipt.get("attempts") or [])
 
@@ -1932,8 +1942,8 @@ class Job:
                         fish.model = fish.recovery_model = tts_model
                     try:
                         return editor.dub_turn(
-                            line, voice, work, fish, None, speech, available_end=line["end"],
-                            build_captions=captions, raw_root=self.folder / "fish-raw",
+                            line, voice, work, fish, None, speech, available_end=slot_end,
+                            build_captions=captions, raw_root=raw_root,
                             russian_pronunciation=True, narration_style=style, nearby=nearby,
                             verified_english=source, **options)
                     finally:
@@ -1959,7 +1969,8 @@ class Job:
                     continue
                 except editor.DubVerificationError as error:
                     saved[identity] = dict(status="needs_audio_review", reason=str(error), source_bounds=[lo, hi],
-                                           block_id=block["id"], attempts=attempts, checkpoint=pending)
+                                           block_id=block["id"], attempts=attempts, checkpoint=pending,
+                                           input_revision=revision)
                 else:
                     saved[identity] = dict(status="verified", wav=artifact.name, sha256=source_hash(artifact),
                                            source_bounds=[lo, hi], block_id=block["id"],

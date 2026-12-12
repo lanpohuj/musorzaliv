@@ -162,6 +162,15 @@ class DubRecoveryTests(unittest.TestCase):
 
 
 class StructuredRecoveryTests(unittest.TestCase):
+    def test_partial_dub_can_borrow_quiet_time_without_crossing_pending_speech(self):
+        from pipeline.dub_timing import partial_dub_end
+
+        turn = {"start": 5., "end": 5.3}
+        blocks = [{"source_start": 5.}, {"source_start": 6.5}]
+        pending = [{"source_start": 105.7, "source_end": 106.2}]
+        self.assertAlmostEqual(partial_dub_end(turn, blocks, pending, 100., 110.), 5.7)
+        self.assertAlmostEqual(partial_dub_end(turn, blocks, pending, 100., 110., ad_at=5.5), 5.5)
+
     def test_cache_only_timing_failure_recovers_full_text_from_a_verified_reserve_take(self):
         from pipeline.dub_recovery import CachedTakeUnavailable, recover_take
         from pipeline.dub_timing import TIMING_REVIEW
