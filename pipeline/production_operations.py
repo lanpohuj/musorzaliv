@@ -95,7 +95,7 @@ def save_previews(worker, state, issues):
 
     from . import twitch_media as media
     from .speech_integrity import source_hash, write_json
-    from .studio_appearance import effective
+    from .studio_appearance import Appearance, effective
     from .twitch_editor import read_json
 
     if not state.get("dubbing") or not (state.get("source_info") or {}).get("audio"):
@@ -110,7 +110,7 @@ def save_previews(worker, state, issues):
     registry = read_json(registry_path) or {}
     fingerprint = source_hash(worker.source)
     for clip in candidates:
-        appearance = effective(state, clip)
+        appearance = effective(state, clip) or Appearance().model_dump()
         appearance["title"]["timing"] = "full"
         key = stable_id([fingerprint, clip["id"], clip["start"], clip["end"], appearance, "source-audio-draft-v1"])
         name = f"{clip['id']}-{key}-preliminary.mp4"

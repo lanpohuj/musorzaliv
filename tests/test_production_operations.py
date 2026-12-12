@@ -98,3 +98,34 @@ class ProductionOperationsTests(unittest.TestCase):
             media.verify_export(output, (1080, 1920), 2.)
             self.assertTrue(all(row["status"] == "complete"
                                 for row in job.read()["production_operations"].values()))
+
+    def test_preliminary_render_for_legacy_appearance_does_not_publish_as_final(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from pipeline import twitch_media as media
+        from pipeline.twitch_editor import read_json
+        from pipeline.twitch_web import curated_clip
+        from pipeline.twitch_workflow import Jobs
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = Jobs(root / "jobs", root / "out")
+            self.addCleanup(manager.close)
+            job = manager.create("", "Fixture", dubbing=True)
+            source = job.folder / "source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=256x144:rate=30", "-f", "lavfi", "-i",
+                         "sine=frequency=440:sample_rate=48000", "-t", "2", "-c:v", "libx264", str(source))
+            job.update(source=source.name)
+            job.prepare_source()
+            clip = curated_clip(job.read(), 0., 2., "Конкретный сюжет")
+            clip.update(camera_mode="off", selected=True)
+            state = job.update(clips=[clip])
+            production_operations.save_previews(job, state, [{"id": clip["id"], "reason": "Dub not verified"}])
+            preview = job.output / "preliminary"
+            row = read_json(preview / "manifest.json")[clip["id"]]
+            self.assertEqual(row["audio"], "source")
+            self.assertEqual(row["technical_qa"], "passed")
+            self.assertGreater(row["overlay_qa"]["title_events"], 0)
+            self.assertFalse(list(job.output.glob("*.mp4")))
+            media.verify_export(preview / row["file"], (1080, 1920), 2.)
