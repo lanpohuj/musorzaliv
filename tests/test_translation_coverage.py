@@ -4,6 +4,27 @@ from pipeline import translation_coverage as tc
 
 
 class TranslationCoverageTests(unittest.TestCase):
+    def test_contextual_entity_paraphrase_requires_explicit_independent_equivalence(self):
+        original = "За крепежом можно зайти в «Зориван»."
+        revised = "За крепежом можно зайти в магазин."
+        block = dict(id="a", source_text="For fasteners you can stop by Zorivan.",
+                     adapted_text=original, translated_text=original)
+
+        def review(status):
+            def call(stage, rows, context, schema):
+                if stage == "evidence-grounded-dub-repair":
+                    return schema(lines=[dict(id="a", text=revised, repair_type="REPHRASE_WITH_SAME_MEANING",
+                                              explanation="Confirmed incidental store reference.")])
+                self.assertEqual(stage, "audit-neutral-source-reference")
+                return schema(lines=[dict(id="a", status=status, source_quote="Zorivan", reason="Context.")])
+            return tc.evidence_grounded_repair(block, call, issue="ASR_UNCERTAIN", available_seconds=4,
+                                               previous="", following="", readings=[],
+                                               strategy="contextual_entity_rephrase")
+
+        self.assertEqual(review("equivalent"), revised)
+        self.assertIsNone(review("wording_only"))
+        self.assertIsNone(review("changed"))
+
     def test_numbered_hook_keeps_the_label_attached_to_its_spoken_tip(self):
         transcript = [dict(start=0., end=.44, text="3."),
                       dict(start=.80, end=3.2, text="Keep calling Halifax.")]

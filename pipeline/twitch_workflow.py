@@ -2339,6 +2339,22 @@ class Job:
                                                source_fingerprint=editor.stable_id(repair_block["source_text"]),
                                                translation_fingerprint=editor.stable_id(repair_block["adapted_text"]))
                                 original_acoustics = error.acoustic_evidence or {}
+                                if strategy_for_turn == "audit_contextual_entity_rephrase" and not compact:
+                                    entity = journal.get("source_pronunciation_entity")
+                                    if entity and not journal.get("contextual_rephrase_checked"):
+                                        try:
+                                            replacement = propose("contextual_entity_rephrase", dict(
+                                                entity=entity, significance="preserve the exact identity whenever "
+                                                "omitting the name would change the viewer's understanding or action"))
+                                        except RiverUncertain as pending:
+                                            self.update(river_uncertain=pending.pending)
+                                        except RiverUnavailable as unavailable:
+                                            self.defer_river_dependency(unavailable)
+                                        else:
+                                            journal["contextual_rephrase_checked"] = True
+                                            record("PLAN", strategy=strategy_for_turn, proposed=bool(replacement))
+                                            if isinstance(replacement, str):
+                                                yield replacement, False
                                 if strategy_for_turn == "verify_source_bound_pronunciation_v2" and not compact:
                                     at = clip["start"] + turn["start"]
                                     end_at = clip["start"] + turn["end"]
@@ -2659,10 +2675,13 @@ class Job:
                                 tts_text = phonetic["tts_text"] if phonetic else text
                                 revision = editor.stable_id([tts_text, data["voices"][role], fish.model])
                                 strategy = data.get("recovery_strategy")
-                                revision_field = ("source_bound_name_revision" if strategy == "verify_source_bound_pronunciation_v2"
-                                                  else "verified_name_revision")
+                                revision_field = {
+                                    "verify_source_bound_pronunciation_v2": "source_bound_name_revision",
+                                    "audit_contextual_entity_rephrase": "contextual_rephrase_revision",
+                                }.get(strategy, "verified_name_revision")
                                 name_retry = (strategy in {"attest_name_against_verified_wav",
-                                                           "verify_source_bound_pronunciation_v2"}
+                                                           "verify_source_bound_pronunciation_v2",
+                                                           "audit_contextual_entity_rephrase"}
                                               and not journal.get(revision_field))
                                 if (revision in attempts or (not name_retry
                                         and len(attempts) + bool(journal.get("pronunciation_attempt")) >= 4 + component_check)):

@@ -561,6 +561,8 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
         "RESOLVE_ENTITY", "CORRECT_PRONUNCIATION", "REPHRASE_WITH_SAME_MEANING", "REPAIR_TRANSLATION"}
     if not item or item.repair_type not in allowed:
         return None
+    if strategy == "contextual_entity_rephrase" and item.repair_type != "REPHRASE_WITH_SAME_MEANING":
+        return None
     structured_rephrase = strategy in {"phrase_restructure", "name_boundary", "clear_name_delivery"}
     if (structured_rephrase or strategy in {"rephrase", "spoken_name_rephrase", "translate_common_term", "plain_clauses"}) and item.repair_type in {
             "CORRECT_PRONUNCIATION", "RESOLVE_ENTITY"}:
@@ -620,12 +622,15 @@ def evidence_grounded_repair(block, call, *, issue, available_seconds, previous,
                                               checked.get(row["id"]))["coverage_status"] == "equivalent" else None
         variants.append(dict(row, id=row["id"]+"-spoken", russian=pronunciation["tts_text"]))
     ids = {variant["id"] for variant in variants}
-    audits = unique_lines(call("audit-evidence-grounded-dub-repair", variants,
+    audit_stage = ("audit-neutral-source-reference" if strategy == "contextual_entity_rephrase"
+                   else "audit-evidence-grounded-dub-repair")
+    audits = unique_lines(call(audit_stage, variants,
                               context, AuditBatch).lines, ids)
     if pronunciation and not all(value in audits and audits[value].status == "equivalent" for value in ids):
         return None
     verdict = audits.get(row["id"])
-    if strategy == "atomic_claims" and (verdict is None or verdict.status != "equivalent"):
+    if strategy in {"atomic_claims", "contextual_entity_rephrase"} and (
+            verdict is None or verdict.status != "equivalent"):
         return None
     if coverage(dict(block, source_text=row["source"], adapted_text=revised),
                 verdict)["coverage_status"] == "equivalent":
