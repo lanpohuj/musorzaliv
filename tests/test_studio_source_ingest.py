@@ -86,6 +86,13 @@ sys.exit(1)
                     self.assertEqual(second["overlay_mode"], "subtitles_and_title")
                     self.assertTrue(second["dubbing"])
                     self.assertEqual(second["appearance"], preset)
+                    # Test an API replay after the first attempt was committed.
+                    # An interrupted loading worker is deliberately resumed on startup.
+                    endpoint = "/api/jobs/" + first["id"]
+                    deadline = time.monotonic() + 10
+                    while (saved := client.get(endpoint).json())["status"] == "loading" and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertEqual(saved["status"], "failed", saved.get("error"))
                 with TestClient(create_app(Jobs(root, root / "outputs")), base_url="http://localhost") as client:
                     self.assertEqual(client.post("/api/jobs", json=body, headers=headers).status_code, 403)
                     headers = {"x-twitch-token": client.get("/api/status").json()["token"]}
