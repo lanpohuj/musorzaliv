@@ -506,6 +506,23 @@ def audit_neutral_source_reference(block, call, *, name, alternatives, previous,
         "coverage_status"] == "equivalent" else None
 
 
+def audit_split_negative(block, call, candidate, *, previous, following):
+    from .dub_recovery import same_atomic_facts
+
+    if not same_atomic_facts(block["adapted_text"], candidate):
+        return False
+    row = dict(id=block["id"], source=block.get("verified_source_text") or block["source_text"],
+               full=block["translated_text"], russian=candidate)
+    answers = unique_lines(call("audit-evidence-grounded-dub-repair", [row],
+                               {"previous": previous, "following": following,
+                                "recovery_strategy": "split_identical_negative_predicate",
+                                "required": "Verify the prohibition applies to both original objects."},
+                               AuditBatch).lines, {row["id"]})
+    answer = answers.get(row["id"])
+    return (answer is not None and answer.status == "equivalent"
+            and coverage(dict(block, adapted_text=candidate), answer)["coverage_status"] == "equivalent")
+
+
 def evidence_grounded_repair(block, call, *, issue, available_seconds, previous, following, readings,
                               rejected=(), synthesis_text=None, known_entities=(), audio_recheck=None,
                               timing_evidence=None, strategy=None, acoustics=None, source_labels=()):

@@ -223,6 +223,19 @@ def same_atomic_facts(original, candidate):
             and tuple(x for x in old if x not in negations) == tuple(x for x in new if x not in negations))
 
 
+def split_coordinated_negative(text):
+    """Repeat the same predicate for two objects of 'нельзя … ни …, ни …'."""
+    pattern = re.compile(r"(?<!\w)(?P<predicate>нельзя [а-яё]+(?:ть|ти)) ни "
+                         r"(?P<first>[а-яё]+(?: [а-яё]+){0,2}), ни "
+                         r"(?P<second>[а-яё]+(?: [а-яё]+){0,2})(?=[.!?;])", re.I)
+    matches = list(pattern.finditer(text))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    first, second, predicate = match["first"], match["second"], match["predicate"]
+    return text[:match.start()] + f"{predicate} {first}. {second.capitalize()} тоже {predicate.lower()}" + text[match.end():]
+
+
 def semantic_delivery_parts(text):
     """Split long delivery into complete clauses while preserving the audited words."""
     parts = re.split(r"(?<=[.!?;])\s+|(?<=,)\s+(?=(?:но|однако|чтобы|поэтому)\b)", text, flags=re.I)

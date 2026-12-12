@@ -2202,6 +2202,22 @@ class Job:
                                                source_fingerprint=editor.stable_id(repair_block["source_text"]),
                                                translation_fingerprint=editor.stable_id(repair_block["adapted_text"]))
                                 original_acoustics = error.acoustic_evidence or {}
+                                if data.get("recovery_strategy") == "split_identical_negative_predicate":
+                                    revised = dub_recovery.split_coordinated_negative(turn["russian"])
+                                    clauses = dub_recovery.semantic_delivery_parts(revised) if revised else None
+                                    if clauses:
+                                        try:
+                                            accepted = coverage.audit_split_negative(
+                                                repair_block, request, revised,
+                                                previous=delivery[i-1]["english"] if i else "",
+                                                following=delivery[i+1]["english"] if i+1 < len(delivery) else "")
+                                        except RiverUncertain as pending:
+                                            self.update(river_uncertain=pending.pending)
+                                        except RiverUnavailable as unavailable:
+                                            self.defer_river_dependency(unavailable)
+                                        else:
+                                            if accepted:
+                                                yield dict(split_text=revised, split_parts=clauses, semantic_rewrite=True), False
                                 if (data.get("recovery_strategy") in {"verify_semantic_parts_and_cached_dub",
                                                                       "audit_and_synthesize_atomic_claims"}
                                         and not compact and not error.alignment and not turn.get("phonetic_repair")):

@@ -148,3 +148,10 @@ class ProductionOperationsTests(unittest.TestCase):
             original, "В GTA 6 лодку можно зарегистрировать. Самолёт тоже можно зарегистрировать. Доступны два."))
         self.assertFalse(dub_recovery.same_atomic_facts(
             original, "В GTA 6 лодку не зарегистрировать. Самолёт тоже нельзя зарегистрировать. Доступны три."))
+
+    def test_coordinated_negative_can_be_split_without_losing_its_scope(self):
+        original = "Одна из проблем GTA 6: нельзя зарегистрировать ни самолёты, ни лодки. Наверное, доступны два самолёта."
+        revised = dub_recovery.split_coordinated_negative(original)
+        self.assertEqual(revised, "Одна из проблем GTA 6: нельзя зарегистрировать самолёты. Лодки тоже нельзя зарегистрировать. Наверное, доступны два самолёта.")
+        self.assertTrue(dub_recovery.same_atomic_facts(original, revised))
+        self.assertIsNone(dub_recovery.split_coordinated_negative("Ни одна из них не готова."))
