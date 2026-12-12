@@ -277,8 +277,9 @@ def corroborated_context_words(original, primary, alternate, clip_start, window_
     return None
 
 
-def corroborated_timed_subset(original, primary, alternate, clip_start, window_start, start, end):
-    """Add a timed phrase agreed by distinct readers, keeping all unaccounted time."""
+def corroborated_timed_subset(original, primary, alternate, clip_start, window_start, start, end,
+                             *, source_captions=()):
+    """Add a corroborated timed phrase, keeping all unaccounted time."""
     def hits(rows):
         variants = []
         for row in rows:
@@ -302,7 +303,17 @@ def corroborated_timed_subset(original, primary, alternate, clip_start, window_s
                    if tokens(" ".join(w["word"] for w in other)) == key and len(other) == len(words)
                    and all(abs(a["start"]-b["start"]) <= .24 and abs(a["end"]-b["end"]) <= .24
                            and a.get("probability", 0.) >= .82 for a, b in zip(other, words))]
-        if len(matches) == 1 and start <= lo < hi <= end:
+        caption_matches = 0
+        if not matches and source_captions and len(key) == len(words):
+            nearby = [item for item in source_captions
+                      if lo-.28 <= item["source_video_s"] <= hi+.28 and tokens(item["word"])]
+            for index in range(len(nearby)-len(key)+1):
+                sequence = nearby[index:index+len(key)]
+                if (tokens(" ".join(item["word"] for item in sequence)) == key
+                        and all(abs(a["source_video_s"]-(b["start"]+window_start)) <= .27
+                                for a, b in zip(sequence, words, strict=True))):
+                    caption_matches += 1
+        if len(matches) + caption_matches == 1 and start <= lo < hi <= end:
             candidates.append((lo, hi, words))
     if len(candidates) != 1:
         return None
@@ -313,7 +324,8 @@ def corroborated_timed_subset(original, primary, alternate, clip_start, window_s
     fitted = [dict(w, start=round(w["start"]+shift, 3), end=round(w["end"]+shift, 3)) for w in words]
     line = dict(start=fitted[0]["start"], end=fitted[-1]["end"], words=fitted,
                 text=" ".join(w["word"].strip() for w in fitted),
-                timing_evidence="two_asr_timed_phrase")
+                timing_evidence="timed_phrase_with_source_caption_or_two_asr" if source_captions
+                else "two_asr_timed_phrase")
     pending = [row for row in original.review["intervals"]
                if (row["source_start"], row["source_end"]) != (start, end)]
     pending.extend(_issue(a-clip_start, b-clip_start, clip_start, "vad_without_asr")

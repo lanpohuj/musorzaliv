@@ -5,6 +5,8 @@ from pipeline import dub_recovery, production_operations
 
 class ProductionOperationsTests(unittest.TestCase):
     def test_only_dispatched_source_interval_consumes_a_strategy(self):
+        from unittest.mock import Mock
+
         first = dict(source_start=2., source_end=3., reason="vad_without_asr")
         second = dict(source_start=4., source_end=5., reason="vad_without_asr")
         clip = dict(id="fixture", selected=True, start=1., end=8., asr_review=dict(intervals=[first, second]))
@@ -16,6 +18,38 @@ class ProductionOperationsTests(unittest.TestCase):
                      recovery_strategy=operations[0]["next_action"])
         updated = production_operations.reconcile(state, issues, set(), now=101)
         self.assertEqual([updated[row["operation_id"]]["attempts"] for row in operations], [[], []])
+
+        # Simulate the first handler returning and the second window never
+        # being reached because a provider stopped the previous group.
+        job = Mock()
+        job.read.return_value = state
+        job.update.side_effect = lambda **changes: state.update(changes)
+        strategy = operations[0]["next_action"]
+        production_operations.record_source_result(job, operations[0], strategy, "unresolved", {}, now=102)
+        resumed = production_operations.reconcile(state, issues, set(), now=103)
+        self.assertEqual(resumed[operations[0]["operation_id"]]["next_action"], "check_stereo_channels")
+        self.assertEqual(resumed[operations[1]["operation_id"]]["next_action"], strategy)
+        self.assertEqual(resumed[operations[1]["operation_id"]]["attempts"], [])
+
+    def test_source_strategy_unavailable_is_distinct_from_attempted(self):
+        from unittest.mock import Mock
+
+        clip = dict(id="fixture", selected=True, start=1., end=8., asr_review=dict(
+            intervals=[dict(source_start=2., source_end=3., reason="vad_without_asr")]))
+        state = dict(clips=[clip], dubbing=True)
+        issues = [dict(id="fixture", reason="ASR")]
+        state["production_operations"] = production_operations.reconcile(state, issues, set(), now=100)
+        row = production_operations.next_due(state["production_operations"], 100)
+        state["recovery_operations"] = [row["operation_id"]]
+        job = Mock()
+        job.read.return_value = state
+        job.update.side_effect = lambda **changes: state.update(changes)
+        production_operations.record_source_result(job, row, row["next_action"], "waiting_resource",
+                                                   dict(reason="missing_model"), now=101)
+        persisted = production_operations.reconcile(state, issues, set(), now=102)[row["operation_id"]]
+        self.assertEqual(persisted["attempts"], [])
+        self.assertFalse(persisted["unavailable_strategies"][row["next_action"]]["executed"])
+        self.assertEqual(persisted["next_action"], "check_stereo_channels")
 
     def test_future_source_operation_remains_scheduled(self):
         rows = {
@@ -73,6 +107,13 @@ class ProductionOperationsTests(unittest.TestCase):
         self.assertEqual([(x["source_start"], x["source_end"]) for x in result.review["intervals"]],
                          [(11., 11.3), (11.85, 13.)])
         self.assertEqual(original.review["intervals"], [issue])
+        captions = [dict(word="Go", source_video_s=11.31), dict(word="now", source_video_s=11.52)]
+        no_read = asr.SpeechRows([], dict(vad_spans=[]))
+        self.assertIsNotNone(asr.corroborated_timed_subset(
+            original, no_read, alternate, 10., 10., 11., 13., source_captions=captions))
+        captions[1]["source_video_s"] = 12.5
+        self.assertIsNone(asr.corroborated_timed_subset(
+            original, no_read, alternate, 10., 10., 11., 13., source_captions=captions))
 
     def test_source_pronunciation_requires_same_entity_in_local_and_caption_context(self):
         source = "I will visit Zorivan to buy tools."

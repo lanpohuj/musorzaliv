@@ -16,6 +16,7 @@ SOURCE_STRATEGIES = (
     "enhance_center_dialogue",
     "separate_vocals_and_effects",
     "corroborate_with_zipformer",
+    "align_source_captions_to_processed_speech",
 )
 
 

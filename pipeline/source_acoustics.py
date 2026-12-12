@@ -37,6 +37,8 @@ VARIANTS = {
 }
 VARIANTS["corroborate_with_zipformer"] = (MIX, *VARIANTS["denoise_speech_band"],
                                        *VARIANTS["separate_vocals_and_effects"])
+VARIANTS["align_source_captions_to_processed_speech"] = (
+    MIX, *VARIANTS["denoise_speech_band"], *VARIANTS["enhance_center_dialogue"])
 VERSION = "source-acoustics-v1"
 SEPARATION_ROOT = Path(__file__).resolve().parents[1] / ".local-data" / "source-acoustics"
 
@@ -278,6 +280,8 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
     captions = media.youtube_caption_words(state.get("youtube_url") or state.get("source_url"),
                                           job.folder, fingerprint, cached_only=True)
     evidence["source_captions"] = [item for item in captions if lo-.25 <= item["source_video_s"] <= hi+.25]
+    if strategy == "align_source_captions_to_processed_speech" and not evidence["source_captions"]:
+        return original, "not_applicable", dict(evidence, reason="no_timed_source_words_in_window")
     old_review = editor.read_json(folder / "source-context-review.json") or {}
     old_context = next((item for item in old_review.get("intervals", [])
                         if item.get("bounds") == [lo, hi] and item.get("cloud_cache")), None)
@@ -295,6 +299,12 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
         repaired = asr_review.corroborated_context_words(original, a, b, clip["start"], start, lo, hi)
         if repaired is None:
             repaired = asr_review.corroborated_timed_subset(original, a, b, clip["start"], start, lo, hi)
+        if repaired is None and evidence["source_captions"]:
+            for first, second in ((a, b), (b, a)):
+                repaired = asr_review.corroborated_timed_subset(original, first, second, clip["start"],
+                    start, lo, hi, source_captions=evidence["source_captions"])
+                if repaired is not None:
+                    break
         if zip_model:
             zip_reading, zip_cache = recognize_zipformer(path, provenance, zip_model)
             evidence["variants"][-1]["zipformer"] = dict(cache=zip_cache, text=zip_reading["text"])
