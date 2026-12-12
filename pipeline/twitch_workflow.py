@@ -1918,7 +1918,8 @@ class Job:
                 if (re.fullmatch(r"[0-9a-f]{20}\.wav", file) and (work / file).is_file()
                         and source_hash(work / file) == receipt.get("sha256")):
                     continue
-                attempts = []
+                pending = dict(receipt.get("checkpoint") or {})
+                attempts = list(receipt.get("attempts") or [])
 
                 def synthesize(line, *, tts_model=None, **options):
                     current = fish.model
@@ -1934,13 +1935,18 @@ class Job:
                         fish.model, fish.recovery_model = current, None
 
                 def record_attempt(action, error, **details):
-                    attempts.append(dict(action=action, diagnostic=dub_recovery.classify_failure(
+                    attempt = dict(action=action, diagnostic=dub_recovery.classify_failure(
                         turn["russian"], error.readings, timing=error.timing_status == dub_timing.TIMING_REVIEW,
-                        alignment=error.alignment, silent=error.silent).record(), **details))
+                        alignment=error.alignment, silent=error.silent).record(), **details)
+                    if not attempts or attempts[-1] != attempt:
+                        attempts.append(attempt)
+                    saved[identity] = dict(status="rechecking_audio", block_id=block["id"],
+                                           source_bounds=[lo, hi], attempts=attempts, checkpoint=pending)
+                    editor.write_json(path, saved)
 
                 try:
                     artifact, spoken, cues = dub_recovery.recover_take(
-                        turn, source, synthesize, dict(receipt.get("checkpoint") or {}), record_attempt,
+                        turn, source, synthesize, pending, record_attempt,
                         cache_only=cache_only, allow_paid_fallback=False,
                         recheck=lambda: synthesize(turn, cache_only=True, recheck_audio=True),
                         fallback_models=editor.FISH_RECOVERY_MODELS)
@@ -1948,11 +1954,12 @@ class Job:
                     continue
                 except editor.DubVerificationError as error:
                     saved[identity] = dict(status="needs_audio_review", reason=str(error), source_bounds=[lo, hi],
-                                           block_id=block["id"], attempts=attempts)
+                                           block_id=block["id"], attempts=attempts, checkpoint=pending)
                 else:
                     saved[identity] = dict(status="verified", wav=artifact.name, sha256=source_hash(artifact),
                                            source_bounds=[lo, hi], block_id=block["id"],
-                                           word_count=len(spoken["heard_words"]), captions=cues, attempts=attempts)
+                                           word_count=len(spoken["heard_words"]), captions=cues, attempts=attempts,
+                                           checkpoint=pending)
                 editor.write_json(path, saved)
         finally:
             fish.close()

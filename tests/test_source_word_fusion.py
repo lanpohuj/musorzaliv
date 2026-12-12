@@ -60,6 +60,15 @@ class SourceWordFusionTests(unittest.TestCase):
         self.assertEqual(source_alignment.supports(logits, vocab, "not", 101., 100.), [])
         self.assertEqual(source_alignment.supports(logits, vocab, "now", 102., 100.), [])
 
+    def test_conflicting_aligned_words_stay_pending(self):
+        issue = dict(source_start=101., source_end=102., reason="vad_without_asr")
+        original = asr_review.SpeechRows([], dict(intervals=[issue], status="uncertain"))
+        observations = reading()
+        alignments = [dict(word=dict(word=word, start=1.25, end=1.46), audio_variant=variant)
+                      for word, variant in (("now", "mix"), ("not", "speech_band"))]
+        self.assertIsNone(asr_review.fuse_source_words(original, issue, 100., 100.,
+            [("small", "whisper", "mix", observations)], alignments=alignments))
+
     def test_ffprobe_and_real_extraction_keep_separate_streams(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

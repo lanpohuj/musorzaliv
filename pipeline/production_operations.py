@@ -18,6 +18,7 @@ SOURCE_STRATEGIES = (
     "corroborate_with_zipformer",
     "align_source_captions_to_processed_speech",
     "fuse_timed_words_v1",
+    "align_timed_decoder_hypotheses_v1",
 )
 
 

@@ -305,9 +305,11 @@ def audio_event_evidence(path, provenance, lo, hi):
 
 
 FUSION_STRATEGY = "fuse_timed_words_v1"
+ALIGNMENT_STRATEGY = "align_timed_decoder_hypotheses_v1"
 
 
-def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, streams, captions, evidence):
+def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, streams, captions, evidence,
+                  *, align_local=False):
     from . import source_alignment
 
     folder = job.folder / clip["id"]
@@ -326,6 +328,7 @@ def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, 
             identity = f"{track}:{variant.name}"
             details = dict(audio=path.name, provenance=proof, asr=[])
             evidence["variants"].append(details)
+            local_hypotheses = []
             if variant == MIX:
                 details["audio_events"] = audio_event_evidence(path, proof, issue["source_start"], issue["source_end"])
             for reader in readers:
@@ -335,11 +338,15 @@ def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, 
                     failures += 1
                 else:
                     readings.append((model["model"], "whisper", identity, rows))
+                    if align_local:
+                        local_hypotheses.extend((word["word"], start+word["start"], model["model"])
+                            for row in rows for word in row.get("words", [])
+                            if word.get("probability", 0.) >= .72)
             if zip_model:
                 zip_reading, cache = recognize_zipformer(path, proof, zip_model)
                 zip_readings.append(("zipformer-small-en-2023-06-26", identity, zip_reading))
                 details["zipformer"] = dict(cache=cache, text=zip_reading["text"])
-            if ctc_model and variant in (MIX, variants[1]):
+            if ctc_model and (align_local or variant in (MIX, variants[1])):
                 logits, vocab, decoded, model = source_alignment.recognize(path, proof, ctc_model)
                 details["ctc"] = dict(decoded=decoded.get("free_text"), model=model, verified=[])
                 if logits is None:
@@ -347,6 +354,7 @@ def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, 
                 hypotheses = [(word["word"], start+word["start"], "zipformer") for word in
                               (zip_reading["words"] if zip_model else [])]
                 hypotheses.extend((word["word"], word["source_video_s"], "youtube_en_orig") for word in captions)
+                hypotheses.extend(local_hypotheses)
                 lo, hi = issue["source_start"], issue["source_end"]
                 for spelling, onset, origin in hypotheses:
                     word = tokens(spelling)
@@ -377,7 +385,8 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
         return original, "not_applicable", {"bounds": [lo, hi], "reason": "interval_already_reconciled"}
     language = original.review.get("language")
     primary, alternate = reusable_reader(primary), reusable_reader(alternate)
-    if not alternate or primary.provenance(language, False)["model"] == alternate.provenance(language, False)["model"]:
+    independent = alternate and primary.provenance(language, False)["model"] != alternate.provenance(language, False)["model"]
+    if not independent and strategy not in {FUSION_STRATEGY, ALIGNMENT_STRATEGY}:
         return original, "waiting_resource", {"bounds": [lo, hi], "reason": "independent_local_asr_unavailable"}
     start, end = max(clip["start"], lo-3.25), min(clip["end"], hi+3.25)
     speakers = [span for span in (speaker_map or {}).get("spans", [])
@@ -389,13 +398,24 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
     if not streams:
         return original, "not_applicable", dict(evidence, reason="no_audio_streams")
     evidence["streams"] = list(streams)
-    if strategy == FUSION_STRATEGY:
+    if strategy in {FUSION_STRATEGY, ALIGNMENT_STRATEGY}:
+        if strategy == ALIGNMENT_STRATEGY:
+            from . import source_alignment
+
+            if language != "en":
+                return original, "not_applicable", dict(evidence, reason="ctc_model_requires_english")
+            if not source_alignment.assets():
+                return original, "waiting_resource", dict(evidence, reason="english_ctc_weights_unavailable")
+        if not independent and language != "en":
+            return original, "waiting_resource", dict(evidence, reason="independent_local_asr_unavailable")
         state = job.read()
         captions = media.youtube_caption_words(state.get("youtube_url") or state.get("source_url"),
                                               job.folder, fingerprint, cached_only=True)
         evidence["source_captions"] = [item for item in captions if lo-.3 <= item["source_video_s"] <= hi+.3]
-        return review_fusion(job, clip, original, issue, (primary, alternate), fingerprint,
-                             start, end, streams, evidence["source_captions"], evidence)
+        readers = (primary, alternate) if independent else (primary,)
+        return review_fusion(job, clip, original, issue, readers, fingerprint,
+                             start, end, streams, evidence["source_captions"], evidence,
+                             align_local=strategy == ALIGNMENT_STRATEGY)
     channels = streams[0]["channels"]
     variants = [item for item in VARIANTS[strategy] if not item.stereo or channels == 2]
     if not variants:

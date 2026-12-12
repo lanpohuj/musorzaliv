@@ -299,6 +299,10 @@ def fuse_source_words(original, issue, clip_start, window_start, readings, zip_r
         return common >= .54*min(a["end"]-a["start"], b["end"]-b["start"]) and abs(
             a["start"]-b["start"]) <= .24
 
+    aligned_hits = [dict(start=entry["word"]["start"]+window_start, end=entry["word"]["end"]+window_start,
+                         key=tokens(entry["word"]["word"])[0], input=entry) for entry in alignments
+                    if len(tokens(entry["word"]["word"])) == 1 and entry["word"]["end"] > entry["word"]["start"]]
+
     candidates = []
     occupied = [(clip_start+row["start"], clip_start+row["end"]) for row in original]
     for hit in sorted(hits, key=lambda h: (-h["confidence"], h["start"])):
@@ -309,6 +313,8 @@ def fuse_source_words(original, issue, clip_start, window_start, readings, zip_r
         matching = {word["model"]: word for word in sorted(related, key=lambda h: h["confidence"])
                     if word["key"] == hit["key"]}
         if any(word["key"] != hit["key"] and word["confidence"] >= .86 for word in related):
+            continue
+        if any(word["key"] != hit["key"] and same_slot(hit, word) for word in aligned_hits):
             continue
         zip_matches = [dict(model=model, family="zipformer", audio_variant=variant,
                             source_video_s=word["start"]+window_start)
@@ -326,15 +332,15 @@ def fuse_source_words(original, issue, clip_start, window_start, readings, zip_r
                                    time_reference="source_video_s", acoustic=list(matching.values()),
                                    zipformer=zip_matches, captions=caption_matches)))
         occupied.append((a, b))
-    for entry in alignments:
+    for span in aligned_hits:
+        entry = span["input"]
         word = entry["word"]
-        a, b = word["start"]+window_start, word["end"]+window_start
+        a, b = span["start"], span["end"]
         if (not lo <= (a+b)/2 < hi or a < clip_start
                 or any(x < b-.012 and y > a+.012 for x, y in occupied)):
             continue
-        span = dict(start=a, end=b)
-        if any(hit["key"] != tokens(word["word"])[0] and hit["confidence"] >= .88 and same_slot(span, hit)
-               for hit in hits):
+        if (any(hit["key"] != span["key"] and hit["confidence"] >= .88 and same_slot(span, hit) for hit in hits)
+                or any(hit["key"] != span["key"] and same_slot(span, hit) for hit in aligned_hits)):
             continue
         if not any(x < b and y > a for _, _, _, rows in readings for x, y in rows.review.get("vad_spans", [])):
             continue
