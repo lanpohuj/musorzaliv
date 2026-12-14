@@ -38,7 +38,10 @@ function studioBatchSummary(ready, saved, total) {
     : `Готово ${ready} из ${total}`;
 }
 
-function studioBatchNote(message) {
+function studioBatchNote(message, issueCount) {
+  if (issueCount > 0 && /^Готово \d+ из \d+\. Требуют исправления: \d+$/.test(message)) {
+    return "Замечания к клипам: " + issueCount;
+  }
   // The last run may refer to a subset or a previous design.
   return message.replace(/^Готово \d+ из \d+\.\s*/, "");
 }

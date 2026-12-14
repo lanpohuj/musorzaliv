@@ -11,3 +11,4 @@ assert.equal(studioBatchNote("Готово 7 из 9. Требуют исправ
 assert.equal(studioBatchNote("Ошибка Fish"), "Ошибка Fish");
 assert.equal(studioBatchSummary(7, 7, 9), "Готово 7 из 9");
 assert.equal(studioBatchSummary(0, 0, 0), "Подборка пуста");
+assert.equal(studioBatchNote("Готово 0 из 9. Требуют исправления: 9", 2), "Замечания к клипам: 2");

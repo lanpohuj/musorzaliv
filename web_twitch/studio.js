@@ -303,7 +303,7 @@ function apply(job, keepDraft = false, fromPoll = false) {
     : "Следующая безопасная попытка после " + new Date(scheduledRetry * 1000).toLocaleTimeString("ru-RU")
       + ". Неопределённые запросы проверяются отдельно."].filter(Boolean).join(" ");
   if (batchResult && job.clips.some(clip => clip.selected)) {
-    note.textContent = studioBatchNote(note.textContent);
+    note.textContent = studioBatchNote(note.textContent, job.auto_issues?.length);
   }
   note.hidden = !note.textContent || Boolean((job.clips?.length || job.story_map?.parts?.length)
     && !job.source_error && !batchResult && !scheduledRetry);
