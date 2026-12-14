@@ -240,6 +240,13 @@ def semantic_issue(source, russian):
     """A missing signal triggers review. Presence alone never verifies meaning."""
     if not russian:
         return None
+    # An isolated personal pronoun cannot license a new negative predicate
+    # borrowed from an adjacent sentence, even with an equivalent verdict.
+    if (re.fullmatch(r"i|me|you|he|him|she|her|it|we|us|they|them", " ".join(tokens(source)), re.I)
+            and RU_NEGATIVE.search(russian)):
+        return dict(reason="К отдельному местоимению добавлено отрицание. Проверьте контекст реплики.",
+                    source_quote=source, coverage_status="suspected", grounded=True, structural=True,
+                    structural_kind="negation")
     negative = EN_NEGATIVE.search(source)
     if negative and not RU_NEGATIVE.search(russian):
         return dict(reason="В переводе требуется подтвердить отрицание исходной реплики.", source_quote=negative[0],

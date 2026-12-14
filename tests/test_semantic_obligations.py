@@ -23,6 +23,8 @@ class SemanticObligations(unittest.TestCase):
         verdict = tc.Verdict(id="x", status="equivalent", reason="", source_quote="")
         for source, russian, kind in [
             ("We want nothing to do with you", "Хотим иметь с тобой дело", "negation"),
+            ("It", "Не, я бросаю", "negation"),
+            ("Them", "Они не придут", "negation"),
             ("She didn’t go", "Она пошла", "negation"),
             ("He cannot come", "Он может прийти", "negation"),
             ("I saw four people", "Я видел троих", "number"),
