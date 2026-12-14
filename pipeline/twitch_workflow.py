@@ -3099,20 +3099,24 @@ class Job:
                     raise media.EditError(f"«{clip['title']}»: {issues}.")
                 raise media.EditError(f"«{clip['title']}»: проверьте реплики дубляжа ({len(clip['tts_issues'])}).")
             if studio and dub_timing.covers_delivery(resolved, turns):
-                for index, rate, delay in dub_timing.plan_tail_stretch(
-                        source_speech, resolved, clip["start"], duration_source, split):
+                for index, rate, delay, pauses in dub_timing.spaced_plans(
+                        source_speech, resolved, parts, clip["start"], duration_source, split):
                     spoken = resolved[index]
                     part = parts[index]
                     key = editor.stable_id([source_hash(part["path"]), rate, spoken["start"], spoken["russian"],
-                                            spoken["output_slot_start"], captions_enabled, delay, "source-tail-atempo-v2"])
+                                            spoken["output_slot_start"], captions_enabled, delay, "source-tail-atempo-v2", *pauses])
                     stretched = work / f"retimed-{key}.wav"
                     temporary = stretched.with_suffix(".partial.wav")
                     if not stretched.is_file():
-                        media.ffmpeg("-i", str(part["path"]), "-af", f"apad=pad_dur=0.045,atempo={rate:.8f}",
-                                     "-ar", str(editor.RATE), "-ac", "1", "-c:a", "pcm_s16le", str(temporary))
+                        spaced = stretched.with_suffix(".spaced.wav")
                         try:
+                            if pauses:
+                                dub_timing.space_pcm(part["path"], spaced, pauses, rate)
+                            media.ffmpeg("-i", str(spaced if pauses else part["path"]), "-af",
+                                         f"apad=pad_dur=0.045,atempo={rate:.8f}",
+                                         "-ar", str(editor.RATE), "-ac", "1", "-c:a", "pcm_s16le", str(temporary))
                             duration = dub_timing.trim_digital_silence(temporary)
-                            if not duration or duration > spoken["tts_seconds"]/rate + .04:
+                            if not duration or duration > spoken["tts_seconds"]/rate + sum(d for _,d in pauses) + .04:
                                 continue
                             heard, _, _ = editor.verified_dub_words(
                                 temporary, dict(spoken), duration, speech, captions_enabled)
@@ -3122,7 +3126,7 @@ class Job:
                             start = spoken["start"]+delay
                             output_start = spoken["output_slot_start"]+delay
                             updated = dict(spoken, start=start, end=start+duration, tts_seconds=duration,
-                                           heard_words=proof, tail_stretch_rate=rate, tail_delay_s=delay,
+                                           heard_words=proof, tail_stretch_rate=rate, tail_delay_s=delay, clause_pauses=pauses,
                                            output_slot_start=output_start,
                                            output_speech_start=output_start+proof[0]["start"],
                                            output_speech_end=output_start+last,
@@ -3140,6 +3144,7 @@ class Job:
                             continue
                         finally:
                             temporary.unlink(missing_ok=True)
+                            spaced.unlink(missing_ok=True)
                     updated = editor.read_json(stretched.with_suffix(".json"))
                     if updated and updated["start"] == part["start"]+delay:
                         parts[index] = dict(part, path=stretched, start=updated["start"], end=updated["end"])

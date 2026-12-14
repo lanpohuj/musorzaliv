@@ -442,3 +442,83 @@ def restore_wording(turn, block, receipt):
     block.update(adapted_text=text, compact_dub_repaired=False, saved_compact_text=turn["russian"])
     turn.update(russian=text)
     return True
+
+
+def clause_spacing(turn, gaps, clip_start, limit, valleys):
+    """Fit a long verified reading by extending only measured clause breaks."""
+    span = turn.get("source_span") or {}
+    words = turn.get("heard_words") or []
+    if (not valleys or not words or span.get("first_token") is None or not turn.get("tts_seconds")
+            or turn.get("coverage_status") not in {"equivalent", "human_verified"}):
+        return None
+    start = turn["start"]
+    last = words[-1]["end"]
+    rate = max(.85, .85/turn.get("tempo", 1.))
+    target = next((b for a,b in gaps if abs(a-start-last) < .004 and b <= span["end"]-clip_start+.003), None)
+    if target is None or rate >= 1:
+        return None
+    needed = target-start-last/rate-(SPEECH_GAP_SECONDS-.15)
+    delay = min(.28, needed)
+    capacity = sum(seconds for _,seconds in valleys)
+    if needed <= delay or needed > capacity+delay or start+turn["tts_seconds"]/rate+needed+.08 > limit:
+        return None
+    return rate, delay, [(s, (needed-delay)*seconds/capacity) for s,seconds in valleys]
+
+
+def clause_valleys(path, turn):
+    with wave.open(str(path),"rb") as wav:
+        if wav.getsampwidth()!=2 or wav.getnchannels()!=1:
+            return []
+        rate = wav.getframerate()
+        samples = np.frombuffer(wav.readframes(wav.getnframes()),dtype="<i2").astype(float)/32768
+    valleys = []
+    words = turn.get("heard_words", [])
+    for left,right in zip(words,words[1:]):
+        if not left["word"].rstrip().endswith((",",".","!","?","—",";")):
+            continue
+        span = right["start"]-left["end"]
+        if not 0 <= span < .4:
+            continue
+        width = int(.025*rate)
+        candidates = [(np.mean(samples[i:i+width]**2),i) for i in range(
+            max(0,int((left["end"]-.075)*rate)),min(len(samples)-width,int((right["start"]+.05)*rate)),rate//200)]
+        if not candidates:
+            continue
+        power,idx = min(candidates)
+        if power < 10**(-3.8):
+            middle = idx+width//2
+            cut = middle+int(np.argmin(abs(samples[middle:middle+rate//200])))
+            valleys.append((cut/rate, min(1.,1.32-span/.85) if power < 1e-5 else .35))
+    return valleys
+
+
+def spaced_plans(source, timeline, parts, start, duration, ad_at):
+    gaps = uncovered_speech(source, timeline)
+    existing = set()
+    for i, rate, delay in plan_tail_stretch(source, timeline, start, duration, ad_at):
+        existing.add(i)
+        yield i, rate, delay, []
+    for i, turn in enumerate(timeline):
+        if not gaps or i in existing or not turn.get("heard_words") or not turn.get("tts_seconds"):
+            continue
+        if not any(abs(a-turn["start"]-turn["heard_words"][-1]["end"]) < .004 for a,_ in gaps):
+            continue
+        limit = timeline[i+1]["start"] if i+1 < len(timeline) else duration
+        if ad_at is not None and turn["start"] < ad_at:
+            limit = min(limit,ad_at)
+        plan = clause_spacing(turn,gaps,start,limit,clause_valleys(parts[i]["path"],turn))
+        if plan:
+            yield i, *plan
+
+
+def space_pcm(path, target, pauses, speed):
+    with wave.open(str(path),"rb") as src:
+        params = src.getparams()
+        audio = src.readframes(params.nframes)
+    stride = params.nchannels*params.sampwidth
+    for cut, seconds in reversed(pauses):
+        at = round(cut*params.framerate)*stride
+        audio = audio[:at]+bytes(round(seconds*speed*params.framerate)*stride)+audio[at:]
+    with wave.open(str(target),"wb") as dest:
+        dest.setparams(params)
+        dest.writeframes(audio)
