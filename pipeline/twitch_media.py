@@ -1434,16 +1434,25 @@ def _dark_subject(source, offset, start, end, output=None):
 
     count = max(3, math.ceil((end-start)*6))
     scores = []
+    unlit = longest = 0
     for i in range(count):
         at = start + (end-start)*(i+.5)/count
         try:
             ref = frame(source, offset+at)
-            mask = ref > 90
+            # A fade may be part of a dark scene. Check every visible frame
+            # against its own source contrast and bound the unlit run separately.
+            threshold = min(90., .7*ref.max())
+            mask = ref > threshold
             ys, xs = np.nonzero(mask)
-            if (len(xs) < ref.size*.002 or np.ptp(xs) < 8 or np.ptp(ys) < 8
+            if (threshold < 24 or len(xs) < ref.size*.002 or np.ptp(xs) < 8 or np.ptp(ys) < 8
                     or not mask[len(ref)//5:4*len(ref)//5, 32:-32].any()
                     or (mask[1:] & mask[:-1] & np.roll(mask[1:], 1, axis=1)).sum() < len(xs)*.4):
-                return None
+                unlit += 1
+                longest = max(longest, unlit)
+                if (unlit+1)*(end-start)/count >= .5:
+                    return None
+                continue
+            unlit = 0
             if output is None:
                 continue
             actual = frame(output, at)
@@ -1452,12 +1461,13 @@ def _dark_subject(source, offset, start, end, output=None):
                 return None
             panel = actual[top:top+len(ref)]
             score = np.corrcoef(ref.ravel(), panel.ravel())[0, 1] if panel.std() else 0.
-            if not score >= .90 or (panel[mask] > 65).mean() < .85:
+            if not score >= .90 or (panel[mask] > .72*threshold).mean() < .85:
                 return None
             scores.append(round(float(score), 4))
         except (OSError, subprocess.SubprocessError):
             return None
-    return dict(start=start, end=end, frames_checked=count, minimum_correlation=min(scores, default=None))
+    return dict(start=start, end=end, frames_checked=count, longest_unlit_samples=longest,
+                minimum_correlation=min(scores, default=None))
 
 
 def verify_visual_export(path: Path, duration: float, *, source=None, source_start=0.) -> dict:

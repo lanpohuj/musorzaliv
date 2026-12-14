@@ -26,3 +26,12 @@ class DarkScene(unittest.TestCase):
             for candidate in (make("black", portrait), make("wrong", subject.replace("x=40", "x=90") + portrait)):
                 with self.assertRaises(media.EditError):
                     media.verify_visual_export(candidate, 1, source=source, source_start=0)
+            for duration in (.25, .65):
+                fading = subject + f",fade=t=out:st={1-duration}:d=0.1"
+                ref = make(str(duration), fading)
+                rendered = make("fade"+str(duration), fading + portrait)
+                if duration < .5:
+                    media.verify_visual_export(rendered, 1, source=ref)
+                else:
+                    with self.assertRaises(media.EditError):
+                        media.verify_visual_export(rendered, 1, source=ref)
