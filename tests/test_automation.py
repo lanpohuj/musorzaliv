@@ -385,7 +385,9 @@ class RecoveryTests(unittest.TestCase):
                 report = __import__("json").loads(report_path.read_text())
                 self.assertGreater(report["overlay_qa"]["title_events"], 0)
                 self.assertEqual(report["overlay_qa"]["caption_events"], 0)
-                self.assertEqual(report["visual_qa"]["version"], 1)
+                self.assertEqual(report["visual_qa"]["version"], 2)
+                self.assertEqual(report["visual_qa"]["minimum_black_run_seconds"], .5)
+                self.assertEqual(report["visual_qa"]["matched_dark_scenes"], [])
 
 
 class SpeechBoundaryAgreementTests(unittest.TestCase):
