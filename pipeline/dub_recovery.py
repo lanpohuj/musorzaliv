@@ -388,8 +388,10 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
                 except DubVerificationError as revised:
                     failure = revised
                 except CachedTakeUnavailable:
-                    if (failure.timing_status != TIMING_REVIEW and not cache_only
-                            and allow_new_repair and allow_paid_fallback):
+                    # A single lexical item cannot be shortened by dropping words.
+                    # Try the same text on a permitted model, keeping the normal tempo gate.
+                    if ((failure.timing_status != TIMING_REVIEW or len(tokens(turn["russian"])) == 1)
+                            and not cache_only and allow_new_repair and allow_paid_fallback):
                         persist(error=failure, action="synthesize_reserve_model", model=model)
                         try:
                             return synthesize(turn, tts_model=model)
