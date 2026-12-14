@@ -947,6 +947,12 @@ class EditingModel:
                 "Only the disputed name may be expressed by an unambiguous neutral reference, and only if "
                 "its exact identity is not needed to preserve the speaker's point. Reject if any substantial "
                 "detail changes or the contextual evidence is insufficient. Return one verdict per exact ID."),
+            "audit-occurrences": (
+                "Audit every timed occurrence separately. Repetition is intentional. A repeated line still "
+                "requires its own verdict. Compare the source and Russian at that time, including polarity, "
+                "subject, quantities and context. Never return empty lines. Return a lines item per input id "
+                "with status equivalent, wording_only, changed or uncertain, source_quote and reason in Russian. "
+                "If meaning is unclear, return uncertain for that id."),
             "audit-source-name-semantics-v2": (
                 "Audit the English and Russian written meaning only. <ENTITY> stands for the same exact name "
                 "in both texts. Score semantic equivalence, including "

@@ -241,6 +241,12 @@ def adjudicate(transcript, clip_start, records=None, *, folder=None, fingerprint
         event["prior_event_ids"] = sorted(previous)
         if options:
             event["alternatives"] = options
+        if event.get("origin") == "gap_second_read":
+            for row in transcript:
+                head = round(clip_start+row["start"],3)
+                if (head == event["source_end"] and row.get("words")
+                        and all(w.get("evidence",{}).get("caption_anchors") for w in row["words"])):
+                    event["recovered_continuation"] = [head,round(clip_start+row["end"],3)]
         pending.append(event)
         context = [w for w in known if root[0] - 1 <= w["end"] and w["start"] <= root[1] + 1]
         confirmed = [w for w in context if root[0] < w["end"] and w["start"] < root[1]]

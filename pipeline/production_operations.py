@@ -44,7 +44,9 @@ def source_dependency(issue, lo, hi):
     """A truncated hypothesis can change the meaning of the following turn."""
     end = issue["source_end"]
     context = issue.get("context_alternative", "").rstrip()
-    if context.endswith(("-", "–", "—", "…", "...")) or "*" in context.split(" ")[-1]:
+    recovered = issue.get("recovered_continuation")
+    covered = recovered and end == lo == recovered[0] and hi >= recovered[1]
+    if not covered and (context.endswith(("-", "–", "—", "…", "...")) or "*" in context.split(" ")[-1]):
         end += .12
     return any(a < hi and (end if b == issue["source_end"] else b) > lo
                for a, b in issue.get("residual_spans") or [(issue["source_start"], issue["source_end"])])

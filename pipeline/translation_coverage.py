@@ -58,6 +58,10 @@ class AuditBatch(BaseModel):
     lines: list[Verdict]
 
 
+class OccurrenceAudit(BaseModel):
+    lines: list[Verdict] = Field(min_length=1)
+
+
 NUMBERED_HOOK = re.compile(r"^[1-9][0-9]?\.(?=\s|$)")
 
 
@@ -951,7 +955,18 @@ def process(blocks, previous, call, *, before="", after="", narration_style=None
             if not available:
                 continue
             context = context_for(batch, available, with_russian=True)
-            verdicts = audit(available, context, "audit")
+            # Repeated identical lines can be omitted even by a one-line audit.
+            # Bind the next independent verdict to its specific occurrence.
+            counts = Counter(b["source_text"] for b in blocks)
+            repeated = [b for b in available if counts[b["source_text"]] > 1
+                        and b.get("reason") == NO_VERDICT and not b.get("occurrence_audited")]
+            regular = [b for b in available if b not in repeated]
+            verdicts = audit(regular, context, "audit") if regular else {}
+            if repeated:
+                targets = [dict(texts(b), clip_relative_s=[b["source_start"],b["source_end"]]) for b in repeated]
+                verdicts.update(request("audit-occurrences", targets, context, OccurrenceAudit))
+                for b in repeated:
+                    b["occurrence_audited"] = True
             for b in available:
                 verdict = verdicts.get(b["id"])
                 if verdict is None and not b.get("missing_audit_attempted"):
