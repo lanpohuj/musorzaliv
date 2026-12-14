@@ -782,7 +782,8 @@ def untracked_phrases(reading, start, end, pending):
         if not gaps:
             continue
         proposal = dict(_issue(span[0]-start, span[1]-start, start, "unconfirmed_retry"),
-                        context_alternative=text, context_bounds=span, origin="gap_second_read")
+                        context_alternative=text, context_bounds=span, origin="gap_second_read",
+                        timed_novel_word=bool(timed))
         candidates.append(obligations.residual(proposal, gaps))
     return candidates
 

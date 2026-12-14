@@ -243,6 +243,18 @@ def adjudicate(transcript, clip_start, records=None, *, folder=None, fingerprint
         lo, hi = bounds(issue)
         parent = issue.get("event_bounds") or next(
             (p for p in parents if p[0] <= lo and hi <= p[1]), [lo,hi])
+        # Second reads can place an untimed interjection over an existing
+        # unresolved phrase, leaving just an uncovered edge. Preserve both
+        # readings and the edge on the parent. Timed novel words stay separate.
+        if (issue.get("origin") == "gap_second_read" and not issue.get("timed_novel_word")
+                and len(hypotheses(issue)) == 1 and len(tokens(hypotheses(issue)[0])) == 1
+                and [lo, hi] != parent):
+            center = sum(parent)/2
+            owners = [key for key, items in groups.items() if items[0].get("origin") == "gap_second_read"
+                      and any(a <= center < b for item in items
+                              for a,b in item.get("residual_spans", [bounds(item)]))]
+            if len(owners) == 1:
+                parent = owners[0]
         groups[tuple(parent)].append(issue)
     additions = []
     obligations = []
@@ -250,7 +262,11 @@ def adjudicate(transcript, clip_start, records=None, *, folder=None, fingerprint
     for group, parts in groups.items():
         root = list(group)
         eid = parts[0].get("event_id") or event_id(root)
+        if len(parts) > 1:
+            envelopes = [p.get("event_bounds", root) for p in parts]
+            root = [min(span[0] for span in envelopes), max(span[1] for span in envelopes)]
         previous = {k for p in parts for k in p.get("prior_event_ids", [])}
+        previous.update(p["event_id"] for p in parts if p.get("event_id") and p["event_id"] != eid)
         previous.update(event_id(bounds(p)) for p in parts if not p.get("event_id") and bounds(p) != root)
         spans = [list(x) for x in _union(span for p in parts for span in p.get("residual_spans", [bounds(p)]))]
         options = list(dict.fromkeys(text for p in parts for text in hypotheses(p)))

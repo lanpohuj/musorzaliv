@@ -113,3 +113,20 @@ class Obligations(unittest.TestCase):
         self.assertIsNone(recover([dict(before,start=.4)]))
         self.assertIsNone(recover([before],reads+[("other",[dict(before,word="not")])]))
         self.assertEqual(recover([before])[0]["word"],"bring")
+
+    def test_overlapping_gap_hypothesis_is_evidence_on_the_existing_event(self):
+        def gap(lo,hi,text,pending):
+            signal = ar.SpeechRows([dict(start=lo,end=hi,text=text)],dict(vad_spans=[[10.,13.]]))
+            return ar.untracked_phrases(signal,10.,13.,pending)[0]
+        first = gap(1.,2.6,"What happened?",[])
+        second = gap(.96,1.2,"No!",[first])
+        third = gap(2.7,2.9,"Wait!",[first,second])
+        rows = ar.SpeechRows([],dict(intervals=[first,second,third]))
+        result = ar.adjudicate(rows,10.)
+        merged, separate = result.review["intervals"]
+        self.assertEqual(first["event_id"],merged["event_id"])
+        self.assertEqual(merged["residual_spans"],[[10.96,12.6]])
+        self.assertIn(second["event_id"],merged["prior_event_ids"])
+        self.assertIn("No!",merged["alternatives"])
+        self.assertEqual(separate["event_id"],third["event_id"])
+        self.assertIs(ar.adjudicate(result,10.),result)
