@@ -1411,14 +1411,64 @@ def black_frame_runs(path: Path, duration: float, *, source_start=None):
             start = None
     if start is not None:
         runs.append((start, duration))
+    if source_start is not None:
+        # Preserve ambiguous runs for the existing blackout policy. Never bridge a
+        # visible object merely because it occupies <3% of a source frame.
+        return [run for run in runs if run[1]-run[0] < .5
+                or not _dark_subject(path, source_start, *run)]
     return runs
 
 
-def verify_visual_export(path: Path, duration: float) -> dict:
+def _dark_subject(source, offset, start, end, output=None):
+    """Only credit a bright structured subject in a matching central fit panel."""
+    import io
+    import numpy as np
+    from PIL import Image
+
+    def frame(path, at):
+        raw = subprocess.check_output([executable("ffmpeg"), "-nostdin", "-v", "error",
+                                       "-ss", str(at), "-i", str(path), "-frames:v", "1",
+                                       "-vf", "scale=320:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+                                      timeout=20)
+        return np.asarray(Image.open(io.BytesIO(raw)).convert("L"), dtype=float)
+
+    count = max(3, math.ceil((end-start)*6))
+    scores = []
+    for i in range(count):
+        at = start + (end-start)*(i+.5)/count
+        try:
+            ref = frame(source, offset+at)
+            mask = ref > 90
+            ys, xs = np.nonzero(mask)
+            if (len(xs) < ref.size*.002 or np.ptp(xs) < 8 or np.ptp(ys) < 8
+                    or not mask[len(ref)//5:4*len(ref)//5, 32:-32].any()
+                    or (mask[1:] & mask[:-1] & np.roll(mask[1:], 1, axis=1)).sum() < len(xs)*.4):
+                return None
+            if output is None:
+                continue
+            actual = frame(output, at)
+            top = (len(actual)-len(ref))//2
+            if top < 0:
+                return None
+            panel = actual[top:top+len(ref)]
+            score = np.corrcoef(ref.ravel(), panel.ravel())[0, 1] if panel.std() else 0.
+            if not score >= .90 or (panel[mask] > 65).mean() < .85:
+                return None
+            scores.append(round(float(score), 4))
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return dict(start=start, end=end, frames_checked=count, minimum_correlation=min(scores, default=None))
+
+
+def verify_visual_export(path: Path, duration: float, *, source=None, source_start=0.) -> dict:
+    matched = []
     for start, end in black_frame_runs(path, duration):
         if end - start >= .5:
-            raise EditError(f"В MP4 обнаружены чёрные кадры на {start:.2f}–{end:.2f} с.")
-    return {"version": 1, "minimum_black_run_seconds": .5}
+            proof = source and _dark_subject(source, source_start, start, end, path)
+            if not proof:
+                raise EditError(f"В MP4 обнаружены чёрные кадры на {start:.2f}–{end:.2f} с.")
+            matched.append(proof)
+    return {"version": 2, "minimum_black_run_seconds": .5, "matched_dark_scenes": matched}
 
 
 def measure_dub_sync(mp4: Path, voice: Path, timeline: list[dict], *, verify_endings=False) -> list[dict]:

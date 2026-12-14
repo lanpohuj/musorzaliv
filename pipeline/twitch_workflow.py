@@ -3656,7 +3656,9 @@ class Job:
             measurements = (media.measure_dub_sync(target, voice, prepared["timeline"],
                                                     **({"verify_endings": True} if data.get("studio_finalize") else {}))
                             if voice else [])
-            visual_qa = media.verify_visual_export(target, prepared["duration"]) if focus is not None else None
+            visual_qa = media.verify_visual_export(
+                target, prepared["duration"], source=self.source if not ad else None,
+                source_start=clip["start"]) if focus is not None else None
             if visual_qa is not None and clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
                 visual_qa["held_lead_frames"] = clip["visual_lead_frames"]
             if visual_qa is not None and clip.get("visual_bridges") and clip.get("visual_bounds") == [clip["start"], clip["end"]]:
