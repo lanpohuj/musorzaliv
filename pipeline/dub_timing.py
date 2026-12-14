@@ -307,7 +307,10 @@ def final_speech_windows(timeline):
             for t in turns]
 
 
-def final_mix_verdict(expected, primary, alternate, measurements, *, equivalent=False):
+def final_mix_verdict(expected, primary, alternate, measurements, *, equivalent=False, source=""):
+    from .translation_coverage import semantic_issue
+    if source and semantic_issue(source, expected):
+        return "source_conflict"
     from .dub_recovery import critical_tokens
 
     # Unstressed ни/не are homophones in a concessive clause. Require a
@@ -392,7 +395,9 @@ def inspect_final_speech(mp4, work, timeline, duration, recognizer, *, measureme
                             sample["audible_forms"], sample["entity_forms"]) if "display_text" in sample
                             else equivalent_reading(sample["expected"], alternate_heard, sample["source"]))
             verdict = final_mix_verdict(sample["expected"], heard, alternate_heard,
-                                        measured_turns.get(sample["start"]), equivalent=matches)
+                                        measured_turns.get(sample["start"]), equivalent=matches, source=sample["source"])
+            if verdict == "source_conflict":
+                raise media.EditError(f"Смысл перевода в финальном миксе требует сверки с оригиналом на {lo:.2f} с.")
             if verdict == "critical_conflict":
                 raise media.EditError(f"Две проверки финального микса обнаружили расхождение числа или отрицания на {lo:.2f} с.")
             if verdict == "inconclusive" and measurements is not None:

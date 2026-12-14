@@ -75,8 +75,12 @@ def source_blocks(identity, transcript, *, previous_blocks=()):
                           or speaker in {None, "unknown"})
             numbered_hook = previous and NUMBERED_HOOK.fullmatch(previous["source_text"])
             max_gap = .04 if fused or previous_fused else (.6 if numbered_hook else .28)
-            if (previous and compatible
-                    and 0 <= start-previous["source_end"] <= max_gap
+            # Fused times and the original decoder are independently rounded to
+            # milliseconds. Join at most one quantization unit of overlap when
+            # the turn advances. Keep the original word timestamps unchanged.
+            min_gap = -.001 if fused or previous_fused else 0.
+            if (previous and compatible and end > previous["source_end"]
+                    and min_gap <= round(start-previous["source_end"], 9) <= max_gap
                     and len(previous["source_text"])+len(text) < 280
                     and (previous["source_text"][-1] not in ".?!" or numbered_hook)):
                 previous["source_text"] += " " + text
@@ -215,6 +219,48 @@ def spoken_numbers(source, russian):
         yield number
 
 
+EN_NEGATIVE = re.compile(
+    r"\b(?:not(?!\s+(?:only|just)\b)|never|nothing|nobody|nowhere|none|neither|without|cannot|[a-z]+n['’]t)\b", re.I)
+RU_NEGATIVE = re.compile(
+    r"\b(?:не|ни|нет|нельзя|без|никак\w*|никто|никог\w*|ничег\w*|ничто|нигде|никуда|некого|нечего|"
+    r"невозможн\w*|запрещ\w*|отсутств\w*|лиш[её]н\w*|отказ\w*|незачем|негде|некуда|некому|нечем|нечему|ничем)\b", re.I)
+EN_COUNTS = dict(zip(
+    "two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(),
+    map(str, range(2, 20)), strict=True))
+EN_COUNTS.update(twice="2", thrice="3")
+RU_COUNTS = {"дважды": "2", "вдвое": "2", "оба": "2", "обе": "2", "обоих": "2", "пара": "2", "пару": "2",
+             "двое": "2", "трое": "3", "трижды": "3", "четверо": "4", "пятеро": "5", "шестеро": "6"}
+
+
+def semantic_issue(source, russian):
+    """A missing signal triggers review. Presence alone never verifies meaning."""
+    if not russian:
+        return None
+    negative = EN_NEGATIVE.search(source)
+    if negative and not RU_NEGATIVE.search(russian):
+        return dict(reason="В переводе требуется подтвердить отрицание исходной реплики.", source_quote=negative[0],
+                    coverage_status="suspected", grounded=True, structural=True, structural_kind="negation")
+    missing = next(spoken_numbers(source, russian), None)
+    if missing is not None:
+        return dict(reason="Число из оригинала не подтверждено в русском тексте.", source_quote=missing,
+                    coverage_status="suspected", grounded=True, structural=True, structural_kind="number")
+    words = tokens(source)
+    ru = tokens(russian)
+    counts = {RU_COUNTS.get(w, RUSSIAN_CARDINAL_TOKENS.get(w, w)) for w in ru}
+    tens = {"twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"}
+    for i, word in enumerate(words):
+        value = EN_COUNTS.get(word)
+        if not value or value in counts or (i and words[i-1] in tens):
+            continue
+        if i and ORDINAL_LABEL.search(words[i-1] + " ") and int(value) <= len(RUSSIAN_ORDINAL_STEMS):
+            if any(w.startswith(RUSSIAN_ORDINAL_STEMS[int(value)-1]) for w in ru):
+                continue
+        if i+1 < len(words) and words[i+1] in {"hundred", "thousand", "million", "billion"}:
+            continue
+        return dict(reason="Проверьте количество, названное в исходной реплике.", source_quote=word,
+                    coverage_status="suspected", grounded=True, structural=True, structural_kind="number")
+
+
 def surface_issue(block):
     """Catch unspoken-English residue and simple numeric losses without requiring literal translation."""
     source = block.get("verified_source_text") or block["source_text"]
@@ -238,10 +284,9 @@ def surface_issue(block):
         if any(w in ENGLISH_FUNCTION_WORDS for w in words):
             return dict(reason="В тексте для озвучки осталась английская фраза.", source_quote=phrase,
                         coverage_status="suspected", grounded=True, structural=True, structural_kind="english")
-    missing = next(spoken_numbers(source, russian), None)
-    if missing is not None:
-        return dict(reason="Число из оригинала не подтверждено в русском тексте.", source_quote=missing,
-                    coverage_status="suspected", grounded=True, structural=True, structural_kind="number")
+    issue = semantic_issue(source, russian)
+    if issue:
+        return issue
     for identifier in re.findall(r"\b[A-Z]{1,5}\d{1,2}\b", source):
         compact = re.sub(r"[^\w]", "", russian.casefold())
         aliases = {"R2": ("rdr2", "reddead2", "reddeadredemption2", "рдр2", "реддед2")}

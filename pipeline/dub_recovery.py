@@ -86,6 +86,8 @@ def verified_entity_reading(display, phonetic, observed, canonical=None, audible
 def critical_tokens(text):
     markers = {"не", "ни", "нет", "нельзя", "без", "минус", "десятичнаядоля", "процентов", "процента",
                "процент", "долларов", "рублей", "евро", "фунтов", *THOUSAND_FORMS}
+    markers.update({"никто", "ничего", "никогда", "ничто", "невозможно", "нечего", "некого", "запрещено",
+                    "дважды", "трижды"})
     words = tokens(spoken_number_text(text))
     return tuple(RUSSIAN_CARDINAL_TOKENS.get(w, w) for w in words
                  if w.isdigit() or w in markers or w in RUSSIAN_CARDINAL_TOKENS)
@@ -227,7 +229,11 @@ def same_atomic_facts(original, candidate):
     negations = {"не", "ни", "нет", "нельзя", "без"}
     old = critical_tokens(original)
     new = critical_tokens(candidate)
-    return (bool(set(old) & negations) == bool(set(new) & negations)
+    def scope(items):
+        # A shared negative with repeated ни may expand into separate clauses.
+        return max(items.count("ни"), sum(t in negations and t != "ни" for t in items))
+
+    return (scope(old) == scope(new)
             and tuple(x for x in old if x not in negations) == tuple(x for x in new if x not in negations))
 
 
