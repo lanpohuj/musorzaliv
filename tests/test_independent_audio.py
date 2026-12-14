@@ -141,3 +141,14 @@ class IndependentAudioTests(TestCase):
             (raw/"unrelated.wav").touch()
             self.job.prepare_confirmed_audio(self.state, self.clip, self.speech, cache_only=False)
             self.assertEqual(render.call_count, calls)
+
+    def test_unreached_handlers_do_not_requeue_each_other(self):
+        self.clip["translation_blocks"][1].update(coverage_status="missing", adapted_text="")
+        self.reconcile()
+        for _ in range(2):
+            queued = [r for r in self.state["production_operations"].values()
+                      if r.get("handler") and r["status"] == "queued"]
+            self.state["recovery_operations"] = [queued[0]["operation_id"]]
+            self.reconcile()
+        self.assertFalse([r for r in self.state["production_operations"].values()
+                          if r.get("handler") and r["status"] == "queued"])

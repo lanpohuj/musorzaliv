@@ -85,26 +85,34 @@ def independent_blocks(records, state, clip, intervals, *, now):
                 attempts.append(dict(strategy=action, completed_at=now, executed=True, input_revision=identity,
                                      result="verified" if done else "unresolved"))
             reason = None
+            unreached = None
             if not done and not waiting:
-                if not dub:
+                if previous.get("input_identity") == identity:
+                    unreached = previous.get("unreached_reason")
+                    if key in (state.get("recovery_operations") or []) and not (
+                            (state.get("executed_recovery") or {}).get(key) == action
+                            or dub and receipt.get("status") in {"unavailable", "uncertain_charge"}
+                            or dub and receipt.get("handler") == PARTIAL_HANDLER and (
+                                local or receipt.get("paid_review_complete"))):
+                        unreached = clip.get("manual_error") or "no_eligible_input"
+                if unreached:
+                    reason = unreached
+                elif not dub:
                     if local:
                         reason = "local_recovery_only"
                     elif block.get("manual_text"):
                         reason = "manual_translation_review"
                     elif any(row.get("input_revision") == identity for row in attempts):
                         reason = block.get("reason") or "translation_audit_exhausted"
-                    elif key in (state.get("recovery_operations") or []) and previous.get("input_identity") == identity:
-                        reason = clip.get("manual_error") or "translation_handler_not_reached"
                 elif receipt.get("status") == "uncertain_charge":
                     reason = "uncertain_charge"
                 elif not (state.get("voices") or {}).get(turn.get("role")):
                     reason = "voice_or_turn_missing"
                 elif block.get("timing_status") not in {"ready", "tts_review", "rechecking_audio"}:
                     reason = block.get("timing_status") or "source_timing"
-                elif receipt.get("handler") == PARTIAL_HANDLER and (local or receipt.get("paid_review_complete")):
+                elif receipt.get("handler") == PARTIAL_HANDLER and (
+                        local or receipt.get("paid_review_complete") or receipt.get("status") == "unavailable"):
                     reason = receipt.get("reason") or "verification_exhausted"
-                elif key in (state.get("recovery_operations") or []) and previous.get("input_identity") == identity:
-                    reason = clip.get("manual_error") or "no_eligible_input"
             status = "waiting_dependency" if waiting else "complete" if done else "blocked" if reason else "queued"
             lifecycle = ({"queued":"TTS_QUEUED", "complete":"TTS_VERIFIED", "blocked":"TTS_BLOCKED_WITH_REASON"}
                          .get(status, "waiting_dependency") if dub else "TRANSLATION_READY" if done else status)
@@ -115,7 +123,7 @@ def independent_blocks(records, state, clip, intervals, *, now):
             records[key] = dict(operation_id=key, stage=stage, clip_id=clip["id"], segment_id=bid,
                 input_identity=identity, dependencies=deps, next_action=action if status == "queued" else None,
                 next_retry_at=now if status == "queued" else None, attempts=attempts, lifecycle=lifecycle,
-                status=status, handler=action, handler_revision=PARTIAL_HANDLER,
+                status=status, handler=action, handler_revision=PARTIAL_HANDLER, unreached_reason=unreached,
                 artifact_identity=receipt.get("sha256") if dub else identity if translated else None,
                 evidence=dict(source_bounds=[lo, hi], time_reference="source_video_s",
                               input_revision=receipt.get("input_revision") if dub else identity),
