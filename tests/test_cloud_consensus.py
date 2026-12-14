@@ -125,3 +125,28 @@ class CloudConsensus(unittest.TestCase):
         self.assertFalse(result.review["intervals"])
         self.assertEqual([r["text"] for r in result],["I saw","him!","They","did nothing"])
         self.assertEqual(result[-1],rows[-1])
+
+class CaptionBridgeTests(unittest.TestCase):
+    def bridge(self, conflict=None):
+        a,b,c = word("ice",10.,10.18),word("cream",10.18,10.47,.97),word("and",10.47,10.66)
+        issue=dict(source_start=10.2,source_end=10.53,event_id="gap",reason="unconfirmed_retry")
+        self.rows=ar.SpeechRows([dict(text=w["word"],start=w["start"],end=w["end"],words=[w])
+            for w in [dict(a,end=10.2),dict(c,start=10.53)]],dict(language="en",intervals=[issue]))
+        local=[("large",[a,b,c]),("small",[a,b,c])]
+        if conflict:
+            local.append(("large",[a,dict(b,word=conflict),c]))
+        cues=[dict(source_video_s=w["start"],word=w["word"]) for w in [a,b,c]]
+        with patch.object(cc.ob,"cached_readings",return_value=iter(local)),patch.object(cc.ob,"cached_zip_words",return_value=[]):
+            return cc.recover(self.rows,issue,0.,[fish(word("Later",11.,11.5))],folder=None,
+                fingerprint="source",attempts=[dict(evidence=dict(source_captions=cues))])[0]
+
+    def test_caption_bridges_word_with_independent_aligned_context(self):
+        result=self.bridge()
+        self.assertEqual([r["text"] for r in result],["ice","cream","and"])
+        self.assertEqual(result[1]["start"],10.2)
+        self.assertEqual(result.review["intervals"][0]["residual_spans"],[[10.47,10.53]])
+        self.assertEqual(result.review["intervals"][0]["event_id"],"gap")
+
+    def test_anchored_disagreement_vetoes_bridge(self):
+        for conflict in ("not","eight","cube"):
+            self.assertIs(self.bridge(conflict),self.rows)

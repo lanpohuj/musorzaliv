@@ -129,6 +129,51 @@ def _effect(span, known, local, zip_words, windows, attempts, fingerprint):
     return None
 
 
+def _caption_bridge(span, known, local, windows, onsets, attempts):
+    """Fill a missing interior word only within the same anchored caption trigram."""
+    lo, hi = span
+    pair = ob.anchors(span, known)
+    if not pair or pair[0]["word"].endswith((".", "?", "!")):
+        return
+    if any(_critical(w["word"]) and lo <= w["start"] < hi for w in onsets):
+        return
+    if any(_critical(w["word"]) and lo <= (w["start"] + w["end"])/2 < hi
+           for _, seq in local + windows for w in seq):
+        return
+    support = {}
+    for name, decoded in local:
+        for left, middle, right in zip(decoded, decoded[1:], decoded[2:]):
+            if not (_matches(left, pair[0]) and _matches(right, pair[1])
+                    and min(left.get("probability") or 0, right.get("probability") or 0) >= .6
+                    and (middle.get("probability") or 0) >= .8
+                    and abs(middle["start"]-lo) <= .09 and lo < middle["end"] <= hi
+                    and 0 <= middle["start"]-left["end"] <= .04
+                    and 0 <= right["start"]-middle["end"] <= .04):
+                continue
+            support.setdefault(tuple(tokens(middle["word"])), []).append((name,middle))
+    if len(support) != 1:
+        return
+    key, hits = next(iter(support.items()))
+    models = sorted({name for name,_ in hits})
+    w = max((item for _,item in hits),key=lambda item:item["probability"])
+    if (len(models) < 2 or len(key) != 1 or _critical(w["word"]) or w["probability"] < .95
+            or any(not _matches(w, item) for _,item in hits)
+            or any(_conflict([w], decoded) for _,decoded in windows)):
+        return
+    expected = [pair[0], w, pair[1]]
+    for attempt in attempts:
+        cues = attempt["evidence"].get("source_captions", [])
+        for i in range(len(cues)-2):
+            triple = cues[i:i+3]
+            if all(tokens(c["word"]) == tokens(item["word"])
+                   and abs(c["source_video_s"]-item["start"]) <= .12
+                   for c,item in zip(triple,expected)):
+                proof = dict(method="caption_trigram",models=models,captions=triple,
+                             time_reference="source_video_s",observed=[w["start"],w["end"]])
+                yield [dict(w,start=max(lo,w["start"]),word=w["word"].strip())],proof
+                return
+
+
 def recover(transcript, issue, clip_start, windows, *, folder, fingerprint, attempts=()):
     language = transcript.review.get("language","en")
     valid = [(w,decoded) for w in windows if (decoded:=_cloud(w,fingerprint,language))]
@@ -152,6 +197,16 @@ def recover(transcript, issue, clip_start, windows, *, folder, fingerprint, atte
                 covered.append([lo,hi])
                 details["events"].append(effect)
                 continue
+        if not ob.hypotheses(issue):
+            for seq,proof in _caption_bridge([lo,hi],known,local,valid,onsets,attempts):
+                w, = seq
+                if any(a < w["end"] and w["start"] < b for a,b in occupied+covered):
+                    continue
+                word = dict(w,start=round(w["start"]-clip_start,4),end=round(w["end"]-clip_start,4),evidence=proof)
+                additions.append(dict(start=word["start"],end=word["end"],words=[word],text=w["word"],
+                                      timing_evidence="word_evidence_fusion_v1"))
+                details["recovered"].append(dict(bounds=[w["start"],w["end"]],text=w["word"],**proof))
+                covered.append([w["start"],w["end"]])
         for seq,proof in _agreed(local,valid,lo,hi):
             start,end = seq[0]["start"],seq[-1]["end"]
             if (start < clip_start or _missing_fact(seq,issue)
