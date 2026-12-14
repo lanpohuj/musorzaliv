@@ -414,6 +414,21 @@ def merge_semantic_events(events: list[dict], max_duration: float = 95.0) -> lis
     return merged
 
 
+def same_story_arc(first, second):
+    """Nested edits can use different languages to describe the same climax."""
+    a, b = first.get("story") or {}, second.get("story") or {}
+    if not all(isinstance(story, dict) and isinstance(story.get(k), (int, float))
+               for story in (a, b) for k in ("hook_at", "action_end")):
+        return False
+    if abs(a["hook_at"] - b["hook_at"]) > .25 or abs(a["action_end"] - b["action_end"]) > 3:
+        return False
+
+    def quotes(story):
+        return {q.casefold() for q in re.findall(r'«([^»]+)»', story.get("hook") or "") if len(q.split()) >= 6}
+
+    return bool(quotes(a) & quotes(b))
+
+
 def deduplicate(events: list[dict], on_duplicate=None) -> list[dict]:
     """Adapt the ranked interval suppression from AI YouTube Shorts Generator.
 
@@ -433,7 +448,7 @@ def deduplicate(events: list[dict], on_duplicate=None) -> list[dict]:
             same_payoff = evidence and previous and SequenceMatcher(None, evidence, previous).ratio() >= .7
             same_title = event["title"].strip().casefold() == other["title"].strip().casefold()
             same_cut = (event["start"], event["peak"], event["end"]) == (other["start"], other["peak"], other["end"])
-            if same_cut or (drift <= 3 and overlap / shorter >= .5 and (same_payoff or
+            if same_cut or (drift <= 2 and overlap >= shorter*.95 and same_story_arc(event, other)) or (drift <= 3 and overlap / shorter >= .5 and (same_payoff or
                               (drift <= .5 and same_title and not (evidence and previous)))):
                 if on_duplicate:
                     on_duplicate(event, other)
@@ -715,7 +730,9 @@ class EditingModel:
             "reaction_at (null if absent), and end_at (whole sentence or natural scene break). "
             "If a premise or ending is missing, set needs_context to before, after or both. "
             "Otherwise use none. For a rejection still describe the observed evidence and why it falls short. "
-            "Aim at 60–90 seconds when the story needs them. Typical range 20–120. Allow up to 180 "
+            "Rate score (independent editorial interest) and confidence (support in evidence) using integers "
+            "from 0 to 100. A 0 is no value, 50 borderline, 75 strong, 100 exceptional. "
+            "Aim at 50–90 seconds when the story needs them. Typical range 40–120. Allow up to 180 "
             "with the specific reason, and allow a shorter complete incident with a reason. Never pad. "
             "Keep setup and outcome together, and don't carry an unrelated chapter into the cut. "
             "The opening can establish a clear question rather than immediately reveal the outcome. "
@@ -1696,6 +1713,13 @@ def cloud_dub_anchors(turn, duration, error, segments, build_captions):
     return heard, captions_for_turn(turn, heard, duration, build=build_captions)
 
 
+def cached_reading(path, provenance):
+    saved = read_json(path)
+    if isinstance(saved, dict) and saved.get("provenance") == provenance and saved.get("segments"):
+        return saved
+    return None
+
+
 def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: EditingModel,
              speech: LocalSpeech, *, available_end: float | None = None, build_captions=True,
              raw_root: Path | None = None, russian_pronunciation: bool = False,
@@ -1773,6 +1797,10 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
         acoustic_model = dub_acoustics.provenance()
         if acoustic_model:
             failure_key.append(acoustic_model)
+        if re.search(r"\b[а-яё]{3,}[-‐‑][а-яё]{3,}\b", original, re.I):
+            failure_key.append("joined-compound-v1")
+        if any(raw_root.glob("dub-asr-*.json")):
+            failure_key.append("reuse-bound-reading-v1")
         failed = read_json(failure_file)
         if (verification_mode is None and failed and raw.is_file() and failed["key"] == failure_key
                 and failed["raw_sha256"] == source_hash(raw)):
@@ -1911,13 +1939,16 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
                 **({"verification_mode": verification_mode} if verification_mode != "provider_asr"
                    and verification_mode else {}))
         except DubVerificationError as error:
-            if (verification_mode != "provider_asr" or not os.environ.get("FISH_API_KEY")
-                    or not local_dub_corroboration(result, error)):
+            if not (verification_mode == "provider_asr" or cache_only) or not local_dub_corroboration(result, error):
                 raise
             provenance = [FISH_ASR_MODEL, source_hash(tmp), "ru", actual, "dub_timed_audio_v1"]
             evidence_file = raw_root / f"dub-asr-{stable_id(provenance)}.json"
             try:
-                cloud = fish.transcribe_window(tmp, 0., actual, "ru", evidence_file, provenance, operation="dub_asr")
+                cloud = cached_reading(evidence_file, provenance)
+                if cloud is None:
+                    if verification_mode != "provider_asr" or not os.environ.get("FISH_API_KEY") or evidence_file.exists():
+                        raise error
+                    cloud = fish.transcribe_window(tmp, 0., actual, "ru", evidence_file, provenance, operation="dub_asr")
                 heard, cues = cloud_dub_anchors(result, actual, error, cloud["segments"], build_captions)
             except EditError:
                 # The local failure contains the original acoustic measurements.

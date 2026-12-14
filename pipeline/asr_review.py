@@ -749,6 +749,30 @@ def blocks_dubbing(clip, *, automatic):
     return bool((clip.get("asr_review") or {}).get("intervals") or (not automatic and clip.get("speech_warnings")))
 
 
+def untracked_phrases(reading, start, end, pending):
+    """A second decode inside a gap may see dialogue the full-clip VAD missed."""
+    candidates = []
+    proposals = [(start+r["start"], start+r["end"], r["text"]) for r in reading
+                 if any(a < start+r["end"] and b > start+r["start"]
+                        for a, b in reading.review.get("vad_spans", []))]
+    proposals.extend((r["source_start"], r["source_end"], text)
+                     for r in reading.review.get("intervals", []) for text in r.get("alternatives", [])
+                     if len(tokens(text)) >= 3)
+    for lo, hi, text in proposals:
+        if len(tokens(text)) < 2:
+            continue
+        cursor, hi = max(start, lo), min(end, hi)
+        occupied = _union((r["source_start"], r["source_end"]) for r in [*pending, *candidates])
+        for a, b in [*occupied, (hi, hi)]:
+            if min(a, hi)-cursor > .001:
+                candidates.append(dict(_issue(cursor-start, min(a, hi)-start, start, "unconfirmed_retry"),
+                                       context_alternative=text, context_bounds=[lo, hi], origin="gap_second_read"))
+            cursor = max(cursor, b)
+            if cursor >= hi:
+                break
+    return candidates
+
+
 def warnings(review):
     messages = {
         "vad_without_asr": "Возможная речь не подтверждена Whisper. Прослушайте исходник.",

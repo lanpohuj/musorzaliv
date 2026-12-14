@@ -146,7 +146,9 @@ def preview_selected(worker, *, only=None):
              or state.get("studio_finalize") and clip.get("translation_blocks")
              and (clip.get("asr_review") or {}).get("intervals"))
         and (not worker.exportable_preview(state, clip)
-             or state.get("studio_finalize") and (clip.get("dub_gaps") or clip.get("manual_error")))
+             or state.get("studio_finalize") and (clip.get("dub_gaps") or clip.get("manual_error")
+                 or state.get("youtube_url") and not state.get("manual_mode") and not state.get("files")
+                 and clip.get("visual_bounds") != [clip["start"], clip["end"]]))
     ]
     for index, clip in enumerate(pending):
         changes = {"preview_focus":clip["id"]}
@@ -252,6 +254,7 @@ def run(job):
 
     class Worker(Job):
         defer_paid_dub_repairs = False
+        executed_recovery = {}
 
         def update(self, **changes):
             if "status" in changes:
@@ -517,15 +520,14 @@ def run(job):
             production_status = "partial_result" if files else "unresolved"
         else:
             production_status = "completed" if files else "no_candidates"
-        if state.get("studio_finalize") and state.get("source") and issues and job.source.is_file():
-            from . import production_operations
-            production_operations.save_previews(worker, state, issues)
         queue_changes = {}
         queued = None
         if state.get("studio_finalize") and state.get("source") and job.source.is_file():
             from . import production_operations
-            rows = production_operations.reconcile(state, issues, already_exported | exported.keys(), now=time())
+            rows = production_operations.reconcile(dict(state, executed_recovery=worker.executed_recovery), issues, already_exported | exported.keys(), now=time())
             queued = production_operations.next_scheduled(rows)
+            if issues and not queued:
+                production_operations.save_previews(worker, state, issues)
             queue_changes = dict(production_operations=rows, recovery_operations=[], recovery_strategy=None)
         stopped = bool(queued and job.pause_marker.exists())
         job.update(status="paused" if queued else "review" if incomplete else "done",

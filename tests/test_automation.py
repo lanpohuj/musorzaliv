@@ -634,7 +634,7 @@ class FinalSpeechQATests(unittest.TestCase):
         turns = [dict(output_slot_start=5.+index*2, output_audio_end=6.+index*2, russian=str(index),
                       heard_words=[dict(word=str(index), start=.1, end=.9)]) for index in range(9)]
         windows = final_speech_windows(turns)
-        self.assertEqual([item["expected"] for item in windows], ["0", "4", "8"])
+        self.assertEqual([item["expected"] for item in windows], [str(i) for i in range(9)])
         self.assertAlmostEqual(windows[0]["start"], 5.0)
         self.assertAlmostEqual(windows[-1]["end"], 22.0)
 

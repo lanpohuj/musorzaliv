@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import wave
 import json
+import re
 
 import numpy as np
 
@@ -148,7 +149,34 @@ def audio_streams(source, fingerprint):
     return _audio_streams(source, fingerprint)
 
 
-def separate_interval(source, start, end, target, models, checksums, *, track=0):
+def aligned_stereo(stem, shift, count):
+    track = stem.T[max(0, shift):]
+    if shift < 0:
+        track = np.pad(track, ((-shift,0),(0,0)))
+    return np.pad(track[:count], ((0,max(0,count-len(track))),(0,0)))
+
+
+def background_stem(source, work, start, end):
+    models = separation_models()
+    if not models or end-start > 60:
+        return None
+    hashes = tuple(source_hash(p) for p in models)
+    identity = editor.stable_id(["background-v1", source_hash(source), start, end, hashes])
+    path = work / f"background-{identity}.wav"
+    record = path.with_suffix(".json")
+    proof = editor.read_json(record) or {}
+    if path.is_file() and source_hash(path) == proof.get("sha256"):
+        return path, proof
+    with TemporaryDirectory(dir=work) as temp:
+        output = Path(temp)/"bed.wav"
+        proof = separate_interval(source, start, end, output, models, hashes, background=True)
+        proof.update(sha256=source_hash(output), models=hashes, bounds=[start,end], time_reference="source_video_s")
+        output.replace(path)
+        editor.write_json(record, proof)
+    return path, proof
+
+
+def separate_interval(source, start, end, target, models, checksums, *, track=0, background=False):
     from scipy.signal import correlate, correlation_lags, resample_poly
 
     with TemporaryDirectory(dir=target.parent, prefix="separation-") as directory:
@@ -177,6 +205,14 @@ def separate_interval(source, start, end, target, models, checksums, *, track=0)
         similarity = np.max(correlation[close]) / max(np.linalg.norm(reconstructed)*np.linalg.norm(reference), 1e-6)
         if similarity < .6 or abs(shift) > 882:
             raise media.EditError("Не удалось подтвердить временную шкалу дорожки после разделения.")
+        if background:
+            bed = aligned_stereo(remainder, shift, samples.shape[1])
+            if not np.isfinite(bed).all():
+                raise media.EditError("Некорректный фоновый сигнал.")
+            with wave.open(str(target), "wb") as stream:
+                stream.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+                stream.writeframes(np.clip(bed*32768,-32768,32767).astype("<i2").tobytes())
+            return dict(raw_shift_samples=shift, reconstruction_similarity=round(float(similarity),4))
         voice = voice.mean(axis=0)
         if shift > 0:
             voice = voice[shift:]
@@ -313,6 +349,12 @@ FUSION_STRATEGY = "fuse_timed_words_v1"
 ALIGNMENT_STRATEGY = "align_timed_decoder_hypotheses_v1"
 
 
+def confirmed_pause(duration, peaks, vad, lexical, vocal):
+    """Require acoustic near-silence AND independent agreement for a sub-phoneme gap."""
+    return (0 < duration <= .06 and bool(peaks) and max(peaks) < -65
+            and not vad and not lexical and not vocal)
+
+
 def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, streams, captions, evidence,
                   *, align_local=False):
     from . import source_alignment
@@ -340,6 +382,7 @@ def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, 
             evidence["variants"].append(details)
             local_hypotheses = []
             if variant == MIX:
+                details["signal"] = pcm_evidence(path, issue["source_start"]-start, issue["source_end"]-start)
                 try:
                     details["audio_events"] = audio_event_evidence(path, proof, issue["source_start"], issue["source_end"])
                 except (OSError, RuntimeError, ValueError) as error:
@@ -382,6 +425,24 @@ def review_fusion(job, clip, original, issue, readers, fingerprint, start, end, 
     result = asr_review.fuse_source_words(original, issue, clip["start"], start, readings, zip_readings, captions,
                                           alignments)
     if result is None:
+        lo, hi = issue["source_start"], issue["source_end"]
+        mixes = [item for item in evidence["variants"] if "signal" in item]
+        peaks = [item["signal"].get("peak_dbfs", 0) for item in mixes]
+        tags = [item["audio_events"].get("tags", {}).get("target", []) for item in mixes]
+        vocal = any(not group or any(re.search(r"speech|voice|shout|sing|yell|whisper|conversation",
+                                                  t["label"], re.I) for t in group) for group in tags)
+        vad = any(a < hi and b > lo for *_, rows in readings for a, b in rows.review.get("vad_spans", []))
+        lexical = bool(captions or alignments or issue.get("alternatives")) or any(
+            w["start"]+start < hi and w["end"]+start > lo
+            for *_, rows in readings for row in rows for w in row.get("words", []))
+        lexical |= any(lo-.1 <= start+w["start"] <= hi for _, _, z in zip_readings for w in z["words"])
+        pause = (not failures and len(mixes) == len(streams) and len({r[0] for r in readings}) >= 2
+                 and not evidence.get("speaker_spans") and confirmed_pause(hi-lo, peaks, vad, lexical, vocal))
+        evidence["event_decision"] = dict(category="quiet_boundary" if pause else "unresolved",
+            lexical_evidence=lexical, voice_activity=vad, possible_vocal_event=vocal,
+            peak_dbfs=peaks, editorial_relevance="nonessential" if pause else "unknown")
+        if pause:
+            return (*_nonessential(original, issue, "quiet_boundary"), evidence)
         return original, "retryable_failure" if failures and not readings else "unresolved", evidence
     lo, hi = issue["source_start"], issue["source_end"]
     remains = any(row["source_start"] < hi and row["source_end"] > lo for row in result.review["intervals"])
@@ -412,6 +473,15 @@ def review_window(job, clip, original, operation, primary, alternate, fingerprin
     if not streams:
         return original, "not_applicable", dict(evidence, reason="no_audio_streams")
     evidence["streams"] = list(streams)
+    if strategy == "verify_cached_word_tail":
+        if len(streams) != 1 or issue["reason"] != "vad_without_asr":
+            return original, "not_applicable", evidence
+        if check_cached_tail(job.source, folder, fingerprint, clip, original, issue, evidence):
+            remaining = [r for r in original.review["intervals"] if r is not issue]
+            repaired = asr_review.SpeechRows(original, dict(original.review, intervals=remaining,
+                status="uncertain" if remaining else "success"))
+            return repaired, "verified", dict(evidence, category="covered_word_boundary")
+        return original, "unresolved", evidence
     if strategy in {FUSION_STRATEGY, ALIGNMENT_STRATEGY}:
         if strategy == ALIGNMENT_STRATEGY:
             from . import source_alignment
@@ -525,3 +595,75 @@ def _nonessential(original, issue, category):
                    status="nonessential_confirmed")]
     return asr_review.SpeechRows(original, dict(original.review, intervals=pending, acoustic_events=events,
                                               status="uncertain" if pending else "success")), "nonessential_confirmed"
+
+
+def spoken_anchor(value):
+    """Support two-pair readings of four-digit years. Other numbers require exact spelling."""
+    normalized = tokens(value)
+    if len(normalized) != 1 or not re.fullmatch(r"[1-9]\d[1-9]\d", normalized[0]):
+        return normalized
+    units = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+    tens = "zero ten twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+    def pair(n):
+        if n < 20:
+            return [units[n]]
+        return [tens[n//10]] + ([units[n%10]] if n%10 else [])
+
+    return pair(int(normalized[0][:2])) + pair(int(normalized[0][2:]))
+
+
+def anchored_tail(words, cloud, zip_words, ctc_words, lo, hi):
+    """Check the last word and the next onset across three independent decoders."""
+    if not 0 < hi-lo <= .7:
+        return False
+    pairs = [(a, b) for a, b in zip(words, words[1:])
+             if abs(a["end"]-lo) <= .045 and hi <= b["start"] <= hi+1.1]
+    if len(pairs) != 1:
+        return False
+    left, right = pairs[0]
+    anchor = spoken_anchor(left["word"])
+    following = tokens(right["word"])
+    if not anchor or len(following) != 1 or sum(map(len, anchor)) < 4:
+        return False
+    cloud_pairs = [(a,b) for a,b in zip(cloud, cloud[1:])
+                   if tokens(a["text"]) == tokens(left["word"]) and tokens(b["text"]) == following
+                   and abs(a["start"]-left["start"]) <= .24 and lo-.04 <= a["end"] <= b["start"]
+                   and hi <= b["start"] <= right["start"]+.55]
+    if len(cloud_pairs) != 1:
+        return False
+    a, b = cloud_pairs[0]
+    for reading in (zip_words, ctc_words):
+        sequence = [tokens(w) for w, _ in reading]
+        expected = [[w] for w in anchor + following]
+        if sum(sequence[i:i+len(expected)] == expected and abs(t-a["start"]) <= .22
+               and abs(reading[i+len(anchor)][1]-b["start"]) <= .36
+               and reading[i+len(anchor)][1] >= hi
+               for i, (_, t) in enumerate(reading)) != 1:
+            return False
+    return True
+
+
+def check_cached_tail(source, folder, fingerprint, clip, original, issue, evidence):
+    from . import source_alignment as ctc
+
+    lo, hi = issue["source_start"], issue["source_end"]
+    start, end = max(clip["start"], lo-4.), min(clip["end"], hi+4.)
+    proof = [editor.FISH_ASR_MODEL, fingerprint, "en", start, end, media.ASR_AUDIO_FILTER]
+    cache = folder / f"fish-asr-{editor.stable_id(proof)}.json"
+    cloud = editor.read_json(cache) or {}
+    if (cloud.get("provenance") != proof or not cloud.get("segments") or not zipformer_model()
+            or not ctc.assets() or issue.get("alternatives") or original.review.get("language") != "en"):
+        return False
+    path, provenance = audio_variant(source, folder, fingerprint, start, end, MIX)
+    z, name = recognize_zipformer(path, provenance, zipformer_model())
+    logits, vocab, _, model = ctc.recognize(path, provenance, ctc.assets())
+    if logits is None:
+        return False
+    words = [dict(w, start=w["start"]+clip["start"]-start, end=w["end"]+clip["start"]-start)
+             for row in original for w in row.get("words", [])]
+    decoded = ctc.greedy_onsets(logits, vocab)
+    evidence.update(context_bounds=[start,end], cloud_cache=cache.name, zipformer_cache=name,
+                    ctc=model, decoded_window_words=decoded, artifact_identity=editor.stable_id([proof, name, model]))
+    return anchored_tail(words, cloud["segments"], [(w["word"].casefold(), w["start"]) for w in z["words"]],
+                         decoded, lo-start, hi-start)

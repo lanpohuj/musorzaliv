@@ -178,6 +178,7 @@ final class TwitchShorts: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         child.currentDirectoryURL = workspace
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        environment["STUDIO_MODEL_BUNDLE"] = Bundle.main.resourceURL?.appendingPathComponent("models").path
         child.environment = environment
         child.standardOutput = log
         child.standardError = log

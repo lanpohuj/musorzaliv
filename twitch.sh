@@ -27,4 +27,7 @@ if [ ! -f .venv-twitch/.installed ] || [ requirements-twitch.txt -nt .venv-twitc
     touch .venv-twitch/.installed
 fi
 
+if [ -n "${STUDIO_MODEL_BUNDLE:-}" ]; then
+    .venv-twitch/bin/python -m pipeline.model_store restore || echo "Часть моделей восстановления недоступна." >&2
+fi
 exec .venv-twitch/bin/python -m pipeline.twitch_web "$@"

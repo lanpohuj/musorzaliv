@@ -412,19 +412,42 @@ def fetch_youtube(url: str, folder: Path, *, quality=YOUTUBE_QUALITY_DEFAULT, pr
     if not url:
         raise SourceError("youtube_url", "url", "Нужна ссылка на конкретное видео YouTube.",
                           "Скопируйте ссылку «Поделиться».", retryable=False)
+    from .speech_integrity import source_hash, write_json
+
     source = folder / "source.mp4"
+    marker = folder / "youtube-source.json"
+    video_id = url.rsplit("=", 1)[1]
     if source.is_file():
+        try:
+            if marker.exists():
+                binding = json.loads(marker.read_text())
+                reusable = (isinstance(binding, dict) and binding.get("video_id") == video_id
+                            and binding.get("sha256") == source_hash(source))
+            else:
+                # A legacy job can bind the existing file from its own previously saved source.
+                job = json.loads((folder / "job.json").read_text())
+                reusable = (isinstance(job, dict) and job.get("youtube_url") == url
+                            and job.get("source") == source.name and bool(job.get("source_info")))
+        except (ValueError, OSError):
+            reusable = False
+    else:
+        reusable = False
+    if reusable:
         try:
             if progress:
                 progress({"stage": "probe", "message": "Проверяем сохранённый исходник…"})
             _validate_source_mp4(source)
+            if not marker.exists():
+                write_json(marker, dict(video_id=video_id, sha256=source_hash(source), origin="legacy_job"))
             return source
         except SourceError:
             pass
     stage = folder / (".youtube-" + url.rsplit("=", 1)[1])
     try:
         stage.mkdir(exist_ok=True, mode=0o700)
-        return _fetch_youtube_file(url, source, stage, quality, progress)
+        file = _fetch_youtube_file(url, source, stage, quality, progress)
+        write_json(marker, dict(video_id=video_id, sha256=source_hash(file), origin="download"))
+        return file
     except OSError as error:
         if error.errno in {errno.ENOSPC, errno.EDQUOT}:
             raise _youtube_failure("no space left on device", None) from None
@@ -460,7 +483,7 @@ def _fetch_youtube_file(url: str, source: Path, stage: Path, quality: str | None
         raise
     if source.exists():
         # Keep the previous bytes available for diagnosis even if this retry repaired them.
-        source.replace(stage / f"replaced-{uuid4().hex[:12]}.mp4")
+        (stage / f"replaced-{uuid4().hex[:12]}.mp4").hardlink_to(source)
     staged.replace(source)
     return source
 
@@ -946,6 +969,17 @@ def voice_track(parts: list[dict], total: float, target: Path) -> None:
         output.writeframes(timeline)
 
 
+def dialogue_bed(intervals, duration):
+    """Extend gain envelopes only. Preserve all original ASR, caption and voice times."""
+    merged = []
+    for start, end in sorted(intervals):
+        if merged and start - merged[-1][1] <= 1.15:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start,end))
+    return [(max(0., start-.2), min(duration, end+.65)) for start,end in merged]
+
+
 def build_ducking_volume_expr(intervals: list[tuple[float, float]], base_vol: float = 0.78,
                               duck_vol: float = 0.16, fade: float = 0.10) -> str:
     """Build an FFmpeg volume expression that smoothly ducks audio during active intervals."""
@@ -967,8 +1001,11 @@ def build_ducking_volume_expr(intervals: list[tuple[float, float]], base_vol: fl
     def interval_expr(s, e):
         s_fade = max(0.0, s - fade)
         e_fade = e + fade
-        ramp_down = f"({base_vol:.2f}-{diff:.2f}*(t-{s_fade:.3f})/{fade:.3f})"
         ramp_up = f"({duck_vol:.2f}+{diff:.2f}*(t-{e:.3f})/{fade:.3f})"
+        if s <= 0:
+            return (f"if(lte(t,{e:.3f}),{duck_vol:.2f},"
+                    f"if(lt(t,{e_fade:.3f}),{ramp_up},{baseline}))")
+        ramp_down = f"({base_vol:.2f}-{diff:.2f}*(t-{s_fade:.3f})/{s-s_fade:.6f})"
         return (
             f"if(between(t,{s_fade:.3f},{s:.3f}),{ramp_down},"
             f"if(between(t,{s:.3f},{e:.3f}),{duck_vol:.2f},"
@@ -1114,6 +1151,31 @@ def _layout(graph: list[str], clip: dict, total: int, width: int, height: int,
     return positions, title_positions
 
 
+def bridge_frames(runs, total):
+    """Half-open clip-relative ranges. Reject edges, long blanks and crowded transitions."""
+    spans = []
+    for index, (start, end) in enumerate(runs):
+        before = runs[index-1][1] if index else 0.
+        after = runs[index+1][0] if index+1 < len(runs) else total/FPS
+        if .5 <= end-start <= 1.25 and start-before >= .5 and after-end >= .5:
+            spans.append([round(start*FPS), round(end*FPS)])
+    return spans
+
+
+def bridge_graph(graph, label, spans):
+    for i, (lo, hi) in enumerate(spans):
+        count = hi-lo
+        graph.append(f"[{label}]split=3[main{i}][left{i}][right{i}]")
+        for side, point in (("left", lo-10), ("right", hi+10)):
+            graph.append(f"[{side}{i}]trim=start_frame={point}:end_frame={point+1},setpts=PTS-STARTPTS,"
+                         f"tpad=stop_mode=clone:stop={count-1}[{side}hold{i}]")
+        graph.append(f"[lefthold{i}][righthold{i}]blend=all_expr='A*(1-N/{count})+B*N/{count}',"
+                     f"setpts=PTS+{lo}/{FPS}/TB[bridge{i}]")
+        graph.append(f"[main{i}][bridge{i}]overlay=eof_action=pass:repeatlast=0[filled{i}]")
+        label = f"filled{i}"
+    return label
+
+
 def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target: Path,
            *, voice: Path | None = None, cues: list[dict] | None = None, ad: Path | None = None,
            ad_info: Media | None = None, preview: bool = False, title="", title_settings=None, preserve_frame=False,
@@ -1186,7 +1248,9 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         graph.append(f"[{input_label}]ass=captions.ass:fontsdir=caption-fonts[out]")
         return "out"
 
-    if frame_at is not None and split is None:
+    bridges = (clip.get("visual_bridges", []) if clip.get("visual_bounds") ==
+               [clip["start"], clip["end"]] else [])
+    if frame_at is not None and split is None and not bridges:
         point = min(total-1, max(0, frames(frame_at)))
         source_point = max(point, lead_hold)
         camera = next(box for lo, hi, box in camera_layout(clip, total) if lo <= source_point < hi)
@@ -1203,12 +1267,32 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
     span = total * SAMPLES_PER_FRAME
     if not audio_copy:
         source_audio = "[0:a]asetpts=PTS-STARTPTS," if source_has_audio else "anullsrc=r=48000:cl=stereo,"
+        stem = None
+        if voice and source_has_audio and (dialogue or {}).get("mix_policy") == "protected_dialogue_v2":
+            from .source_acoustics import background_stem
+            try:
+                stem = background_stem(source, work, clip["start"], clip["end"])
+            except (EditError, OSError, RuntimeError, ValueError, ImportError) as error:
+                dialogue["separation_error"] = type(error).__name__
+            if stem:
+                inputs.extend(["-i", str(stem[0])])
+                source_audio = f"[{3 if ad else 2}:a]asetpts=PTS-STARTPTS,"
+                dialogue["background_stem"] = stem[1]
+            else:
+                dialogue.pop("background_stem", None)
         graph.append(f"{source_audio}{sound},apad,atrim=end_sample={span}[original]")
         if voice:
             turns = clip.get("turns") or []
             turn_intervals = (dialogue["source_speech"] if dialogue is not None else
                               [(t["start"], t["end"]) for t in turns if t.get("russian")])
-            duck_expr = build_ducking_volume_expr(turn_intervals, base_vol=0.78, duck_vol=0.16, fade=0.10)
+            if stem:
+                duck_expr = build_ducking_volume_expr(dialogue_bed(turn_intervals, seconds),
+                                                      base_vol=.65, duck_vol=.12, fade=.15)
+            elif (dialogue or {}).get("mix_policy") in {"protected_dialogue_v1","protected_dialogue_v2"}:
+                duck_expr = build_ducking_volume_expr(dialogue_bed(turn_intervals, seconds),
+                                                      base_vol=.78, duck_vol=.04, fade=.15)
+            else:
+                duck_expr = build_ducking_volume_expr(turn_intervals, base_vol=.78, duck_vol=.16, fade=.10)
             tails = (dialogue or {}).get("verified_source_tails", [])
             if tails:
                 tail_expr = build_ducking_volume_expr([(r["start"], r["end"]) for r in tails],
@@ -1223,8 +1307,10 @@ def render(source: Path, clip: dict, source_has_audio: bool, work: Path, target:
         else:
             graph.append("[original]anull[mix]")
     v, a = "base", "mix"
+    if bridges:
+        v = bridge_graph(graph, v, bridges)
     if lead_hold:
-        graph.append(f"[base]trim=start_frame={lead_hold},setpts=PTS-STARTPTS,"
+        graph.append(f"[{v}]trim=start_frame={lead_hold},setpts=PTS-STARTPTS,"
                      f"tpad=start={lead_hold}:start_mode=clone[lead]")
         v = "lead"
     if split is not None:

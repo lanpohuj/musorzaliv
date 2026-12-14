@@ -11,7 +11,7 @@ from .twitch_media import EditError
 
 # Source anchors must occur in the English turn or its verified adjacent context.
 # Each rule covers one entity rather than allowing arbitrary phonetic substitutions.
-ENTITY_READING_VERSION = "ru-entity-readings-v3"
+ENTITY_READING_VERSION = "ru-entity-readings-v4"
 ENTITY_READINGS = (
     (r"\bfelipe\b", r"\b(?:фелипе|фелипом|филиппе|филиппи|филиппом|феллиппом)\b", "фелипе"),
     (r"\bpower play\b", r"\b(?:пауэр[ -]?пле[йя]|power\s*play)\b", "пауэрплей"),
@@ -30,7 +30,15 @@ ENTITY_READINGS = (
 )
 
 
+INITIALS = str.maketrans("BDFGKLMNPRSTVZ", "БДФГКЛМНПРСТВЗ")
+
+
 def contextual_reading(expected, observed, source):
+    # Require an uppercase consonant initialism in both source and display.
+    # No fuzzy matching, changed order or transcribed ordinary lowercase words.
+    for name in re.findall(r"\b[BDFGKLMNPRSTVZ]{3,6}\b", expected):
+        if re.search(rf"\b{name}\b", source):
+            observed = re.sub(rf"\b{name.translate(INITIALS)}\b", name, observed)
     if re.search(r"\ball RydeMe journeys, 20% off garage purchases and 10% off liveries\b", source, re.I):
         observed = re.sub(r"\bрайт мискидка\b", "райт ми скидка", observed, flags=re.I)
     if re.search(r"\bmaking gains\b.*\blucia steroids\b", source, re.I) and re.search(
@@ -317,11 +325,16 @@ def semantic_delivery_parts(text):
 
 
 def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=False, recheck=None, allow_new_repair=True,
-                 fallback_models=(), provider_recheck=None, allow_paid_fallback=True):
+                 fallback_models=(), provider_recheck=None, allow_paid_fallback=True, audited_repair=None):
     """Try the original and saved alternate before one distinct repair input."""
     from .dub_timing import TIMING_REVIEW
     from .twitch_editor import DubVerificationError
 
+    if audited_repair and checkpoint.get("audited_text"):
+        try:
+            return synthesize(dict(turn, russian=checkpoint["audited_text"]), cache_only=True)
+        except (CachedTakeUnavailable, DubVerificationError):
+            pass
     try:
         return synthesize(turn, cache_only=True) if cache_only else synthesize(turn)
     except DubVerificationError as original:
@@ -382,6 +395,13 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
                             return synthesize(turn, tts_model=model)
                         except DubVerificationError as revised:
                             failure = revised
+        if audited_repair and not cache_only and allow_new_repair:
+            if "audited_text" not in checkpoint:
+                candidate = audited_repair(failure)
+                checkpoint["audited_text"] = candidate if isinstance(candidate, str) else None
+                persist(error=failure, action="audit_delivery")
+            if checkpoint["audited_text"]:
+                return synthesize(dict(turn, russian=checkpoint["audited_text"]))
         raise failure
 
 

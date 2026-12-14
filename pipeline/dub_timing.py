@@ -265,6 +265,23 @@ def acoustic_entity_take(turn):
     return bool(evidence.get("verified") and evidence.get("entity_sound_variant"))
 
 
+def receipt_fits(receipt, meta, earliest, latest):
+    turn = meta.get("turn") or {}
+    return (receipt.get("status") == "verified" and bool(receipt.get("sha256"))
+            and receipt["sha256"] == meta.get("wav_sha256")
+            and earliest-.0005 <= turn.get("start", -1.) < turn.get("end", -1.) <= latest+.0005)
+
+
+def clear_lead(turn, previous_end, pending, clip_start, ad_at):
+    """Clip seconds available before the turn, after verified audio and protected source spans."""
+    start = turn["start"]
+    boundary = max([previous_end, *(r["source_end"]-clip_start for r in pending
+                                    if r["source_start"] < clip_start+start)])
+    if ad_at is not None and ad_at <= start:
+        boundary = max(boundary, ad_at)
+    return max(0., min(.36, start-boundary-.025))
+
+
 def partial_dub_end(turn, blocks, pending, clip_start, clip_end, *, ad_at=None):
     """Find the next boundary before which an independent take may end."""
     end = turn["end"]
@@ -278,15 +295,8 @@ def partial_dub_end(turn, blocks, pending, clip_start, clip_end, *, ad_at=None):
 
 
 def final_speech_windows(timeline):
-    """Sample complete approved Russian turns on the MP4 clock."""
+    """Check every approved Russian turn on the MP4 clock."""
     turns = [turn for turn in timeline if turn.get("heard_words")]
-    if not turns:
-        return []
-    middle = (turns[0]["output_slot_start"] + turns[-1]["output_audio_end"])/2
-    nearest = min(range(len(turns)), key=lambda i: abs(
-        (turns[i]["output_slot_start"] + turns[i]["output_audio_end"])/2-middle))
-    selected = {0, nearest, len(turns)-1}
-    selected.update(i for i, turn in enumerate(turns) if acoustic_entity_take(turn))
     return [dict(start=t["output_slot_start"], end=t["output_audio_end"],
                  expected=(t.get("phonetic_repair") or {}).get("tts_text") or t["russian"],
                  source=t.get("verified_english") or t.get("english", ""),
@@ -294,12 +304,18 @@ def final_speech_windows(timeline):
                      "audible_forms": t["phonetic_repair"].get("audible_forms", []),
                      "entity_forms": t["phonetic_repair"].get("entity_forms", [])}
                     if t.get("phonetic_repair") else {}))
-            for i in sorted(selected) for t in (turns[i],)]
+            for t in turns]
 
 
 def final_mix_verdict(expected, primary, alternate, measurements, *, equivalent=False):
     from .dub_recovery import critical_tokens
 
+    # Unstressed ни/не are homophones in a concessive clause. Require a
+    # complete token match, including the particle at its original position.
+    from .speech_integrity import tokens
+    normalized = re.sub(r"\b(как бы(?: \w+){0,2}) ни\b", r"\1 не", expected, flags=re.I)
+    if normalized != expected and all(tokens(text) == tokens(normalized) for text in (primary, alternate)):
+        return "equivalent"
     facts = critical_tokens(expected)
     readings = [critical_tokens(text) for text in (primary, alternate) if text]
     if len(readings) == 2 and readings[0] == readings[1] and readings[0] != facts:
@@ -383,5 +399,36 @@ def inspect_final_speech(mp4, work, timeline, duration, recognizer, *, measureme
                 raise media.EditError(f"Разборчивость и содержание финального микса требуют проверки на {lo:.2f} с.")
             evidence.append(dict(**sample, heard=heard, vad_spans=[[round(lo+a, 3), round(lo+b, 3)] for a,b in activity],
                                  alternate_heard=alternate_heard, status=verdict, **checks))
-    return {"version": 4, "time_reference": "output_s", "samples": evidence,
+    return {"version": 5, "time_reference": "output_s", "samples": evidence,
             "asr": recognizer.provenance("ru", False) if evidence else None}
+
+
+def fit_take(render, line, lead, **options):
+    """Try the same PCM in verified free space before asking for a shorter line."""
+    from .twitch_editor import DubVerificationError
+    from .dub_recovery import CachedTakeUnavailable
+
+    try:
+        return render(line, **options)
+    except DubVerificationError as error:
+        if not lead or error.timing_status != TIMING_REVIEW:
+            raise
+        shifted = dict(line, start=round(line["start"]-lead, 6))
+        try:
+            return render(shifted, **dict(options, cache_only=True))
+        except CachedTakeUnavailable:
+            raise error
+
+
+def restore_wording(turn, block, receipt):
+    """Prefer the full, previously approved translation when a timed take exists."""
+    text = receipt.get("delivered_text")
+    if not (text and receipt.get("status") == "verified" and receipt.get("block_id") == block["id"]
+            and turn.get("translation_id") == block["id"] and block.get("compact_dub_repaired")
+            and not block.get("manual_text") and block.get("coverage_status") == "equivalent"
+            and block.get("translated_text") == text == block.get("previous_adaptation")
+            and turn.get("russian") == block.get("adapted_text") and text != turn["russian"]):
+        return False
+    block.update(adapted_text=text, compact_dub_repaired=False, saved_compact_text=turn["russian"])
+    turn.update(russian=text)
+    return True

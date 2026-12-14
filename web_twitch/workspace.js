@@ -78,10 +78,15 @@ function studioSelect(item) {
   });
 }
 
+const mixedPreview = $("mixed-preview");
+mixedPreview.checked = localStorage.getItem("studio-mixed-preview") === "yes";
+mixedPreview.addEventListener("change", () =>
+  localStorage.setItem("studio-mixed-preview", mixedPreview.checked ? "yes" : "no"));
+
 function studioAssemble(ids) {
   const mode = $("overlay-mode").value;
   return studioRefresh(async () => {
-    const request = {prepare_clip_ids:ids};
+    const request = {prepare_clip_ids:ids, allow_mixed_preview:mixedPreview.checked};
     if (mode !== state.job.overlay_mode) request.overlay_mode = mode;
     errorMessage();
     $("progress-text").textContent = "Запускаем подготовку " + ids.length + " клипов";

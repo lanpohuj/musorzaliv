@@ -35,6 +35,7 @@ PLIST
 "$root/.venv-twitch/bin/python" "$root/macos/make_icon.py" "$work/TwitchShorts.iconset"
 /usr/bin/iconutil -c icns "$work/TwitchShorts.iconset" -o "$app/Contents/Resources/TwitchShorts.icns"
 /usr/bin/plutil -lint "$plist"
+(cd "$root" && .venv-twitch/bin/python -m pipeline.model_store package "$app/Contents/Resources/models")
 /usr/bin/codesign --force --sign - "$app"
 
 if [ -e "$target" ]; then

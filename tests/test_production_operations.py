@@ -182,7 +182,8 @@ class ProductionOperationsTests(unittest.TestCase):
         due = production_operations.next_due(rows, 100)
         self.assertEqual(due["stage"], "render")
         self.assertEqual(due["status"], "queued")
-        state.update(production_operations=rows, recovery_operation=due["operation_id"])
+        state.update(production_operations=rows, recovery_operation=due["operation_id"],
+                     executed_recovery={due["operation_id"]: due["next_action"]})
         exhausted = production_operations.reconcile(state, [issue], set(), now=101)
         self.assertIsNone(production_operations.next_due(exhausted, 101))
         self.assertTrue(next(iter(exhausted.values()))["terminal_reason"])

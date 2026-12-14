@@ -273,6 +273,11 @@ def same_unsubtitled_speech(expected, actual):
         return result
 
     intended, heard = normalized(expected), normalized(actual)
+    # ASR may join a written compound. No free merging across ordinary word boundaries.
+    if len(heard) < len(intended):
+        joined = re.sub(r"\b([а-яё]{3,})[-‐‑]([а-яё]{3,})\b", r"\1\2", expected, flags=re.I)
+        if joined != expected and normalized(joined) == heard:
+            return True
     if len(heard) == len(intended)+1 and len(intended) >= 3:
         boundaries = [0, *(len(normalized(expected[:match.end()])) for match in re.finditer(r"[.!?]+\s+", expected))]
         for index in boundaries:

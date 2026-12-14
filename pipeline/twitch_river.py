@@ -80,7 +80,7 @@ def generation_slot(timeout, checkpoint, rate_file=None):
                 return
         remaining = deadline - monotonic()
         if remaining <= 0:
-            raise httpx.PoolTimeout("River generation concurrency limit")
+            raise RiverUnavailable(None, retry_at=time()+15)
         sleep(min(.15, remaining))
 
 
@@ -464,7 +464,9 @@ class RiverEditor(EditingModel):
         def request():
             rate_key = getattr(self, "rate_key", None)
             rate_file = RIVER_DATA / f"river-rate-{rate_key}.json" if rate_key else None
-            with generation_slot(timeout.pool, self.analysis_checkpoint, rate_file) as rate:
+            # The other worker may still be reading a full video response. No POST yet.
+            queue_wait = max(timeout.pool, timeout.connect + timeout.write + max(RIVER_TIMEOUT_SECONDS.values()))
+            with generation_slot(queue_wait, self.analysis_checkpoint, rate_file) as rate:
                 primary = model_name()
                 requested = payload["model"]
                 if requested != primary and (routing is None or requested not in RIVER_RATES):

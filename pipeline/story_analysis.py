@@ -261,3 +261,30 @@ def library_from_trace(path, clips):
     rows, _ = unique_candidates(rows)
     recommended = [clip for clip in clips if clip.get("candidate_id")]
     return candidate_library(rows, completed, recommended, {}, verdicts)
+
+
+class StoryRating(BaseModel):
+    complete: bool
+    opening: str
+    payoff: str
+    interest: int = Field(ge=0, le=100)
+    reason: str
+
+
+def rating_score(rating, transcript):
+    """A second opinion may only rank an already verified, continuous story."""
+    from .speech_integrity import tokens
+
+    text = " " + " ".join(tokens(transcript)) + " "
+    first, last = tokens(rating.opening), tokens(rating.payoff)
+    if not rating.complete or not rating.reason.strip() or min(len(first), len(last)) < 3:
+        return None
+    prefix = " " + " ".join(first) + " "
+    start = text.find(prefix)
+    if start < 0 or text.find(" " + " ".join(last) + " ", start+len(prefix)-1) < 0:
+        return None
+    return rating.interest
+
+
+def substantive_proposals(seeds):
+    return [seed for seed in seeds if seed["kind"] != "filler" or seed.get("score", 0) >= 55]

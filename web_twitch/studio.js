@@ -306,7 +306,8 @@ function apply(job, keepDraft = false, fromPoll = false) {
     const selected = job.clips.filter(clip => clip.selected);
     if (selected.length) {
       const ready = selected.filter(clip => clip.appearance_current).length;
-      note.textContent = [`Готово ${ready} из ${selected.length}.`, note.textContent].filter(Boolean).join(" ");
+      const count = `Готово ${ready} из ${selected.length}.`;
+      if (!note.textContent.startsWith(count)) note.textContent = [count, note.textContent].filter(Boolean).join(" ");
     }
   }
   note.hidden = !note.textContent || Boolean((job.clips?.length || job.story_map?.parts?.length)
@@ -358,7 +359,7 @@ function renderExports(job) {
   state.exportsSignature = signature;
   $("preliminary").hidden = !drafts.length;
   $("preliminary-files").replaceChildren(...drafts.map(row => {
-    const details = element("details", {}, [element("summary", {textContent: row.title + " · оригинальный звук"})]);
+    const details = element("details", {}, [element("summary", {textContent: row.title + (row.audio === "mixed" ? " · частичный дубляж с оригиналом" : " · оригинальный звук")})]);
     details.addEventListener("toggle", () => {
       if (details.open) details.append(element("video", {controls: true, preload: "metadata",
         className: "portrait", src: "/api" + route("/preliminary/" + encodeURIComponent(row.file))}));

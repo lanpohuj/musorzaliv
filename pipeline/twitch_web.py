@@ -143,6 +143,7 @@ class Action(BaseModel):
     retry_failed: bool = False
     defer_export: bool = False
     local_recovery_only: bool = False
+    allow_mixed_preview: bool = False
     restyle_clip_ids: list[str] | None = Field(None, min_length=1, max_length=512)
 
 
@@ -361,6 +362,10 @@ def fish_price():
 
 
 def create_app(jobs: Jobs | None = None) -> FastAPI:
+    backend_hash = sha256()
+    for module in sorted((ROOT / "pipeline").glob("*.py")):
+        backend_hash.update(module.name.encode() + b"\0" + sha256(module.read_bytes()).digest())
+    backend_sha256 = backend_hash.hexdigest()
     from .twitch_live import LiveSessions, channel_name
     manager = jobs or Jobs(isolate_analysis=True)
     profile = pref.Preferences(pref.profile_path(manager.root))
@@ -533,6 +538,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             busy = bool(live.sessions) or bool(manager.uploading) or any(job["status"] in BUSY.values() for job in manager.all())
         return JSONResponse({
             "workspace": sha256(os.fsencode(ROOT.resolve())).hexdigest(),
+            "backend_sha256": backend_sha256,
             "busy": busy,
         }, headers={"Cache-Control": "no-store"})
 
@@ -1163,6 +1169,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
                     batch_editorial_titles=not state.get("manual_mode") or state.get("dubbing",True),
                     translation_focus=None, preview_focus=None,
+                    allow_mixed_preview=options.allow_mixed_preview,
                     reuse_translations_only=options.local_recovery_only, recovery_cache_only=options.local_recovery_only,
                     river_deferred=None, river_deferred_until=None,
                     voices=(state.get("voices") or manager.reusable_voices(state)) if state.get("dubbing") else state.get("voices"),

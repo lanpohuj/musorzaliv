@@ -112,3 +112,23 @@ def supports(logits, vocab, hypothesis, onset, window_start):
         return []
     greedy = "".join(unit for a, b, unit in units if a < last and b > first and unit != "|")
     return words if greedy.casefold() == "".join(tokens(hypothesis)) else []
+
+
+def greedy_onsets(logits, vocab):
+    """Window-relative word onsets, with no forced hypothesis or language model."""
+    ids = {i: label for label, i in vocab.items()}
+    offset, words, chars = 0, [], []
+    for label, frames in groupby(logits.argmax(axis=1)):
+        unit = ids[label]
+        if unit == "|":
+            if chars:
+                words.append(("".join(chars).casefold(), onset))
+                chars = []
+        elif len(unit) == 1:
+            if not chars:
+                onset = offset*STEP + FRAME_CENTER
+            chars.append(unit)
+        offset += sum(1 for _ in frames)
+    if chars:
+        words.append(("".join(chars).casefold(), onset))
+    return words
