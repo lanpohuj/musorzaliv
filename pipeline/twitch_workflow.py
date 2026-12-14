@@ -1126,6 +1126,23 @@ class Job:
                 except (media.EditError, OSError, RuntimeError) as error:
                     LOG.warning("Music boundary check unavailable for %s (%s)",clip["id"],type(error).__name__)
             repaired = asr_review.adjudicate(repaired, start, records, folder=folder, fingerprint=fingerprint)
+            if (repaired.review["intervals"] and repaired.review.get("language") == "en"
+                    and state.get("studio_finalize") and state.get("dubbing")):
+                from . import cloud_windows, cloud_consensus, fish_source_review
+                from .automation import active_budget
+
+                # Include resumed gap_second_read events and local strategy results.
+                # Only the normal batch pass may pay. Local retries reuse the same evidence.
+                local = bool(operation or state.get("reuse_translations_only") or state.get("recovery_cache_only")
+                             or not os.environ.get("FISH_API_KEY"))
+                previous = repaired
+                repaired = cloud_windows.review(
+                    repaired, clip, self.source, folder, fingerprint, records,
+                    dispatch=fish_source_review.transcribe, recover=cloud_consensus.recover,
+                    budget=active_budget.get(), cache_only=local,
+                    stopped=lambda: self.pause_marker.exists() or self.shutdown_marker.exists())
+                if previous is not repaired:
+                    repaired = asr_review.adjudicate(repaired, start, records, folder=folder, fingerprint=fingerprint)
             if operation and repaired is not transcript:
                 recovery["changed"] = True
                 clip["_source_recovery_changed"] |= repaired.review["intervals"] != transcript.review["intervals"]
@@ -1348,7 +1365,9 @@ class Job:
     def _corroborate_cloud_speech(self, clip, transcript, fingerprint, language, windows, *, source_captions=()):
         from .automation import BudgetExceeded, FishUnavailable, active_budget
 
-        if active_budget.get() is None or self.read().get("reuse_translations_only"):
+        state = self.read()
+        grouped = language == "en" and state.get("studio_finalize") and state.get("dubbing")
+        if active_budget.get() is None or state.get("reuse_translations_only"):
             return transcript
         folder = self.folder / clip["id"]
         fish = editor.FishVoices()
@@ -1358,6 +1377,10 @@ class Job:
                 start, end = evidence["context_bounds"]
                 provenance = [editor.FISH_ASR_MODEL, fingerprint, language, start, end, media.ASR_AUDIO_FILTER]
                 path = folder / f"fish-asr-{editor.stable_id(provenance)}.json"
+                # Paid English fallback runs after all local and second-pass
+                # events have been collected. Reuse exact legacy caches here.
+                if grouped and not path.exists():
+                    continue
                 try:
                     response = fish.transcribe_window(self.source, start, end, language, path, provenance)
                 except (BudgetExceeded, FishUnavailable) as error:
