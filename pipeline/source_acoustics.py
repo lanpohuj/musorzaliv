@@ -667,3 +667,105 @@ def check_cached_tail(source, folder, fingerprint, clip, original, issue, eviden
                     ctc=model, decoded_window_words=decoded, artifact_identity=editor.stable_id([proof, name, model]))
     return anchored_tail(words, cloud["segments"], [(w["word"].casefold(), w["start"]) for w in z["words"]],
                          decoded, lo-start, hi-start)
+
+
+def music_boundary(*, left, right, onset, following, lo, hi, zip_words, ctc, mix, vocals, before, music, cloud):
+    """Require the same lexical transition in a separate decoder and a measured vocal drop."""
+    if music < .5 or vocals > min(mix-12, before-15) or not cloud or not ctc or not zip_words:
+        return False
+    sequence = tokens(re.sub(r"<[^>]*>|\[[^\]]*\]", " ", cloud))
+    anchor = tokens(left)
+    after = tokens(right) if right else []
+    if len(anchor) != 1 or len(anchor[0]) < 4 or right and len(after) != 1:
+        return False
+    if after:
+        if not any(sequence[i:i+2] == anchor+after for i in range(len(sequence)-1)):
+            return False
+    elif sequence[-1:] != anchor:
+        return False
+    for reading in (ctc,zip_words):
+        if any(lo <= t < hi for _,t in reading):
+            return False
+    prior = [(w,t) for w,t in zip_words if t < lo]
+    later = [(w,t) for w,t in zip_words if t >= hi]
+    if not prior or tokens(prior[-1][0]) != anchor or abs(prior[-1][1]-onset) > .25:
+        return False
+    if not any(abs(t-prior[-1][1]) < .16 for w,t in ctc):
+        return False
+    if right:
+        return bool(later and tokens(later[0][0]) == after and abs(later[0][1]-following) < .25
+                    and any(abs(t-later[0][1]) < .18 for _,t in ctc))
+    return not later and not any(t >= hi for _,t in ctc)
+
+
+def adjudicate_music(source, folder, fingerprint, clip, original):
+    """Check musical transitions against existing contextual Fish reads, without new requests."""
+    from . import source_alignment as ctc, speech_obligation as obligations
+    pending = original.review.get("intervals", [])
+    if (not pending or original.review.get("language") != "en" or not zipformer_model()
+            or not ctc.assets() or not separation_models() or not any(folder.glob("fish-asr-*.json"))):
+        return original
+    streams = audio_streams(source, fingerprint)
+    if len(streams) != 1 or streams[0]["channels"] != 2:
+        return original
+    known = obligations.words(original, clip["start"])
+    result = original
+    for issue in pending:
+        lo, hi = obligations.bounds(issue)
+        if issue["reason"] != "vad_without_asr" or obligations.hypotheses(issue):
+            continue
+        start,end = max(clip["start"],lo-4.),min(clip["end"],hi+4.)
+        key = [editor.FISH_ASR_MODEL, fingerprint, "en", start, end, media.ASR_AUDIO_FILTER]
+        cache = folder / f"fish-asr-{editor.stable_id(key)}.json"
+        cloud = editor.read_json(cache) or {}
+        if cloud.get("provenance") != key or not cloud.get("segments"):
+            continue
+        left = next((w for w in reversed(known) if w["end"] == lo),None)
+        right = next((w for w in known if w["start"] >= hi),None)
+        if not left or lo-start < .4 or (right and right["start"] >= end) or (not right and end-hi < 1.):
+            continue
+        boundary = right["start"] if right else hi
+        if any(lo < w["end"] and w["start"] < boundary for w in known):
+            continue
+        adjacent = [r for r in result.review["intervals"] if r is not issue
+                    and r["source_start"] < boundary and r["source_end"] > lo]
+        # Only a standalone interjection proposed without any VAD is eligible.
+        if any(not right or r.get("origin") != "gap_second_read" or r["source_end"] > right["end"]
+               or not obligations.hypotheses(r)
+               or any(len(tokens(x)) != 1 or any(obligations.facts(x).values())
+                      for x in obligations.hypotheses(r))
+               for r in adjacent):
+            continue
+        if adjacent:
+            reads = [editor.read_json(folder / t["cache_name"]) for t in original.review.get("automatic_retries",[])
+                     if t.get("method")=="gap_second_read" and abs(t["bounds"][0]-lo)<.001
+                     and boundary <= t["bounds"][1] <= right["end"]
+                     and re.fullmatch(r"asr-review-[a-f0-9]{20}.json",t.get("cache_name",""))]
+            if not reads or any(not r or r["rows"] or r["review"].get("vad_spans") for r in reads):
+                continue
+        wav, proof = audio_variant(source,folder,fingerprint,start,end,MIX)
+        tags = audio_event_evidence(wav,proof,lo,boundary).get("tags",{}).get("target",[])
+        music = max((t["score"] for t in tags if t["label"] == "Music"),default=0.)
+        if music < .5 or any(re.search(r"speech|conversation|singing|shout",t["label"],re.I) for t in tags):
+            continue
+        vocals, stem = audio_variant(source,folder,fingerprint,start,end,VARIANTS["separate_vocals_and_effects"][0])
+        z, name = recognize_zipformer(wav,proof,zipformer_model())
+        logits,vocab,_,model = ctc.recognize(wav,proof,ctc.assets())
+        if logits is None:
+            continue
+        def level(path,a,b):
+            return pcm_evidence(path,a-start,b-start)["rms_dbfs"]
+        facts = dict(left=left["word"],right=right["word"] if right else None,onset=left["start"]-start,
+                     following=boundary-start if right else None,lo=lo-start,hi=boundary-start,
+                     zip_words=[(w["word"],w["start"]) for w in z["words"]],ctc=ctc.greedy_onsets(logits,vocab),
+                     mix=level(wav,lo,boundary),vocals=level(vocals,lo,boundary),before=level(vocals,lo-.4,lo),
+                     music=music,cloud=cloud.get("text"))
+        if not music_boundary(**facts):
+            continue
+        for part in [issue,*adjacent]:
+            result,_ = _nonessential(result,part,"corroborated_nonlexical_event")
+            result.review["acoustic_events"][-1].update(method="music_boundary_v1",window=proof,
+                stem=stem,zipformer=name,ctc_model=model,cloud_cache=cache.name,
+                measurements=facts,measurement_time_reference="window_relative_s")
+        result.cache_name = original.cache_name
+    return result

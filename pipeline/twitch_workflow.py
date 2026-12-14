@@ -1119,6 +1119,12 @@ class Job:
                     dict(strategy=operation["next_action"], result=recovery["result"],
                          executed=recovery["result"] not in {"waiting_resource", "waiting_provider", "not_applicable"},
                          evidence=recovery["evidence"])])
+            if state.get("studio_finalize") and not operation:
+                from .source_acoustics import adjudicate_music
+                try:
+                    repaired = adjudicate_music(self.source, folder, fingerprint, clip, repaired)
+                except (media.EditError, OSError, RuntimeError) as error:
+                    LOG.warning("Music boundary check unavailable for %s (%s)",clip["id"],type(error).__name__)
             repaired = asr_review.adjudicate(repaired, start, records, folder=folder, fingerprint=fingerprint)
             if operation and repaired is not transcript:
                 recovery["changed"] = True
