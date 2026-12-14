@@ -1093,6 +1093,11 @@ class Job:
                 lo, hi = start + left["end"], start + right["start"]
                 if not 1.45 <= hi-lo <= asr_review.MAX_RETRY_SECONDS:
                     continue
+                gap_model = self.source_verifier.provenance("en", False)
+                if any(item.get("method") == "gap_second_read" and item.get("bounds") == [lo, hi]
+                       and item.get("asr") == gap_model
+                       for item in repaired.review.get("automatic_retries", [])):
+                    continue
                 context = self._reviewed_speech(self.source_verifier, folder, True, lo, hi, "en", False,
                                                 fingerprint=fingerprint)
                 added = asr_review.untracked_phrases(context, lo, hi, pending)
@@ -1104,6 +1109,20 @@ class Job:
                 repaired = asr_review.SpeechRows(repaired, dict(repaired.review, intervals=pending,
                     automatic_retries=[*repaired.review.get("automatic_retries", []), *proofs]))
                 repaired.cache_name = basename
+        if automatic and has_audio and repaired.review.get("intervals") and not clip.get("speech_reviewed"):
+            records = {k: r for k, r in (state.get("production_operations") or {}).items()
+                       if r["clip_id"] == clip["id"] and r["stage"] == "source_speech"}
+            if operation:
+                # Include the just-finished read in the same atomic review as its transcript.
+                key = operation["operation_id"]
+                records[key] = dict(operation, attempts=[*operation.get("attempts", []),
+                    dict(strategy=operation["next_action"], result=recovery["result"],
+                         executed=recovery["result"] not in {"waiting_resource", "waiting_provider", "not_applicable"},
+                         evidence=recovery["evidence"])])
+            repaired = asr_review.adjudicate(repaired, start, records, folder=folder, fingerprint=fingerprint)
+            if operation and repaired is not transcript:
+                recovery["changed"] = True
+                clip["_source_recovery_changed"] |= repaired.review["intervals"] != transcript.review["intervals"]
         if repaired is not transcript:
             identities = [editor.stable_id([key, repaired]) for key in identities]
             transcript = repaired
@@ -1962,6 +1981,7 @@ class Job:
         """Prepare independent translated blocks without opening the final render gate."""
         from . import dub_acoustics, dub_recovery, production_operations
         from .narration import Style
+        from .automation import active_budget, BudgetExceeded, FishUnavailable
 
         if not data.get("voices") or clip.get("source_sha256") != source_hash(self.source):
             return
@@ -1977,9 +1997,10 @@ class Job:
         raw_root = self.folder / "fish-raw"
         cache_revision = editor.stable_id([dub_recovery.ENTITY_READING_VERSION, speech.provenance("ru", False),
             editor.dub_verifier_path() or editor.cached_dub_verifier(), dub_acoustics.provenance(),
-            raw_root.stat().st_mtime_ns if raw_root.is_dir() else None])
+            production_operations.PARTIAL_HANDLER, editor.FISH_RECOVERY_MODELS])
         fish = editor.FishVoices()
         audio = clip["block_audio"] = {}
+        budget = active_budget.get()
         trace = None
         deferred = None
         try:
@@ -2023,10 +2044,26 @@ class Job:
                         and (cache_only or receipt.get("paid_review_complete"))):
                     audio[block["id"]] = receipt
                     continue
+                if receipt.get("status") == "uncertain_charge":
+                    audio[block["id"]] = receipt
+                    continue
                 pending = dict(receipt.get("checkpoint") or {})
                 attempts = list(receipt.get("attempts") or [])
 
+                requests = list(receipt.get("requests") or [])
+                ledger_before = set(budget.entries()) if budget else set()
+
+                def checkpoint(lifecycle, **fields):
+                    saved[identity] = dict(status="rechecking_audio", block_id=block["id"],
+                        lifecycle=lifecycle, handler=production_operations.PARTIAL_HANDLER, input_revision=revision,
+                        requests=requests, source_bounds=[lo, hi], attempts=attempts, checkpoint=pending)
+                    saved[identity].update(fields)
+                    editor.write_json(path, saved)
+
+                checkpoint("TTS_RUNNING")
+
                 def synthesize(line, *, tts_model=None, **options):
+                    checkpoint("TTS_VERIFYING" if options.get("cache_only") else "TTS_RUNNING")
                     current = fish.model
                     if tts_model:
                         fish.model = fish.recovery_model = tts_model
@@ -2045,9 +2082,7 @@ class Job:
                         alignment=error.alignment, silent=error.silent).record(), **details)
                     if not attempts or attempts[-1] != attempt:
                         attempts.append(attempt)
-                    saved[identity] = dict(status="rechecking_audio", block_id=block["id"],
-                                           source_bounds=[lo, hi], attempts=attempts, checkpoint=pending)
-                    editor.write_json(path, saved)
+                    checkpoint("TTS_RECOVERING")
 
                 def propose(error):
                     nonlocal trace
@@ -2073,26 +2108,34 @@ class Job:
                 try:
                     artifact, spoken, cues = dub_recovery.recover_take(
                         turn, source, synthesize, pending, record_attempt,
-                        cache_only=cache_only, allow_paid_fallback=False, audited_repair=propose,
+                        cache_only=cache_only, allow_paid_fallback=not cache_only, audited_repair=propose,
                         provider_recheck=lambda: synthesize(turn, cache_only=True, verification_mode="provider_asr"),
                         recheck=lambda: synthesize(turn, cache_only=True, recheck_audio=True),
                         fallback_models=editor.FISH_RECOVERY_MODELS)
-                except (RiverUnavailable, RiverUncertain) as error:
-                    deferred = error
-                    continue
+                except (RiverUnavailable, RiverUncertain, BudgetExceeded, FishUnavailable) as error:
+                    deferred = deferred or error
+                    checkpoint("TTS_WAITING_PROVIDER", status="waiting_provider", reason=str(error))
+                except editor.FishSynthesisUncertain:
+                    checkpoint("TTS_BLOCKED_WITH_REASON", status="uncertain_charge", reason="uncertain_charge")
                 except dub_recovery.CachedTakeUnavailable:
-                    continue
+                    checkpoint("TTS_BLOCKED_WITH_REASON", status="cache_miss", reason="local_cache_miss")
                 except editor.DubVerificationError as error:
-                    saved[identity] = dict(status="needs_audio_review", reason=str(error), source_bounds=[lo, hi],
-                                           block_id=block["id"], attempts=attempts, checkpoint=pending,
-                                           input_revision=revision, paid_review_complete=not cache_only)
+                    checkpoint("TTS_BLOCKED_WITH_REASON", status="needs_audio_review", reason=str(error),
+                               paid_review_complete=not cache_only, timing_evidence=error.timing_evidence)
+                except RiverAnalysisStop:
+                    raise
+                except media.EditError as error:
+                    # Local prerequisites can change without a new ASR or translation.
+                    # Do not record provider/key errors as a completed acoustic review.
+                    checkpoint("TTS_BLOCKED_WITH_REASON", status="unavailable", reason=str(error))
                 else:
-                    saved[identity] = dict(status="verified", wav=artifact.name, sha256=source_hash(artifact),
-                                           source_bounds=[lo, hi], block_id=block["id"],
-                                           word_count=len(spoken["heard_words"]), captions=cues, attempts=attempts,
-                                           clip_audio_start=spoken["start"], clip_audio_end=spoken["end"],
-                                           delivered_text=spoken.get("russian", turn["russian"]),
-                                           checkpoint=pending)
+                    checkpoint("TTS_VERIFIED", status="verified", wav=artifact.name, sha256=source_hash(artifact),
+                               word_count=len(spoken["heard_words"]), captions=cues,
+                               clip_audio_start=spoken["start"], clip_audio_end=spoken["end"],
+                               delivered_text=spoken.get("russian", turn["russian"]))
+                if budget:
+                    requests.extend(dict(request_id=key, **row) for key, row in budget.entries().items()
+                                    if key not in ledger_before)
                 audio[block["id"]] = saved[identity]
                 editor.write_json(path, saved)
             if deferred:
@@ -3839,9 +3882,12 @@ class Jobs:
                         running = [queued["operation_id"]]
                     for key in running:
                         records[key].update(status="running", next_retry_at=None)
+                        if queued["next_action"] == "prepare_confirmed_audio":
+                            records[key]["lifecycle"] = "TTS_RUNNING"
                     action = "assemble"
                     job.update(status=BUSY[action], operation=action, production_status="recovering",
-                               auto_stage="script", prepare_focus_ids=[clip_id], prepare_defer_export=False,
+                               auto_stage="preview" if queued["next_action"] == "prepare_confirmed_audio" else "script",
+                               prepare_focus_ids=[clip_id], prepare_defer_export=False,
                                studio_finalize=True, repair_delivery=True, reuse_translations_only=bool(
                                    state.get("recovery_cache_only") or queued["next_action"]
                                    == "recheck_source_anchored_acoustics_v3"),

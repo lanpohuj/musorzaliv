@@ -272,11 +272,16 @@ def receipt_fits(receipt, meta, earliest, latest):
             and earliest-.0005 <= turn.get("start", -1.) < turn.get("end", -1.) <= latest+.0005)
 
 
+def pending_spans(pending):
+    for issue in pending:
+        yield from issue.get("residual_spans") or [(issue["source_start"], issue["source_end"])]
+
+
 def clear_lead(turn, previous_end, pending, clip_start, ad_at):
     """Clip seconds available before the turn, after verified audio and protected source spans."""
     start = turn["start"]
-    boundary = max([previous_end, *(r["source_end"]-clip_start for r in pending
-                                    if r["source_start"] < clip_start+start)])
+    boundary = max([previous_end, *(hi-clip_start for lo, hi in pending_spans(pending)
+                                    if lo < clip_start+start)])
     if ad_at is not None and ad_at <= start:
         boundary = max(boundary, ad_at)
     return max(0., min(.36, start-boundary-.025))
@@ -288,7 +293,7 @@ def partial_dub_end(turn, blocks, pending, clip_start, clip_end, *, ad_at=None):
     boundaries = [clip_end-clip_start]
     starts = [min(b["source_start"], b.get("start", b["source_start"])) for b in blocks]
     boundaries.extend(start for start in starts if start > turn["start"]+.001)
-    boundaries.extend(i["source_start"]-clip_start for i in pending if i["source_start"] >= clip_start+end-.001)
+    boundaries.extend(lo-clip_start for lo, _ in pending_spans(pending) if lo >= clip_start+end-.001)
     if ad_at is not None and ad_at >= end-.001:
         boundaries.append(ad_at)
     return max(end, min(boundaries))

@@ -36,7 +36,8 @@ def executed(state, clip_id, stage, *, source_s=None):
     records = state.get("production_operations", {})
     return {key: records[key]["next_action"] for key in state.get("recovery_operations", [])
             if key in records and records[key]["clip_id"] == clip_id and records[key]["stage"] == stage
-            and (source_s is None or records[key]["evidence"]["segment"][0] == source_s)}
+            and (source_s is None or (records[key]["evidence"].get("segment")
+                 or records[key]["evidence"].get("source_bounds") or [None])[0] == source_s)}
 
 
 def source_dependency(issue, lo, hi):
@@ -45,11 +46,20 @@ def source_dependency(issue, lo, hi):
     context = issue.get("context_alternative", "").rstrip()
     if context.endswith(("-", "–", "—", "…", "...")) or "*" in context.split(" ")[-1]:
         end += .12
-    return issue["source_start"] < hi and end > lo
+    return any(a < hi and (end if b == issue["source_end"] else b) > lo
+               for a, b in issue.get("residual_spans") or [(issue["source_start"], issue["source_end"])])
 
 
-def independent_blocks(records, state, clip, intervals):
+PARTIAL_HANDLER = "independent-dub-v2"
+
+
+def independent_blocks(records, state, clip, intervals, *, now):
+    """Route ready blocks to the regular script/preview worker, even under source review."""
+    from .automation import FISH_RATES
+    from .twitch_editor import FISH_MODEL
     audio = clip.get("block_audio") or {}
+    turns = {turn.get("translation_id"): turn for turn in clip.get("turns", [])}
+    local = bool(state.get("recovery_cache_only"))
     keys = []
     for block in clip.get("translation_blocks", []):
         bid = block["id"]
@@ -58,18 +68,59 @@ def independent_blocks(records, state, clip, intervals):
                 if source_dependency(issue, lo, hi)]
         translated = block["coverage_status"] in {"equivalent", "human_verified"}
         receipt = audio.get(bid, {})
+        turn = turns.get(bid, {})
         for stage in ("translation", "dub"):
+            dub = stage == "dub"
             key = stable_id([clip["id"], "block", bid, stage])
+            previous = records.get(key, {})
             identity = stable_id([clip.get("source_sha256"), lo, hi, block.get("source_text"),
-                                  block.get("adapted_text"), state.get("voices") if stage == "dub" else None])
-            done = translated and (stage == "translation" or receipt.get("status") == "verified")
+                                  block.get("adapted_text"), state.get("voices") if dub else None,
+                                  state.get("dub_style"), PARTIAL_HANDLER, local, block.get("timing_status"),
+                                  block.get("verified_source_text")])
+            done = translated and (not dub or receipt.get("status") == "verified")
             waiting = any(records[k]["status"] != "complete" for k in deps)
+            action = "prepare_confirmed_audio" if dub else "audit_existing_translation_with_context"
+            attempts = list(receipt.get("attempts") or []) if dub else list(previous.get("attempts") or [])
+            if not dub and (state.get("executed_recovery") or {}).get(key) == action:
+                attempts.append(dict(strategy=action, completed_at=now, executed=True, input_revision=identity,
+                                     result="verified" if done else "unresolved"))
+            reason = None
+            if not done and not waiting:
+                if not dub:
+                    if local:
+                        reason = "local_recovery_only"
+                    elif block.get("manual_text"):
+                        reason = "manual_translation_review"
+                    elif any(row.get("input_revision") == identity for row in attempts):
+                        reason = block.get("reason") or "translation_audit_exhausted"
+                    elif key in (state.get("recovery_operations") or []) and previous.get("input_identity") == identity:
+                        reason = clip.get("manual_error") or "translation_handler_not_reached"
+                elif receipt.get("status") == "uncertain_charge":
+                    reason = "uncertain_charge"
+                elif not (state.get("voices") or {}).get(turn.get("role")):
+                    reason = "voice_or_turn_missing"
+                elif block.get("timing_status") not in {"ready", "tts_review", "rechecking_audio"}:
+                    reason = block.get("timing_status") or "source_timing"
+                elif receipt.get("handler") == PARTIAL_HANDLER and (local or receipt.get("paid_review_complete")):
+                    reason = receipt.get("reason") or "verification_exhausted"
+                elif key in (state.get("recovery_operations") or []) and previous.get("input_identity") == identity:
+                    reason = clip.get("manual_error") or "no_eligible_input"
+            status = "waiting_dependency" if waiting else "complete" if done else "blocked" if reason else "queued"
+            lifecycle = ({"queued":"TTS_QUEUED", "complete":"TTS_VERIFIED", "blocked":"TTS_BLOCKED_WITH_REASON"}
+                         .get(status, "waiting_dependency") if dub else "TRANSLATION_READY" if done else status)
+            estimate = None
+            if dub and turn and not done:
+                prefix = f"[{turn['emotion']}] " if turn.get("emotion", "neutral") != "neutral" else ""
+                estimate = 0. if local else len((prefix + turn["russian"]).encode())*FISH_RATES[FISH_MODEL]/1e6
             records[key] = dict(operation_id=key, stage=stage, clip_id=clip["id"], segment_id=bid,
-                input_identity=identity, dependencies=deps, next_action=None, next_retry_at=None,
-                status="waiting_dependency" if waiting else "complete" if done else "blocked",
-                artifact_identity=receipt.get("sha256") if stage == "dub" else identity if translated else None,
-                evidence=dict(source_bounds=[lo, hi], time_reference="source_video_s"),
-                terminal_reason=None if done or waiting else receipt.get("reason", "verification_pending"))
+                input_identity=identity, dependencies=deps, next_action=action if status == "queued" else None,
+                next_retry_at=now if status == "queued" else None, attempts=attempts, lifecycle=lifecycle,
+                status=status, handler=action, handler_revision=PARTIAL_HANDLER,
+                artifact_identity=receipt.get("sha256") if dub else identity if translated else None,
+                evidence=dict(source_bounds=[lo, hi], time_reference="source_video_s",
+                              input_revision=receipt.get("input_revision") if dub else identity),
+                provider="Fish Audio" if dub else "River", estimated_cost=estimate,
+                requests=receipt.get("requests", []) if dub else [], terminal_reason=reason)
             deps = [key]
         keys.append(key)
     return keys
@@ -154,6 +205,8 @@ def reconcile(state, issues, ready, *, now):
                                  segment.get("source_end"), segment.get("semantic_ids")]
                                 if segment else None)
             segment_id = stable_id(segment_identity) if segment_identity else None
+            if stage == "source_speech":
+                segment_id = segment.get("event_id") or segment_id
             identity = stable_id([state.get("editorial_source") or clip.get("source_sha256"),
                                   clip["start"], clip["end"], stage, segment_id,
                                   segment.get("expected") if segment else None,
@@ -162,6 +215,19 @@ def reconcile(state, issues, ready, *, now):
             dependencies.append(key)
             previous = previous_records.get(key, {})
             attempts = list(previous.get("attempts", []))
+            if stage == "source_speech":
+                # Look up children by their full original identity. Never carry evidence
+                # between sources, edits or model scopes merely because bounds match.
+                imported = {a.get("imported_from") for a in attempts}
+                for child in dict.fromkeys(segment.get("prior_event_ids", [])):
+                    child_identity = stable_id([state.get("editorial_source") or clip.get("source_sha256"),
+                                                clip["start"], clip["end"], stage, child, None, None])
+                    child_key = stable_id([clip_id, stage, child_identity])
+                    if child_key == key or child_key in imported:
+                        continue
+                    attempts.extend(dict(a, imported_from=child_key)
+                                    for a in previous_records.get(child_key, {}).get("attempts", [])
+                                    if not a.get("imported_from"))
             attempted = list(dict.fromkeys(item["strategy"] for item in attempts if current_attempt(item)))
             retryable_failures = dict(previous.get("retryable_failures", {}))
             last_failure = previous.get("last_failure") or {}
@@ -220,7 +286,7 @@ def reconcile(state, issues, ready, *, now):
             if stage != "source_speech" and key in active and not ran:
                 records[key].update(status="blocked", terminal_reason="handler_not_reached",
                                     next_action=None, next_retry_at=None)
-        block_keys = independent_blocks(records, state, clip, dependencies) if source else []
+        block_keys = independent_blocks(records, state, clip, dependencies, now=now) if source else []
         stages = ("translation", "dub", "render", "publish")
         first = stages.index(stage)+1 if stage in stages else 0
         for dependent in stages[first:]:
@@ -257,6 +323,9 @@ def stopped_operations(state):
     for key in active:
         row = rows.get(key)
         if row is not None:
+            if row.get("handler") == "prepare_confirmed_audio":
+                row = dict(row, lifecycle="TTS_WAITING_PROVIDER" if retry is not None else
+                           "TTS_BLOCKED_WITH_REASON" if status == "blocked" else "paused")
             rows[key] = dict(row, status=status, next_retry_at=retry,
                              terminal_reason=(state.get("error") or "recovery_interrupted") if status == "blocked" else None)
     return {"production_operations": rows}
