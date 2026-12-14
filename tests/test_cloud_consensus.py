@@ -150,3 +150,26 @@ class CaptionBridgeTests(unittest.TestCase):
     def test_anchored_disagreement_vetoes_bridge(self):
         for conflict in ("not","eight","cube"):
             self.assertIs(self.bridge(conflict),self.rows)
+
+    def test_join_confirmed_modifier_after_compound_repair(self):
+        from pipeline.translation_coverage import source_blocks
+        words=[word("fresh",9.7,9.96),word("ice",9.96,10.2),word("cream",10.2,10.47)]
+        cues=[dict(source_video_s=w["start"],word=w["word"]) for w in words]
+        issue=dict(source_start=9.9,source_end=10.,event_id="spacing",reason="unconfirmed_retry")
+        base=self.bridge()
+        base.review["intervals"].append(issue)
+        base.insert(0,dict(start=9.7,end=9.9,text="fresh",words=[dict(words[0],end=9.9)],
+                           timing_evidence="word_evidence_fusion_v1"))
+        base[1]["timing_evidence"]="word_evidence_fusion_v1"
+        for extra in (["not"],[]):
+            reads=[("large",words),("small",words)]+[("small",[word(t,9.91,9.97,.1)]) for t in extra]
+            with patch.object(cc.ob,"cached_readings",return_value=iter(reads)),patch.object(cc.ob,"cached_zip_words",return_value=[]):
+                result=cc.recover(base,issue,0.,[fish(word("Later",11.,11.5))],folder=None,
+                    fingerprint="source",attempts=[dict(evidence=dict(source_captions=cues))])[0]
+            if extra:
+                self.assertIs(result,base)
+            else:
+                self.assertEqual(source_blocks("clip",result)[0]["source_text"],"fresh ice cream")
+                self.assertEqual(result[0]["end"],9.9)
+                self.assertEqual(result[1]["start"],10.)
+                self.assertEqual(len(result.review["intervals"]),1)

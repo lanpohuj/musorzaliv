@@ -174,6 +174,48 @@ def _caption_bridge(span, known, local, windows, onsets, attempts):
                 return
 
 
+def _phrase_joins(rows, offset, spans, local, windows, onsets, attempts):
+    """Re-evaluate the preceding seam when a recovered word completes a phrase."""
+    joins = {}
+    for left, right, tail in zip(rows, rows[1:], rows[2:]):
+        if not (left.get("words") and len(right.get("words", [])) == 1 and tail.get("words")
+                and (tail["words"][0].get("evidence") or {}).get("method") == "caption_trigram"
+                and left.get("timing_evidence") == right.get("timing_evidence") == "word_evidence_fusion_v1"
+                and not left["text"].endswith((".", "!", "?"))):
+            continue
+        triple = ob.words([left,right,tail],offset)[-3:]
+        if len(triple) != 3:
+            continue
+        lo,hi = triple[0]["end"],triple[1]["start"]
+        if [lo,hi] not in spans or triple[1]["end"] != triple[2]["start"]:
+            continue
+        if (any(_critical(w["word"]) and lo <= w["start"] < hi for w in onsets)
+                or any((lo <= (w["start"]+w["end"])/2 < hi and _critical(w["word"]))
+                       or (lo <= w["start"] < w["end"] <= hi and tokens(w["word"]))
+                       for _,seq in local+windows for w in seq)):
+            continue
+        models = set()
+        for name,seq in local:
+            for k in range(len(seq)-2):
+                part = seq[k:k+3]
+                if (all(_matches(x,y) for x,y in zip(triple,part))
+                        and all(a["end"] == b["start"] for a,b in zip(part,part[1:]))
+                        and part[0]["start"] < lo < hi < part[1]["end"]
+                        and min(w.get("probability") or 0 for w in part) >= .5
+                        and part[2]["probability"] >= .8):
+                    models.add(name)
+        if len(models) < 2:
+            continue
+        for attempt in attempts:
+            cues = attempt["evidence"].get("source_captions", [])
+            if any(all(tokens(c["word"]) == tokens(w["word"]) and abs(c["source_video_s"]-w["start"]) <= .12
+                       for c,w in zip(cues[i:i+3],triple)) for i in range(len(cues)-2)):
+                joins[right["start"]] = dict(category="segmentation",bounds=[lo,hi],
+                    models=sorted(models),anchors=triple,previous_end=left["end"],time_reference="source_video_s")
+                break
+    return joins
+
+
 def recover(transcript, issue, clip_start, windows, *, folder, fingerprint, attempts=()):
     language = transcript.review.get("language","en")
     valid = [(w,decoded) for w in windows if (decoded:=_cloud(w,fingerprint,language))]
@@ -223,13 +265,19 @@ def recover(transcript, issue, clip_start, windows, *, folder, fingerprint, atte
                                   timing_evidence="word_evidence_fusion_v1"))
             details["recovered"].append(dict(bounds=[start,end],text=text,**proof))
             covered.append([start,end])
+    rows = sorted([*transcript,*additions],key=lambda row:row["start"])
+    if not ob.hypotheses(issue):
+        joins = _phrase_joins(rows,clip_start,spans,local,valid,onsets,attempts)
+        if joins:
+            rows = [dict(row,phrase_join=joins[row["start"]]) if row["start"] in joins else row for row in rows]
+            covered.extend(proof["bounds"] for proof in joins.values())
+            details["events"].extend(joins.values())
     if not covered:
         return transcript,details
     residual = list(ob.difference(spans,ar._union(covered)))
     pending = list(transcript.review["intervals"])
     index = pending.index(issue)
     pending[index:index+1] = [ob.residual(issue,residual)] if residual else []
-    rows = sorted([*transcript,*additions],key=lambda row:row["start"])
     coverage = ar._coverage(rows)
     review = dict(transcript.review,intervals=pending,status="uncertain" if pending else "success",
                   acoustic_events=[*transcript.review.get("acoustic_events",[]),*details["events"]],

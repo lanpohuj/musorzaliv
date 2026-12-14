@@ -79,6 +79,10 @@ def source_blocks(identity, transcript, *, previous_blocks=()):
                           or speaker in {None, "unknown"})
             numbered_hook = previous and NUMBERED_HOOK.fullmatch(previous["source_text"])
             max_gap = .04 if fused or previous_fused else (.6 if numbered_hook else .28)
+            join = row.get("phrase_join") or {}
+            if (previous and fused and previous_fused and start == row["start"]
+                    and join.get("previous_end") == previous["source_end"] and join.get("category") == "segmentation"):
+                max_gap = round(start-previous["source_end"], 9)
             # Fused times and the original decoder are independently rounded to
             # milliseconds. Join at most one quantization unit of overlap when
             # the turn advances. Keep the original word timestamps unchanged.
