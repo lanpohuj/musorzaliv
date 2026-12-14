@@ -166,3 +166,19 @@ class IndependentAudioTests(TestCase):
             render, {}, lambda **kw: None, audited_repair=lambda error: "Анна не ушла",
             fallback_models=("reserve",)), "verified")
         self.assertEqual(sent, ["Anna не ушла", "Анна не ушла"])
+
+    def test_phonetic_audit_preserves_display_and_reuses_take(self):
+        saved = {}
+        paid = []
+        def render(line, **options):
+            if not options.get("cache_only"):
+                paid.append(line["russian"])
+            if options.get("pronunciation_text") == "Анна не ушла":
+                return line["russian"]
+            raise editor.DubVerificationError("bad name")
+        for _ in range(2):
+            result = dub_recovery.recover_take(dict(russian="Anna не ушла"), "Anna did not leave",
+                render, saved, lambda **kw: None, audited_repair=lambda error: dict(
+                    display_text="Anna не ушла", tts_text="Анна не ушла"), fallback_models=("reserve",))
+            self.assertEqual(result,"Anna не ушла")
+        self.assertEqual(len(paid),2)

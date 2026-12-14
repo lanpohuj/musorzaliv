@@ -336,9 +336,24 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
     from .dub_timing import TIMING_REVIEW
     from .twitch_editor import DubVerificationError
 
+    def audited_take(**options):
+        value = checkpoint["audited_text"]
+        if isinstance(value, dict):
+            return synthesize(dict(turn, russian=value["display_text"], phonetic_repair=value),
+                              pronunciation_text=value["tts_text"], **options)
+        return synthesize(dict(turn, russian=value), **options)
+
+    def audit(error):
+        if "audited_text" not in checkpoint:
+            candidate = audited_repair(error)
+            phonetic = isinstance(candidate, dict) and candidate.get("display_text") and candidate.get("tts_text")
+            checkpoint["audited_text"] = candidate if isinstance(candidate, str) or phonetic else None
+            persist(error=error, action="audit_delivery")
+        return checkpoint["audited_text"]
+
     if audited_repair and checkpoint.get("audited_text"):
         try:
-            return synthesize(dict(turn, russian=checkpoint["audited_text"]), cache_only=True)
+            return audited_take(cache_only=True)
         except (CachedTakeUnavailable, DubVerificationError):
             pass
     try:
@@ -391,14 +406,10 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
         tried_audit = False
         if (audited_repair and not cache_only and allow_new_repair and not failure.alignment
                 and failure.timing_status != TIMING_REVIEW and re.search(r"\b[A-Za-z]{2,}", turn["russian"])):
-            if "audited_text" not in checkpoint:
-                candidate = audited_repair(failure)
-                checkpoint["audited_text"] = candidate if isinstance(candidate, str) else None
-                persist(error=failure, action="audit_delivery")
-            if checkpoint["audited_text"]:
+            if audit(failure):
                 tried_audit = True
                 try:
-                    return synthesize(dict(turn, russian=checkpoint["audited_text"]))
+                    return audited_take()
                 except DubVerificationError as revised:
                     failure = revised
         if not failure.alignment:
@@ -418,12 +429,8 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
                         except DubVerificationError as revised:
                             failure = revised
         if audited_repair and not tried_audit and not cache_only and allow_new_repair:
-            if "audited_text" not in checkpoint:
-                candidate = audited_repair(failure)
-                checkpoint["audited_text"] = candidate if isinstance(candidate, str) else None
-                persist(error=failure, action="audit_delivery")
-            if checkpoint["audited_text"]:
-                return synthesize(dict(turn, russian=checkpoint["audited_text"]))
+            if audit(failure):
+                return audited_take()
         raise failure
 
 

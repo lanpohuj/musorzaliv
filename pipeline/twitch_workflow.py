@@ -2100,7 +2100,8 @@ class Job:
                     return coverage.evidence_grounded_repair(
                         block, lambda *args: self._request_dub_repair(get_model, trace, *args),
                         issue="TIMING_OVERFLOW" if timing else "TTS_MISPRONUNCIATION",
-                        strategy="compact" if timing else "rephrase", available_seconds=slot_end-turn["start"],
+                        strategy="compact" if timing else "pronunciation" if labels else "rephrase",
+                        available_seconds=slot_end-turn["start"],
                         previous=turns[i-1]["english"] if i else "",
                         following=turns[i+1]["english"] if i+1 < len(turns) else "",
                         readings=error.readings, timing_evidence=error.timing_evidence, source_labels=labels)
