@@ -52,7 +52,7 @@ def source_dependency(issue, lo, hi):
                for a, b in issue.get("residual_spans") or [(issue["source_start"], issue["source_end"])])
 
 
-PARTIAL_HANDLER = "independent-dub-v2"
+PARTIAL_HANDLER = "independent-dub-v3"
 
 
 def independent_blocks(records, state, clip, intervals, *, now):

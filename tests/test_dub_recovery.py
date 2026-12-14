@@ -212,3 +212,34 @@ class StructuredRecoveryTests(unittest.TestCase):
                                        "Северный Форт Холден"))
         self.assertIsNone(phrase_parts("Это — Северный Форт Холден.",
                                        "Северный Форт Холден"))
+
+class TimedPhraseRecoveryTests(unittest.TestCase):
+    def run_phrase(self, *, audited=None, paid=True, duration=1.4):
+        from pipeline import dub_recovery as recovery, dub_timing
+        self.requests = []
+        def synthesize(turn, *, cache_only=False, tts_model=None, **kwargs):
+            if tts_model or kwargs.get("alternate_take"):
+                if cache_only:
+                    raise recovery.CachedTakeUnavailable()
+                self.requests.append((tts_model, turn["russian"]))
+                return "verified"
+            failure = editor.DubVerificationError("overflow", timing_status=dub_timing.TIMING_REVIEW)
+            failure.timing_evidence = dict(speech_seconds=duration, slot_seconds=.86, max_rate=1.3)
+            raise failure
+        return recovery.recover_take({"russian":"Да ты шутишь!"}, "You're kidding!", synthesize,
+            {"audited_text":audited}, lambda **kw: None, audited_repair=lambda error: self.fail(),
+            fallback_models=("reserve",), allow_paid_fallback=paid)
+
+    def test_near_fit_on_same_voice(self):
+        self.assertEqual(self.run_phrase(), "verified")
+        self.assertEqual(self.requests, [("reserve", "Да ты шутишь!")])
+
+    def test_near_fit_after_verified_compaction(self):
+        self.assertEqual(self.run_phrase(audited="Ты шутишь!"), "verified")
+        self.assertEqual(self.requests, [("reserve", "Ты шутишь!")])
+
+    def test_prohibit_paid_or_unrealistic_fit(self):
+        for options in (dict(paid=False), dict(duration=4.)):
+            with self.assertRaises(editor.DubVerificationError):
+                self.run_phrase(**options)
+            self.assertFalse(self.requests)

@@ -428,9 +428,35 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
                             return synthesize(turn, tts_model=model)
                         except DubVerificationError as revised:
                             failure = revised
+        compact = False
         if audited_repair and not tried_audit and not cache_only and allow_new_repair:
             if audit(failure):
-                return audited_take()
+                try:
+                    return audited_take()
+                except DubVerificationError as revised:
+                    compact = True
+                    failure = revised
+        # Model cadence varies. Limit spending to takes that would fit with
+        # at most 25% less raw speech. The normal tempo and QA gates still apply.
+        timing = failure.timing_evidence or {}
+        duration = timing.get("speech_seconds") or 0.
+        capacity = (timing.get("slot_seconds") or 0.) * (timing.get("max_rate") or 0.)
+        if (failure.timing_status == TIMING_REVIEW and not failure.alignment
+                and duration > 0 and duration * .75 <= capacity
+                and (compact or len(tokens(turn["russian"])) > 1)
+                and not cache_only and allow_new_repair and allow_paid_fallback):
+            take = audited_take if compact else lambda **opts: synthesize(turn, **opts)
+            for model in fallback_models:
+                try:
+                    try:
+                        return take(tts_model=model, cache_only=True)
+                    except CachedTakeUnavailable:
+                        persist(error=failure, action="fit_phrase_on_reserve_model", model=model)
+                        return take(tts_model=model)
+                except DubVerificationError as revised:
+                    failure = revised
+                    if revised.alignment:
+                        break
         raise failure
 
 
