@@ -31,6 +31,18 @@ function studioExport(clip) {
   return clip && state.job.exports?.find(row => row.clip_id === clip.id && row.current);
 }
 
+function studioBatchSummary(ready, saved, total) {
+  if (!total) return "Подборка пуста";
+  return saved > ready
+    ? `Сохранено ${saved} из ${total} · С текущим оформлением ${ready} из ${total}`
+    : `Готово ${ready} из ${total}`;
+}
+
+function studioBatchNote(message) {
+  // The last run may refer to a subset or a previous design.
+  return message.replace(/^Готово \d+ из \d+\.\s*/, "");
+}
+
 function studioThumb(id) {
   return "/api" + route("/thumbnail/" + id);
 }
@@ -223,7 +235,7 @@ function renderWorkspace(job) {
   const countText = counts.join(" · ");
   if ($("workspace-counts").textContent !== countText) $("workspace-counts").textContent = countText;
   $("project-summary").hidden = false;
-  $("project-summary").textContent = selected.length ? "Готово " + ready.length + " из " + selected.length : "Подборка пуста";
+  $("project-summary").textContent = studioBatchSummary(ready.length, saved.length, selected.length);
   if (!busy && ["review","scripted","preview","done"].includes(job.status) &&
       !["completed","partial_result","unresolved"].includes(job.production_status)) $("phase").textContent = "Подборка клипов";
   $("workspace-empty").hidden = Boolean(job.exports?.length);

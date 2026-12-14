@@ -302,13 +302,8 @@ function apply(job, keepDraft = false, fromPoll = false) {
     ? "Studio автоматически попробует продолжить загрузку."
     : "Следующая безопасная попытка после " + new Date(scheduledRetry * 1000).toLocaleTimeString("ru-RU")
       + ". Неопределённые запросы проверяются отдельно."].filter(Boolean).join(" ");
-  if (batchResult) {
-    const selected = job.clips.filter(clip => clip.selected);
-    if (selected.length) {
-      const ready = selected.filter(clip => clip.appearance_current).length;
-      const count = `Готово ${ready} из ${selected.length}.`;
-      if (!note.textContent.startsWith(count)) note.textContent = [count, note.textContent].filter(Boolean).join(" ");
-    }
+  if (batchResult && job.clips.some(clip => clip.selected)) {
+    note.textContent = studioBatchNote(note.textContent);
   }
   note.hidden = !note.textContent || Boolean((job.clips?.length || job.story_map?.parts?.length)
     && !job.source_error && !batchResult && !scheduledRetry);
