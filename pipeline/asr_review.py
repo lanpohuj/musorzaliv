@@ -6,6 +6,8 @@ import re
 import wave
 
 from .speech_integrity import tokens, write_json
+from . import speech_obligation as obligations
+from .speech_obligation import adjudicate
 from .twitch_media import ASR_SAMPLE_RATE, EditError
 
 VERSION = "asr-review-v3"
@@ -361,18 +363,25 @@ def fuse_source_words(original, issue, clip_start, window_start, readings, zip_r
                 text=" ".join(w["word"].strip() for w in words),
                 timing_evidence="word_evidence_fusion_v1") for words in lines]
     remaining = [interval for interval in original.review["intervals"] if interval is not issue]
-    cursor = lo
-    for a, b in _coverage(new):
-        a, b = min(hi, a+clip_start), min(hi, b+clip_start)
-        if a-cursor > .005:
-            remaining.append(_issue(cursor-clip_start, a-clip_start, clip_start, issue["reason"]))
-        cursor = max(cursor, b)
-    if hi-cursor > .005:
-        remaining.append(_issue(cursor-clip_start, hi-clip_start, clip_start, issue["reason"]))
     rows = sorted([*original, *new], key=lambda row: row["start"])
+    known = obligations.words(rows, clip_start)
+    events = list(original.review.get("acoustic_events", []))
+    residuals = []
+    covered = _absolute(_coverage(new), clip_start)
+    for span in obligations.difference(issue.get("residual_spans", [[lo, hi]]), covered):
+        proof = None
+        if not obligations.hypotheses(issue) and obligations.anchors(span, known):
+            decoded = [(model, obligations.words(reading, window_start)) for model, _, _, reading in readings]
+            proof = obligations.boundary(span, known, decoded, captions)
+        if proof:
+            events.append(proof)
+        else:
+            residuals.append(span)
+    if residuals:
+        remaining.append(obligations.residual(issue, residuals))
     spans = _coverage(rows)
     return SpeechRows(rows, dict(original.review, status="uncertain" if remaining else "success",
-                                 intervals=remaining, confirmed_seconds=_duration(spans),
+                                 intervals=remaining, acoustic_events=events, confirmed_seconds=_duration(spans),
                                  confirmed_spans=_absolute(spans, clip_start)))
 
 
@@ -752,24 +761,29 @@ def blocks_dubbing(clip, *, automatic):
 def untracked_phrases(reading, start, end, pending):
     """A second decode inside a gap may see dialogue the full-clip VAD missed."""
     candidates = []
-    proposals = [(start+r["start"], start+r["end"], r["text"]) for r in reading
+    proposals = [(start+r["start"], start+r["end"], r["text"], r.get("words", [])) for r in reading
                  if any(a < start+r["end"] and b > start+r["start"]
                         for a, b in reading.review.get("vad_spans", []))]
-    proposals.extend((r["source_start"], r["source_end"], text)
-                     for r in reading.review.get("intervals", []) for text in r.get("alternatives", [])
-                     if len(tokens(text)) >= 3)
-    for lo, hi, text in proposals:
-        if len(tokens(text)) < 2:
+    proposals.extend((r["source_start"], r["source_end"], text, [])
+                     for r in reading.review.get("intervals", []) for text in obligations.hypotheses(r))
+    for lo, hi, text, timed in proposals:
+        if not tokens(text):
             continue
-        cursor, hi = max(start, lo), min(end, hi)
-        occupied = _union((r["source_start"], r["source_end"]) for r in [*pending, *candidates])
-        for a, b in [*occupied, (hi, hi)]:
-            if min(a, hi)-cursor > .001:
-                candidates.append(dict(_issue(cursor-start, min(a, hi)-start, start, "unconfirmed_retry"),
-                                       context_alternative=text, context_bounds=[lo, hi], origin="gap_second_read"))
-            cursor = max(cursor, b)
-            if cursor >= hi:
-                break
+        span = [round(max(start, lo), 3), round(min(end, hi), 3)]
+        tracked = [*pending, *candidates]
+        if any(r["source_start"] < hi and r["source_end"] > lo and
+               any(tokens(old) == tokens(text) for old in obligations.hypotheses(r)) for r in tracked):
+            continue
+        occupied = _union(r.get("event_bounds", obligations.bounds(r)) for r in tracked)
+        gaps = list(obligations.difference([span], occupied))
+        if timed:
+            gaps = [gap for gap in gaps if any(tokens(w["word"]) and
+                    gap[0] <= start+(w["start"]+w["end"])/2 < gap[1] for w in timed)]
+        if not gaps:
+            continue
+        proposal = dict(_issue(span[0]-start, span[1]-start, start, "unconfirmed_retry"),
+                        context_alternative=text, context_bounds=span, origin="gap_second_read")
+        candidates.append(obligations.residual(proposal, gaps))
     return candidates
 
 
