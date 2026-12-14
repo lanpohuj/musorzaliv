@@ -387,6 +387,20 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
                         return synthesize(turn, pronunciation_text=proposal)
                     except DubVerificationError as revised:
                         failure = revised
+        # Resolve a source-bound Latin spelling before paying to repeat it on another model.
+        tried_audit = False
+        if (audited_repair and not cache_only and allow_new_repair and not failure.alignment
+                and failure.timing_status != TIMING_REVIEW and re.search(r"\b[A-Za-z]{2,}", turn["russian"])):
+            if "audited_text" not in checkpoint:
+                candidate = audited_repair(failure)
+                checkpoint["audited_text"] = candidate if isinstance(candidate, str) else None
+                persist(error=failure, action="audit_delivery")
+            if checkpoint["audited_text"]:
+                tried_audit = True
+                try:
+                    return synthesize(dict(turn, russian=checkpoint["audited_text"]))
+                except DubVerificationError as revised:
+                    failure = revised
         if not failure.alignment:
             for model in fallback_models:
                 try:
@@ -403,7 +417,7 @@ def recover_take(turn, source, synthesize, checkpoint, persist, *, cache_only=Fa
                             return synthesize(turn, tts_model=model)
                         except DubVerificationError as revised:
                             failure = revised
-        if audited_repair and not cache_only and allow_new_repair:
+        if audited_repair and not tried_audit and not cache_only and allow_new_repair:
             if "audited_text" not in checkpoint:
                 candidate = audited_repair(failure)
                 checkpoint["audited_text"] = candidate if isinstance(candidate, str) else None

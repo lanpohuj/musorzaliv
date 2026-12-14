@@ -152,3 +152,17 @@ class IndependentAudioTests(TestCase):
             self.reconcile()
         self.assertFalse([r for r in self.state["production_operations"].values()
                           if r.get("handler") and r["status"] == "queued"])
+
+    def test_audited_name_precedes_new_model_dispatch(self):
+        sent = []
+        def render(line, **options):
+            if options.get("cache_only"):
+                raise dub_recovery.CachedTakeUnavailable()
+            sent.append(line["russian"])
+            if "Анна" in line["russian"]:
+                return "verified"
+            raise editor.DubVerificationError("bad name")
+        self.assertEqual(dub_recovery.recover_take(dict(russian="Anna не ушла"), "Anna did not leave",
+            render, {}, lambda **kw: None, audited_repair=lambda error: "Анна не ушла",
+            fallback_models=("reserve",)), "verified")
+        self.assertEqual(sent, ["Anna не ушла", "Анна не ушла"])
