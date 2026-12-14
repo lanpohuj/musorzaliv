@@ -73,6 +73,7 @@ def boundary(span, known, readings, captions=(), *, require_pair=False):
     lo, hi = span
     expected = [tokens(w["word"]) for w in pair]
     supporting = set()
+    flanking = set()
     for model, decoded in readings:
         for w in decoded:
             if (w["start"] < hi and w["end"] > lo and tokens(w["word"]) not in expected
@@ -83,21 +84,59 @@ def boundary(span, known, readings, captions=(), *, require_pair=False):
                     and min(a.get("probability") or 0, b.get("probability") or 0) >= .8
                     and a["start"] < lo and b["end"] > hi
                     and a["end"] < pair[1]["end"] and b["start"] > pair[0]["start"]
-                    and a["end"] >= b["start"]):
-                supporting.add(model)
-    if not supporting:
-        return None
+                    and (a["end"] >= b["start"] or a["end"] >= lo and b["start"] <= hi)):
+                flanking.add(model)
+                if a["end"] >= b["start"]:
+                    supporting.add(model)
     near = [c for c in captions if pair[0]["start"]-.1 <= c["source_video_s"] < pair[1]["end"]]
     if any(lo <= c["source_video_s"] < hi and tokens(c["word"]) not in expected for c in near):
         return None
     if any([tokens(a["word"]), tokens(b["word"])] == expected
            and abs(a["source_video_s"]-pair[0]["start"]) <= .19
            and abs(b["source_video_s"]-pair[1]["start"]) <= .19 for a, b in zip(near, near[1:])):
-        supporting.add("source_captions")
+        if not supporting and len(flanking) >= 2:
+            supporting.update(flanking)
+        if supporting:
+            supporting.add("source_captions")
+    if not supporting:
+        return None
     if require_pair and len(supporting) < 2:
         return None
     return dict(bounds=span, category="covered_word_boundary", status="nonessential_confirmed",
                 anchors=pair, corroboration=sorted(supporting))
+
+
+def prefix(span, known, readings, captions):
+    """Recover consecutive caption words immediately before a timed, known continuation."""
+    lo, hi = span
+    tail = next((w for w in known if hi <= w["start"] <= hi+.04), None)
+    if not tail:
+        return None
+    cues = sorted({(c["source_video_s"], tuple(tokens(c["word"]))) for c in captions
+                   if lo <= c["source_video_s"] <= tail["start"]+.06})
+    if len(cues) != 3 or list(cues[-1][1]) != tokens(tail["word"]):
+        return None
+    matches = {}
+    for model, decoded in readings:
+        for w in decoded:
+            if (lo < (w["start"]+w["end"])/2 < hi and tuple(tokens(w["word"])) not in {t for _,t in cues}
+                    and ((w.get("probability") or 0) >= .86 or any(facts(w["word"]).values()))):
+                return None
+        for a,b in zip(decoded,decoded[1:]):
+            if not (lo <= a["start"] < a["end"] <= b["start"] < b["end"] <= tail["start"]
+                    and tail["start"]-b["end"] <= .04 and b["start"]-a["end"] <= .04):
+                continue
+            if all(tuple(tokens(w["word"])) == t and abs(w["start"]-s) <= .19
+                   for w,(s,t) in zip([a,b], cues)):
+                score = min(a.get("probability") or 0,b.get("probability") or 0)
+                if score >= .60 and score > matches.get(model,(0,))[0]:
+                    matches[model] = (score,[a,b])
+    if len(matches) < 2:
+        return None
+    score, pair = max(matches.values(),key=lambda m:m[0])
+    if score >= .89:
+        return [dict(w,evidence=dict(models=sorted(matches),caption_anchors=[x[0] for x in cues],
+                                     time_reference="source_video_s")) for w in pair]
 
 
 def cached_readings(attempts, folder, fingerprint):
@@ -142,6 +181,7 @@ def adjudicate(transcript, clip_start, records=None, *, folder=None, fingerprint
     """Migrate legacy splits using observed parentage, never arbitrary temporal proximity."""
     from .asr_review import SpeechRows, _union
 
+    cache_name = getattr(transcript,"cache_name",None)
     review = transcript.review
     known = words(transcript, clip_start)
     events = list(review.get("acoustic_events", []))
@@ -154,6 +194,7 @@ def adjudicate(transcript, clip_start, records=None, *, folder=None, fingerprint
         parent = issue.get("event_bounds") or next(
             (p for p in parents if p[0] <= lo and hi <= p[1]), [lo,hi])
         groups[tuple(parent)].append(issue)
+    additions = []
     obligations = []
     pending = []
     for group, parts in groups.items():
@@ -175,6 +216,17 @@ def adjudicate(transcript, clip_start, records=None, *, folder=None, fingerprint
                                    and e.get("category") in {"digital_silence","quiet_boundary",
                                        "corroborated_nonlexical_event","covered_word_boundary"} for e in events):
                 continue
+            if options and parts[0].get("origin") == "gap_second_read":
+                readings = list(cached_readings(attempts, folder, fingerprint))
+                pair = prefix(span, known, readings, captions)
+                if pair and not any(w["start"] < pair[-1]["end"] and w["end"] > pair[0]["start"] for w in known):
+                    known.extend(pair)
+                    local = [dict(w,start=round(w["start"]-clip_start,4),end=round(w["end"]-clip_start,4)) for w in pair]
+                    additions.append(dict(start=local[0]["start"],end=local[-1]["end"],words=local,
+                                          text=" ".join(w["word"].strip() for w in local),
+                                          timing_evidence="word_evidence_fusion_v1"))
+                    disputed.extend(difference([span], [[pair[0]["start"],pair[-1]["end"]]]))
+                    continue
             if not options and anchors(span, known):
                 if readings is None:
                     readings = list(cached_readings(attempts, folder, fingerprint))
@@ -201,6 +253,11 @@ def adjudicate(transcript, clip_start, records=None, *, folder=None, fingerprint
             category = event["category"]
             decision = "covered_word_boundary" if category == "covered_word_boundary" else "nonlexical"
             obligations.append(obligation(event["bounds"], decision, category, evidence=[event]))
+    if additions:
+        from .asr_review import _absolute, _coverage, _duration
+        transcript = sorted([*transcript, *additions], key=lambda r:r["start"])
+        spans = _coverage(transcript)
+        review = dict(review,confirmed_seconds=_duration(spans),confirmed_spans=_absolute(spans,clip_start))
     for row in transcript:
         span = [round(clip_start+row[k],3) for k in ("start","end")]
         confirmed = words([row], clip_start)
@@ -209,9 +266,12 @@ def adjudicate(transcript, clip_start, records=None, *, folder=None, fingerprint
     result = dict(review, intervals=pending, obligations=obligations, acoustic_events=events)
     if review.get("intervals") and not pending:
         result["status"] = "success" if transcript else "no_speech_confirmed"
-    if result == review:
+    if not additions and result == review:
         return transcript
     updated = SpeechRows(transcript, result)
-    if hasattr(transcript, "cache_name"):
-        updated.cache_name = transcript.cache_name
+    if cache_name:
+        updated.cache_name = cache_name
+    if additions:
+        # Rebuild context for earlier events too. Recovered words are now occupied.
+        return adjudicate(updated, clip_start, records, folder=folder, fingerprint=fingerprint)
     return updated

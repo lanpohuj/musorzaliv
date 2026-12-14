@@ -75,3 +75,27 @@ class Obligations(unittest.TestCase):
         result = ar.adjudicate(rows,10.)
         self.assertFalse(ar.blocks_dubbing(dict(asr_review=result.review),automatic=True))
         self.assertFalse(result.review["obligations"][0]["requires_dubbing"])
+
+    def test_pause_between_two_anchored_words_requires_two_models_and_captions(self):
+        from pipeline.speech_obligation import boundary
+        pair = [dict(word="come", start=1., end=1.3), dict(word="here", start=1.7,end=2.)]
+        read = [dict(pair[0],end=1.4,probability=.97),dict(pair[1],start=1.6,probability=.95)]
+        caps = [dict(word=w["word"],source_video_s=w["start"]) for w in pair]
+        cases = [("small",read),("large",read)]
+        self.assertIsNone(boundary([1.3,1.7],pair,cases[:1],caps))
+        self.assertIsNone(boundary([1.3,1.7],pair,cases,[]))
+        self.assertIsNotNone(boundary([1.3,1.7],pair,cases,caps))
+        extra = dict(word="not",start=1.45,end=1.47,probability=.2)
+        self.assertIsNone(boundary([1.3,1.7],pair,cases+[("third",[extra])],caps))
+
+    def test_two_word_prefix_restored_without_moving_existing_tail(self):
+        from pipeline.speech_obligation import prefix
+        def row(w,s,e):
+            return dict(word=w,start=s,end=e,probability=.95)
+        words = [row("bring",1.,1.3),row("it",1.3,1.5),row("back",1.5,2.)]
+        caps = [dict(word=w["word"],source_video_s=w["start"]) for w in words]
+        reads = [("one",words),("two",words)]
+        self.assertIsNone(prefix([.8,1.49],words[2:],reads[:1],caps))
+        self.assertIsNone(prefix([.8,1.49],words[2:],reads,[]))
+        self.assertEqual([w["word"] for w in prefix([.8,1.49],words[2:],reads,caps)],["bring","it"])
+        self.assertIsNone(prefix([.8,1.49],words[2:],reads+[("other",[row("not",1.,1.3)])],caps))
