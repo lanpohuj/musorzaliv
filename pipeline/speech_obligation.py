@@ -106,7 +106,52 @@ def boundary(span, known, readings, captions=(), *, require_pair=False):
                 anchors=pair, corroboration=sorted(supporting))
 
 
-def prefix(span, known, readings, captions):
+def cached_zip_words(attempts, folder, fingerprint):
+    import json
+    if not folder or not fingerprint:
+        return
+    for attempt in attempts:
+        for variant in attempt.get("evidence", {}).get("variants", []):
+            name = (variant.get("zipformer") or {}).get("cache") or ""
+            if not re.fullmatch(r"zipformer-[a-f0-9]{20}\.json", name):
+                continue
+            try:
+                data = json.loads((Path(folder)/name).read_text())
+                audio = data["provenance"]["audio"]
+                if audio["source_sha256"] == fingerprint and audio == variant["provenance"]:
+                    for w in data["words"]:
+                        yield dict(word=w["word"], start=round(audio["bounds"][0]+w["start"], 3))
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
+
+
+def single_prefix(span, tail, readings, cues, zip_words):
+    """Timed Zipformer onset plus a caption pair and two Whisper models' word pairs."""
+    onset, expected = cues[0]
+    lo, hi = span
+    if not expected or not any(tuple(tokens(z["word"])) == expected and abs(z["start"]-onset) <= .12
+                               for z in zip_words):
+        return None
+    matches = {}
+    for model, decoded in readings:
+        for w in decoded:
+            if (w["start"] < hi and w["end"] > onset-.12 and tuple(tokens(w["word"])) not in {expected, cues[1][1]}
+                    and (any(facts(w["word"]).values()) or (w.get("probability") or 0) >= .86)):
+                return None
+        for a,b in zip(decoded, decoded[1:]):
+            if (tuple(tokens(a["word"])) == expected and tuple(tokens(b["word"])) == cues[1][1]
+                    and lo <= a["start"] < hi and abs(a["start"]-onset) <= .19
+                    and abs(a["end"]-hi) <= .05 and abs(b["start"]-hi) <= .05
+                    and round(abs(b["end"]-tail["end"]), 4) <= .12
+                    and (a.get("probability") or 0) >= .60 and (b.get("probability") or 0) >= .90):
+                matches[model] = a
+    if len(matches) >= 2:
+        word = min(matches.values(),key=lambda w:abs(w["start"]-onset))
+        return [dict(word,end=hi,evidence=dict(models=sorted(matches)+["zipformer"],
+                     caption_anchors=[s for s,_ in cues],time_reference="source_video_s"))]
+
+
+def prefix(span, known, readings, captions, *, zip_words=()):
     """Recover consecutive caption words immediately before a timed, known continuation."""
     lo, hi = span
     tail = next((w for w in known if hi <= w["start"] <= hi+.04), None)
@@ -114,6 +159,11 @@ def prefix(span, known, readings, captions):
         return None
     cues = sorted({(c["source_video_s"], tuple(tokens(c["word"]))) for c in captions
                    if lo <= c["source_video_s"] <= tail["start"]+.06})
+    aligned = sorted({(c["source_video_s"], tuple(tokens(c["word"]))) for c in captions
+                      if lo <= c["source_video_s"] < tail["end"]})
+    if (len(aligned) == 2 and list(aligned[-1][1]) == tokens(tail["word"])
+            and abs(aligned[-1][0]-tail["start"]) <= .21):
+        return single_prefix(span, tail, readings, aligned, zip_words)
     if len(cues) != 3 or list(cues[-1][1]) != tokens(tail["word"]):
         return None
     matches = {}
@@ -218,7 +268,8 @@ def adjudicate(transcript, clip_start, records=None, *, folder=None, fingerprint
                 continue
             if options and parts[0].get("origin") == "gap_second_read":
                 readings = list(cached_readings(attempts, folder, fingerprint))
-                pair = prefix(span, known, readings, captions)
+                pair = prefix(span, known, readings, captions,
+                              zip_words=cached_zip_words(attempts, folder, fingerprint))
                 if pair and not any(w["start"] < pair[-1]["end"] and w["end"] > pair[0]["start"] for w in known):
                     known.extend(pair)
                     local = [dict(w,start=round(w["start"]-clip_start,4),end=round(w["end"]-clip_start,4)) for w in pair]

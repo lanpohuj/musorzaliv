@@ -99,3 +99,17 @@ class Obligations(unittest.TestCase):
         self.assertIsNone(prefix([.8,1.49],words[2:],reads,[]))
         self.assertEqual([w["word"] for w in prefix([.8,1.49],words[2:],reads,caps)],["bring","it"])
         self.assertIsNone(prefix([.8,1.49],words[2:],reads+[("other",[row("not",1.,1.3)])],caps))
+
+    def test_single_prefix_requires_aligned_zipformer_and_two_decoders(self):
+        from pipeline.speech_obligation import prefix
+        before = dict(word="bring",start=1.,end=1.3,probability=.73)
+        tail = dict(word="it",start=1.3,end=1.6,probability=.97)
+        cues = [dict(word=w["word"],source_video_s=w["start"]) for w in [before,tail]]
+        reads = [("one",[before,tail]), ("two",[before,tail])]
+        def recover(z, models=reads):
+            return prefix([.8,1.3],[tail],models,cues,zip_words=z)
+        self.assertIsNone(recover([]))
+        self.assertIsNone(recover([before],reads[:1]))
+        self.assertIsNone(recover([dict(before,start=.4)]))
+        self.assertIsNone(recover([before],reads+[("other",[dict(before,word="not")])]))
+        self.assertEqual(recover([before])[0]["word"],"bring")
