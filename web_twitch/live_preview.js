@@ -140,6 +140,8 @@ function normalizeCaptionDisplayText(text) {
     "₽":"рублей","£":"фунтов","+":"плюс","№":"номер"};
   return text.normalize("NFC")
     .replace(/(^|[\s([{])[-−](?=[0-9])/gu,"$1минус ")
+    .replace(/\$\s*([0-9]+(?:,[0-9]{3})*(?:[.,][0-9]{1,2})?)(?![0-9]|[.,][0-9])/g,
+      (_, amount) => amount.replace(/,(?=[0-9]{3}(?![0-9]))/g, " ") + " долларов")
     .replace(/[0-9]+(?:[.,][0-9]+)+/g, value =>
       (value.match(/[.,]/g) || []).length === 1 ? value.replace(/[.,]/g," запятая ") : value)
     .replace(/[^\p{L}\p{M}\p{N}]/gu, char => symbols[char] ? " " + symbols[char] + " " : " ")

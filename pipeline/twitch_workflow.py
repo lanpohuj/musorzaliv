@@ -3373,6 +3373,8 @@ class Job:
             title = (clip.get("overlay_title") or {}).get("text") or ""
             if title != normalize_caption_display_text(title):
                 key.append("title-without-punctuation-v1")
+            if re.search(r"\$\s*[0-9]", title):
+                key.append("usd-display-v2")
         if version >= 6:
             key.append(effective(data, clip))
             if effective(data, clip) and GROUPED_NUMBER.search((clip.get("overlay_title") or {}).get("text", "")):

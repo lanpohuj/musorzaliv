@@ -18,6 +18,8 @@ class CaptionDisplayTests(TestCase):
         from pipeline.caption_display import normalize_caption_display_text as clean
 
         examples = (
+            ("Перевод $5,000", "Перевод 5 000 долларов"), ("$2500", "2500 долларов"),
+            ("$1,250.50", "1 250 запятая 50 долларов"),
             ("Четвёртое:", "Четвёртое"), ("Привет, мир!", "Привет мир"), ("Что?!", "Что"),
             ("20%", "20 процентов"), ("27\u202f000 долларов.", "27 000 долларов"),
             ("ГТА-6", "ГТА 6"), ("«Лусия», (ты где?)", "Лусия ты где"),
@@ -68,7 +70,7 @@ class CaptionDisplayTests(TestCase):
             dict(text="20%", start=.24, end=.5),
             dict(text="…", start=.5, end=.6),
             dict(text="ГТА-6", start=.6, end=.8),
-            dict(text="От 1,05 до 27 000.", start=.8, end=1.2),
+            dict(text="От 1,05 до $27,000.", start=.8, end=1.2),
         ]
         js = """
 const fs = require("node:fs");
@@ -86,7 +88,7 @@ console.log(JSON.stringify(vm.runInContext(code + `
             ["node", "-e", js, str(root/"web_twitch/live_preview.js"), json.dumps(words)], text=True))
         self.assertEqual(result["clean"], [normalize_caption_display_text(w["text"]) for w in words])
         self.assertEqual(result["events"], [[0.,.24,"Ёлка"], [.24,.5,"20 процентов"], None,
-                                           [.6,.8,"ГТА 6"], [.8,1.2,"От 1 запятая 05 до 27 000"]])
+                                           [.6,.8,"ГТА 6"], [.8,1.2,"От 1 запятая 05 до 27 000 долларов"]])
 
     def test_phrase_and_legacy_paths_have_no_visible_punctuation_or_empty_events(self):
         from pipeline.subtitles import SubtitleGenerator

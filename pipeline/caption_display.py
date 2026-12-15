@@ -13,6 +13,10 @@ SPOKEN_SYMBOLS = {
 def normalize_caption_display_text(text: str) -> str:
     text = unicodedata.normalize("NFC", text)
     text = re.sub(r"(^|[\s([{])[-−](?=[0-9])", r"\1минус ", text)
+    # Dollar-prefixed US amounts group thousands with commas. Keep the
+    # decimal part for the same punctuation-free rendering as ordinary numbers.
+    text = re.sub(r"\$\s*([0-9]+(?:,[0-9]{3})*(?:[.,][0-9]{1,2})?)(?![0-9]|[.,][0-9])",
+                  lambda m: re.sub(r",(?=[0-9]{3}(?![0-9]))", " ", m[1]) + " долларов", text)
     # Spell out a single decimal delimiter. Dot-separated dates keep all parts.
     text = re.sub(r"[0-9]+(?:[.,][0-9]+)+",
                   lambda m: re.sub(r"[.,]", " запятая ", m[0])
