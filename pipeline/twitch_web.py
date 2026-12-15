@@ -1157,7 +1157,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             if action == "scenes":
                 if state["status"] not in {"done", "review"} or state.get("river_uncertain"):
                     raise media.EditError("Перемонтаж доступен после завершения текущей обработки.")
-                selected = [c["id"] for c in state["clips"] if c["selected"] and (c.get("block_audio") or c.get("spoken"))
+                selected = [c["id"] for c in state["clips"] if c["selected"] and (c.get("block_audio") or c.get("spoken") or c.get("tts_issues"))
                             and (options.prepare_clip_ids is None or c["id"] in options.prepare_clip_ids)]
                 if not selected or not state.get("source") or not job.source.is_file():
                     raise media.EditError("Нет сохранённых дублей для перемонтажа.")

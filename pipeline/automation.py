@@ -314,7 +314,7 @@ def run(job):
             notice = f"Новых монтажей: {count}. Исходные клипы сохранены."
             if failures:
                 notice += f" Не прошли проверку: {failures}."
-            done = state.get("previous") == "done"
+            done = state.get("previous") == "done" and not state.get("auto_issues") and not failures
             job.update(status="done" if done else "review", auto_stage="finished" if done else "blocked",
                        production_status="completed" if done else "partial_result" if job.read().get("files") else "unresolved",
                        error=notice if failures or not done else None, progress=None,

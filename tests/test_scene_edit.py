@@ -208,6 +208,11 @@ class SceneEdit(unittest.TestCase):
                 automation.run(job)
             self.assertEqual(publish.call_args.args[1], ["a"])
             self.assertEqual(job.read()["status"], "done")
+            job.update(auto_stage="scenes", prepare_focus_ids=["a"], auto_issues=[dict(id="b")])
+            with patch("pipeline.scene_edit.publish", return_value=[]):
+                automation.run(job)
+            self.assertEqual(job.read()["status"], "review")
+            self.assertEqual(job.read()["production_status"], "partial_result")
 
     def test_numbered_reset_and_next_topic_preserve_payoff(self):
         from pipeline.scene_edit import opening_blocks
@@ -230,3 +235,40 @@ class SceneEdit(unittest.TestCase):
             for wrong in ("Платите " + words + " долларов", "Не платите 11 тысяч долларов",
                           "Не платите 21,5 тысячи долларов", "Не платите 100 долларов"):
                 self.assertEqual(final_mix_verdict(expected, wrong, wrong, None), "critical_conflict")
+
+    def test_shared_row_split_requires_proven_sentence_boundary(self):
+        from pipeline.scene_edit import scene_row
+        from pipeline.twitch_media import EditError
+        words = [dict(word=w, start=i, end=i+1) for i,w in enumerate(["We","left.","Next","story."])]
+        row = dict(start=0, end=4, text="We left. Next story.", words=words)
+        self.assertEqual(scene_row(row,2,4)["text"], "Next story.")
+        self.assertEqual(scene_row(row,0,2)["words"], words[:2])
+        for start in (1, 2.5):
+            with self.assertRaises(EditError):
+                scene_row(row,start,4)
+        with self.assertRaises(EditError):
+            scene_row(dict(row, text="We never left. Next story."),2,4)
+        self.assertEqual(len(row["words"]),4)
+
+    def test_scene_with_audio_padding_is_not_repeated(self):
+        from pipeline.scene_edit import already_edited
+        child = dict(id="b",scene_parent="a",start=5.,end=8.12)
+        self.assertTrue(already_edited(dict(clips=[child],scene_edits=[
+            dict(parent="a",clip_id="b",source_video_s=[5.,8.])]), "a",5.,8.))
+        self.assertFalse(already_edited(dict(clips=[child]),"a",5.,9.))
+
+    def test_failed_intro_requires_independent_anchor_and_verified_remainder(self):
+        from pipeline.scene_edit import after_intro
+        blocks = [dict(id=str(i),source_start=i*2.,source_end=i*2.+1.9,source_text=text,
+                       coverage_status="equivalent", timing_status="ready") for i,text in enumerate(
+                       ["And one more for today.", "When you arrive, look up.", "There is the surprise."])]
+        blocks[0]["timing_status"]="NEEDS_TIMING_REVIEW"
+        c=dict(start=10,end=16,translation_blocks=blocks,tts_issues=[dict(semantic_ids=["0"])],
+               story=dict(publish=True,hook_at=12,event_start=13,action_end=15,
+                          exact_review=dict(publish=True,payoff_at=4.5)))
+        self.assertEqual(after_intro(c), blocks[1:])
+        blocks[0]["source_text"]="Don't forget the ticket."
+        self.assertFalse(after_intro(c))
+        blocks[0]["source_text"]="And one more for today."
+        blocks[2]["timing_status"]="NEEDS_TIMING_REVIEW"
+        self.assertFalse(after_intro(c))
