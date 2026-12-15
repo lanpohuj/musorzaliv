@@ -179,3 +179,32 @@ class SceneEdit(unittest.TestCase):
         self.assertFalse(matches_transcript(blocks, [dict(text="I did leave.")]))
         self.assertFalse(matches_transcript([dict(blocks[0], coverage_status="pending")],
                                             [dict(text="I did not leave.")]))
+
+    def test_recut_existing_verified_edit_only_at_complete_block(self):
+        from pipeline.scene_edit import opening_blocks
+        rows = [dict(start=i*4, end=i*4+4, text=t) for i,t in enumerate(
+            ["We picked up a gold", "watch and left.", "Next we found the key."])]
+        blocks = [dict(source_start=0,source_end=4),dict(source_start=4,source_end=25)]
+        item = dict(start=4, end=29, translation_blocks=blocks,
+                    story=dict(hook_at=9, event_start=10, context_start=4, exact_review=dict(publish=True)))
+        self.assertEqual(opening_blocks(item, rows), blocks[1:])
+        blocks[1]["source_start"] = 5
+        self.assertFalse(opening_blocks(item, rows))
+        item["story"] = {}
+        self.assertFalse(opening_blocks(item, rows))
+
+    def test_scene_action_includes_verified_original_and_keeps_done(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from unittest.mock import patch
+        from pipeline import automation, twitch_editor
+        from pipeline.twitch_workflow import Job
+        with TemporaryDirectory() as root:
+            job = Job(Path(root), Path(root)/"out")
+            twitch_editor.write_json(job.record, dict(auto_stage="scenes", previous="done",
+                prepare_focus_ids=["a"], studio_finalize=True, clips=[dict(id="a")], files=["a.mp4"]))
+            with patch.object(automation, "current_batch_export", return_value=True), \
+                    patch("pipeline.scene_edit.publish", return_value=[]) as publish:
+                automation.run(job)
+            self.assertEqual(publish.call_args.args[1], ["a"])
+            self.assertEqual(job.read()["status"], "done")

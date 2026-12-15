@@ -165,7 +165,8 @@ def prepare(worker, data, parent, chosen, events):
     if transcript[0]["start"] < -.001 or transcript[-1]["end"] > length+.001:
         raise media.EditError("Граница пересекает реплику.")
     source = dub_timing.speech_intervals(transcript, length)
-    title = scene_title(takes[0][1]["russian"])
+    title = (normalize_caption_display_text(parent["overlay_title"]["text"])
+             if parent.get("trim_opening") else scene_title(takes[0][1]["russian"]))
     if any(coverage.dependent_fragment(block) for block in chosen):
         raise media.EditError("Фрагмент требует перевода вместе с соседней репликой.")
     key = editor.stable_id(["scene-v1", parent["id"], parent["source_sha256"], start, end,
@@ -222,6 +223,52 @@ def prepare(worker, data, parent, chosen, events):
     return clip
 
 
+def opening_blocks(parent, speech):
+    """Re-evaluate completed edits made before full-recording opening checks."""
+    from .story_analysis import clean_opening
+    story = parent.get("story") or {}
+    if (not (story.get("exact_review") or {}).get("publish")
+            or not {"hook_at", "event_start", "context_start"} <= story.keys()
+            or parent["start"] != story["context_start"] or parent["end"] != story.get("end_at", parent["end"])):
+        return []
+    start = clean_opening(parent, speech)["start"]
+    blocks = parent["translation_blocks"]
+    if start > parent["start"]:
+        for i, block in enumerate(blocks[1:], 1):
+            if abs(parent["start"] + block["source_start"] - start) <= .35:
+                return blocks[i:]
+    return []
+
+
+def completed_edit(worker, data, parent, entry):
+    from .automation import current_batch_export
+    if not current_batch_export(worker, data, parent, entry):
+        return None
+    signature = [parent["source_sha256"], editor.LocalSpeech().provenance("en" if data.get("vod") else None, True)]
+    key = editor.stable_id([signature, "story-map-v1"])
+    timeline = editor.read_json(worker.folder / f"timeline-{key}.json") or {}
+    chosen = opening_blocks(parent, timeline.get("speech", []))
+    if not chosen:
+        return None
+    # Resolve exact takes from the verified render. Never choose by mtime.
+    spoken = {t["translation_id"]: t for t in parent["spoken"]}
+    receipts = {}
+    for path in (worker.folder / parent["id"]).glob("*.wav"):
+        if not re.fullmatch("[a-f0-9]{20}", path.stem):
+            continue
+        record = editor.read_json(path.with_suffix(".json")) or {}
+        turn = record.get("turn", {})
+        uid = turn.get("translation_id")
+        if uid not in spoken or any(turn.get(k) != spoken[uid].get(k) for k in
+                                    ("start", "end", "english", "russian", "heard_words", "tts_voice_id")):
+            continue
+        if uid in receipts and receipts[uid]["sha256"] != record.get("wav_sha256"):
+            return None
+        receipts[uid] = dict(status="verified", block_id=uid, wav=path.name, sha256=record.get("wav_sha256"),
+                             delivered_text=turn["russian"], captions=spoken[uid]["output_captions"])
+    return dict(parent, block_audio=receipts, translation_blocks=chosen, trim_opening=True)
+
+
 def publish(worker, focus):
     """Use normal preview/manifest/export gates. Originals remain selected and editable."""
     data = worker.read()
@@ -232,16 +279,23 @@ def publish(worker, focus):
     manifest = (editor.read_json(worker.output/"manifest.json") or {}).get("clips", {})
     results = []
     for parent in data["clips"]:
-        if (parent["id"] not in focus or parent["id"] in manifest or not parent["selected"]
+        if (parent["id"] not in focus or not parent["selected"]
                 or parent.get("scene_parent") or parent.get("caption_edits") or parent.get("cameras")
-                or not parent.get("block_audio")
+                or not (parent.get("block_audio") or parent.get("spoken"))
                 or parent.get("source_sha256") != source_hash(worker.source)):
             continue
         issues = (parent.get("asr_review") or {}).get("intervals")
-        if not issues:
+        if parent["id"] in manifest:
+            if issues or not parent.get("spoken") or not parent.get("overlay_title") or not parent.get("story"):
+                continue
+            parent = completed_edit(worker, data, parent, manifest[parent["id"]])
+            if not parent:
+                continue
+        elif not issues or not parent.get("block_audio"):
             continue
         blocks = parent.get("translation_blocks", [])
-        for i,j in scenes(blocks):
+        ranges = [(0, len(blocks))] if parent.get("trim_opening") else scenes(blocks)
+        for i,j in ranges:
             chosen = blocks[i:j]
             bounds = [(round(parent["start"]+b["source_start"],3), round(parent["start"]+b["source_end"],3))
                       for b in chosen]
@@ -249,7 +303,7 @@ def publish(worker, focus):
             if any(c.get("scene_parent") == parent["id"] and c["start"] == lo and c["end"] == hi
                    for c in worker.read()["clips"]):
                 continue
-            events = [e for e in issues if e["source_start"] < hi and e["source_end"] > lo]
+            events = [e for e in (issues or []) if e["source_start"] < hi and e["source_end"] > lo]
             pauses = [(a[1],b[0]) for a,b in zip(bounds,bounds[1:])]
             result = dict(parent=parent["id"], source_video_s=[lo,hi])
             results.append(result)

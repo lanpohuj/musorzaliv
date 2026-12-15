@@ -295,7 +295,7 @@ def run(job):
     worker = Worker(job.folder, job.output.parent)
     state = job.read()
     focus = state.get("prepare_focus_ids")
-    if state.get("studio_finalize") and focus is not None:
+    if state.get("studio_finalize") and focus is not None and state.get("auto_stage") != "scenes":
         manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
         focus = [c["id"] for c in state["clips"] if c["id"] in focus
                  and not current_batch_export(worker, state, c, manifest.get(c["id"]))]
@@ -314,8 +314,10 @@ def run(job):
             notice = f"Новых монтажей: {count}. Исходные клипы сохранены."
             if failures:
                 notice += f" Не прошли проверку: {failures}."
-            job.update(status="review", auto_stage="blocked", production_status="partial_result"
-                       if job.read().get("files") else "unresolved", error=notice, progress=None,
+            done = state.get("previous") == "done"
+            job.update(status="done" if done else "review", auto_stage="finished" if done else "blocked",
+                       production_status="completed" if done else "partial_result" if job.read().get("files") else "unresolved",
+                       error=notice if failures or not done else None, progress=None,
                        prepare_focus_ids=None, studio_finalize=False, batch_active_clip=None,
                        reuse_translations_only=False, recovery_cache_only=False)
             return
