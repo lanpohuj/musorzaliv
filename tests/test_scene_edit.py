@@ -208,3 +208,15 @@ class SceneEdit(unittest.TestCase):
                 automation.run(job)
             self.assertEqual(publish.call_args.args[1], ["a"])
             self.assertEqual(job.read()["status"], "done")
+
+    def test_numbered_reset_and_next_topic_preserve_payoff(self):
+        from pipeline.scene_edit import opening_blocks
+        rows = [dict(source_start=i*4., source_end=i*4.+3.9, source_text=t) for i,t in enumerate([
+            "Remember to take care.", "Number three, call the manager.", "She tells you who won.",
+            "Next two are about the prizes."])]
+        story = dict(context_start=10, hook_at=13.7, event_start=15, action_end=21, reaction_at=None,
+                     exact_review=dict(publish=True, hook_at=3.6, payoff_at=10))
+        item = dict(start=10, end=26, translation_blocks=rows, story=story)
+        self.assertEqual(opening_blocks(item, []), rows[1:-1])
+        story.update(event_start=10, reaction_at=24)
+        self.assertEqual(opening_blocks(item, []), [])

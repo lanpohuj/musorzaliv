@@ -148,6 +148,12 @@ def prepare(worker, data, parent, chosen, events):
     offset = chosen[0]["source_start"]
     start = round(parent["start"]+offset, 3)
     end = round(parent["start"]+chosen[-1]["source_end"], 3)
+    if parent.get("trim_opening"):
+        # A verified take can extend into the following silence. Preserve all samples.
+        end = max(end, round(parent["start"] + takes[-1][1]["end"] + .001, 3))
+        if end > parent["end"] or any(b["source_start"] < end-parent["start"]-.001
+                                    for b in parent["following_blocks"]):
+            raise media.EditError("Дубль пересекает следующую тему.")
     length = end-start
     rows = editor.read_json(root / parent["transcript_file"])
     if not rows or not 0 <= start < end <= data["source_info"]["duration"]+.001:
@@ -233,11 +239,27 @@ def opening_blocks(parent, speech):
         return []
     start = clean_opening(parent, speech)["start"]
     blocks = parent["translation_blocks"]
-    if start > parent["start"]:
-        for i, block in enumerate(blocks[1:], 1):
-            if abs(parent["start"] + block["source_start"] - start) <= .35:
-                return blocks[i:]
-    return []
+    exact = story["exact_review"]
+    lo, hi = 0, len(blocks)
+    for i, block in enumerate(blocks[1:], 1):
+        at = parent["start"] + block["source_start"]
+        text = block.get("source_text", "")
+        # Two independent estimates of the hook must point at the same chapter.
+        numbered = (re.match(r"Number (?:[0-9]+|one|two|three|four|five|six|seven|eight|nine|ten)[,.] ", text, re.I)
+                    and abs(story["hook_at"] - at) <= 1 and at <= story["event_start"]
+                    and abs(exact.get("hook_at", -10) - block["source_start"]) <= 1
+                    and blocks[i-1]["source_text"].endswith((".", "!", "?")))
+        if (start > parent["start"] and abs(at-start) <= .35) or numbered:
+            lo = i
+            break
+    if len(blocks) - lo >= 3 and re.match(
+            r"(?:the )?next (?:[0-9]+|two|three|four|five) are (?:all )?about ", blocks[-1].get("source_text", ""), re.I):
+        stop = parent["start"] + blocks[-2]["source_end"]
+        if (stop > max(story.get("action_end", parent["end"]), story.get("reaction_at") or 0,
+                       parent["start"] + exact.get("payoff_at", parent["end"] - parent["start"]))
+                and blocks[-2]["source_text"].endswith((".", "!", "?"))):
+            hi -= 1
+    return blocks[lo:hi] if lo or hi < len(blocks) else []
 
 
 def completed_edit(worker, data, parent, entry):
@@ -266,7 +288,9 @@ def completed_edit(worker, data, parent, entry):
             return None
         receipts[uid] = dict(status="verified", block_id=uid, wav=path.name, sha256=record.get("wav_sha256"),
                              delivered_text=turn["russian"], captions=spoken[uid]["output_captions"])
-    return dict(parent, block_audio=receipts, translation_blocks=chosen, trim_opening=True)
+    following = parent["translation_blocks"][parent["translation_blocks"].index(chosen[-1])+1:]
+    return dict(parent, block_audio=receipts, translation_blocks=chosen, trim_opening=True,
+                following_blocks=following)
 
 
 def publish(worker, focus):
