@@ -220,3 +220,13 @@ class SceneEdit(unittest.TestCase):
         self.assertEqual(opening_blocks(item, []), rows[1:-1])
         story.update(event_start=10, reaction_at=24)
         self.assertEqual(opening_blocks(item, []), [])
+
+    def test_numeric_thousands_in_final_mix(self):
+        from pipeline.dub_timing import final_mix_verdict
+        for amount, words in [("100 000", "100 тысяч"), ("21 000", "21 тысяча"), ("32 000", "32 тысячи")]:
+            expected = "Не платите " + amount + " долларов"
+            heard = "Не платите " + words + " долларов"
+            self.assertEqual(final_mix_verdict(expected, heard, heard, None), "equivalent")
+            for wrong in ("Платите " + words + " долларов", "Не платите 11 тысяч долларов",
+                          "Не платите 21,5 тысячи долларов", "Не платите 100 долларов"):
+                self.assertEqual(final_mix_verdict(expected, wrong, wrong, None), "critical_conflict")

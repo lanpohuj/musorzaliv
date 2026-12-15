@@ -312,6 +312,16 @@ def final_speech_windows(timeline):
             for t in turns]
 
 
+def _numeric_thousands(text):
+    """Canonicalize integer thousands in an ASR reading, never in the delivered script."""
+    from .speech_integrity import spoken_number_text
+    normalized = spoken_number_text(text)
+    if "десятичнаядоля" in normalized:
+        return normalized
+    return re.sub(r"(?<![\w.,])([1-9][0-9]{0,2})\s+тысяч(?:а|и|у)?\b",
+                  lambda match: str(int(match[1])*1000), normalized, flags=re.I)
+
+
 def final_mix_verdict(expected, primary, alternate, measurements, *, equivalent=False, source=""):
     from .translation_coverage import semantic_issue
     if source and semantic_issue(source, expected):
@@ -324,6 +334,14 @@ def final_mix_verdict(expected, primary, alternate, measurements, *, equivalent=
     normalized = re.sub(r"\b(как бы(?: \w+){0,2}) ни\b", r"\1 не", expected, flags=re.I)
     if normalized != expected and all(tokens(text) == tokens(normalized) for text in (primary, alternate)):
         return "equivalent"
+    if primary and alternate and any(re.search(r"\d\s+тысяч", t, re.I) for t in (expected, primary, alternate)):
+        # Both decoders must agree on all critical tokens. At least one must
+        # reproduce the entire normalized sentence with the quantity in place.
+        target = _numeric_thousands(expected)
+        variants = [_numeric_thousands(t) for t in (primary, alternate)]
+        if (all(critical_tokens(v) == critical_tokens(target) for v in variants)
+                and any(tokens(v) == tokens(target) for v in variants)):
+            return "equivalent"
     facts = critical_tokens(expected)
     readings = [critical_tokens(text) for text in (primary, alternate) if text]
     if len(readings) == 2 and readings[0] == readings[1] and readings[0] != facts:
