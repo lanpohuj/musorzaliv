@@ -233,7 +233,7 @@ function studioLiveCanvas(canvas, media, config, values, title, position) {
   const preserving = video.fit === "preserve" || (mode === "title_only" && !["camera","cover"].includes(video.fit));
   const safe = config?.safe_areas[video.safe_area] || [48,1010,200,1510];
   const width = Math.min(safe[1]-safe[0], style.width);
-  const text = mode === "subtitles_only" ? "" : title.trim().replace(/\s+/g, " ");
+  const text = mode === "subtitles_only" ? "" : normalizeCaptionDisplayText(title);
   const layout = studioWrapTitle(ctx, text, style, width);
   const cameraSpan = !explicit && !preserving && !["cover","classic","clean"].includes(video.fit)
     && config?.cameras.find(([lo, hi]) => position >= lo && position < hi);

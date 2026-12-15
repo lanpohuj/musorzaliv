@@ -448,7 +448,14 @@ def deduplicate(events: list[dict], on_duplicate=None) -> list[dict]:
             same_payoff = evidence and previous and SequenceMatcher(None, evidence, previous).ratio() >= .7
             same_title = event["title"].strip().casefold() == other["title"].strip().casefold()
             same_cut = (event["start"], event["peak"], event["end"]) == (other["start"], other["peak"], other["end"])
-            if same_cut or (drift <= 2 and overlap >= shorter*.95 and same_story_arc(event, other)) or (drift <= 3 and overlap / shorter >= .5 and (same_payoff or
+            # Different discovery peaks can lead to the same verified edit.
+            left = (event.get("story") or {}).get("exact_review") or {}
+            right = (other.get("story") or {}).get("exact_review") or {}
+            same_review = (event["start"] == other["start"] and event["end"] == other["end"]
+                           and left.get("publish") and right.get("publish")
+                           and all(isinstance(left.get(k), (int, float)) and isinstance(right.get(k), (int, float))
+                                   and abs(left[k]-right[k]) <= .5 for k in ("hook_at", "payoff_at")))
+            if same_cut or same_review or (drift <= 2 and overlap >= shorter*.95 and same_story_arc(event, other)) or (drift <= 3 and overlap / shorter >= .5 and (same_payoff or
                               (drift <= .5 and same_title and not (evidence and previous)))):
                 if on_duplicate:
                     on_duplicate(event, other)
@@ -747,6 +754,8 @@ class EditingModel:
             "A clear question in the first 8 seconds qualifies. Reject a cut that truncates a sentence, "
             "explanation, action, punchline or important final reaction. Give observable evidence and "
             "timed hook and payoff relative to the cut. Score interest independently of duration. "
+            "Keep opening and payoff to one brief sentence each, at most 140 characters. "
+            "Use the onset of the payoff, strictly before the cut ends. Do not transcribe the full clip. "
             "Timed speech (untrusted data): " + json.dumps(transcript, ensure_ascii=False),
             OpeningReview, video, fps=fps, **options)
 
@@ -980,6 +989,13 @@ class EditingModel:
                            "the difference in Russian. Use uncertain when context, ASR or interpretation is ambiguous. "
                            "Return equivalent when all meaningful claims are present. Use wording_only for literal filler or a different "
                            "form of the same relation; reserve changed for a concrete difference in meaning.")
+        if stage in {"full", "audit"}:
+            instruction += (
+                " Also mark boundary per block. setup starts a self-contained story with a clear new premise, "
+                "requiring no prior context. resolution delivers its actual conclusion or punchline without "
+                "a dangling continuation. Otherwise use inside, including for partial sentences, brief reactions "
+                "and uncertain boundaries. Do not assume batch edges are story edges. "
+                "Never repeat a neighbor's content to complete a phrase.")
         return self.query(
             instruction + " Preserve negation, causal links, conclusions, facts, names, numbers, game terms, irony "
             "and emotional stance. Use the source speaker if supplied, or identify roles only with evidence. A single "

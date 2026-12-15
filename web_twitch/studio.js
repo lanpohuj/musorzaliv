@@ -1832,11 +1832,12 @@ async function createLinkedJob(payload) {
   }
 }
 
-function newOptions() {
+function newOptions(youtube = false) {
   return {overlay_mode: $("new-overlay").value, automatic_mode: $("new-mode").value,
     dubbing: $("new-dub").checked, preset: $("new-preset").value,
     youtube_quality: $("new-youtube-quality").value,
-    start_when_ready: $("new-auto-start").checked, review_before_preparation:true,
+    start_when_ready: $("new-auto-start").checked, review_before_preparation:
+      !youtube || $("new-mode").value === "manual" || $("new-review").checked,
     budget_usd: $("new-budget").value === "" ? null : $("new-budget").valueAsNumber};
 }
 $("advanced-editor").addEventListener("toggle", () => { if (state.job) renderActions(); });
@@ -1847,7 +1848,9 @@ $("url-form").addEventListener("submit", event => {
     pendingFile = null;
     $("local-name").textContent = "MP4, MOV, MKV или WebM";
   } else if ($("url").value.trim()) {
-    perform(async () => apply(await createLinkedJob({url:$("url").value, ...newOptions()})));
+    const url = $("url").value.trim();
+    const youtube = /^(?:https?:\/\/)?(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)\//i.test(url);
+    perform(async () => apply(await createLinkedJob({url, ...newOptions(youtube)})));
   } else errorMessage("Вставьте ссылку или выберите файл.");
 });
 $("url").addEventListener("input", () => { pendingFile = null; $("local-name").textContent = "MP4, MOV, MKV или WebM"; });

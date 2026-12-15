@@ -235,6 +235,8 @@ function renderWorkspace(job) {
   const counts = ["Найдено: " + items.length, "Выбрано: " + selected.length, "Готово: " + ready.length];
   if (inProduction.length && job.status === "automating") counts.push("В обработке: " + inProduction.length);
   if (inProduction.length && retryScheduled) counts.push("Ожидают продолжения: " + inProduction.length);
+  const alternatives = job.clips.filter(c => c.scene_parent && studioExport(c));
+  if (alternatives.length) counts.push("Отдельных монтажей: " + alternatives.length);
   const countText = counts.join(" · ");
   if ($("workspace-counts").textContent !== countText) $("workspace-counts").textContent = countText;
   $("project-summary").hidden = false;

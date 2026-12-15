@@ -16,6 +16,37 @@ LEGACY_BUDGET_MESSAGE = "Достигнут общий лимит River и Fish 
 FISH_RATES = {"s3-pro": 15., "s3-pro-free": 0., "s2.1-pro": 15., "s2.1-pro-free": 0., "s2-pro": 15.}
 
 
+def production_forecast(limit, entries, reviewed, remaining, seconds, rate):
+    """Predict the two outstanding stages. This does not reserve or settle any money."""
+    paid = sum(row["usd"] for row in entries)
+    reviews = sum(row["usd"] for row in entries if row.get("operation") in {"StoryEdit", "OpeningReview"})
+    analysis = reviews * remaining / reviewed if reviewed else 0.
+    delivery = seconds * rate
+    return dict(defer=limit is not None and delivery > 0 and analysis > 0 and paid+delivery+analysis > limit,
+                analysis_usd=analysis, delivery_usd=delivery, spent_or_reserved_usd=paid, limit_usd=limit)
+
+
+def historical_delivery_rate(folder, state):
+    """Use matching audio jobs for planning only. Never import their ASR or receipts."""
+    total = seconds = 0.
+    for path in folder.parent.glob("*/automation-spend.json"):
+        if path.parent == folder:
+            continue
+        try:
+            old = read_json(path.parent/"job.json") or {}
+            if (old.get("status") != "done" or old.get("youtube_url") != state["youtube_url"]
+                    or old.get("voices") != state.get("voices") or not old.get("dubbing")):
+                continue
+            duration = sum(c["end"]-c["start"] for c in old["clips"] if c.get("selected") and c.get("preview_key"))
+            if duration > 0:
+                total += sum(row["usd"] for row in read_json(path).values()
+                             if row.get("operation") not in {"StoryEdit", "OpeningReview", "Scan", "Nominations"})
+                seconds += duration
+        except (OSError, ValueError, AttributeError, TypeError, KeyError):
+            continue
+    return total/seconds if seconds else 0.
+
+
 class BudgetExceeded(RiverAnalysisStop):
     pass
 
@@ -275,6 +306,19 @@ def run(job):
     blocked = None
     local_pending = state.get("river_uncertain")
     try:
+        if state["auto_stage"] == "scenes":
+            from .scene_edit import publish
+            results = publish(worker, focus or [])
+            count = sum(r["status"] == "exported" for r in results)
+            failures = sum(r["status"] == "failed" for r in results)
+            notice = f"Новых монтажей: {count}. Исходные клипы сохранены."
+            if failures:
+                notice += f" Не прошли проверку: {failures}."
+            job.update(status="review", auto_stage="blocked", production_status="partial_result"
+                       if job.read().get("files") else "unresolved", error=notice, progress=None,
+                       prepare_focus_ids=None, studio_finalize=False, batch_active_clip=None,
+                       reuse_translations_only=False, recovery_cache_only=False)
+            return
         if state.get("batch_editorial_titles") and focus is not None and state["auto_stage"] == "script":
             from . import twitch_editor as editor
             from .overlay import layers
@@ -466,6 +510,8 @@ def run(job):
                    if row["id"] not in focus and row["id"] not in already_exported] if focus is not None else
                   [dict(id=row["story_id"], title=row["title"], status="NEEDS_ATTENTION", reason=row["review_error"])
                    for row in state.get("story_map", {}).get("parts", []) if row.get("review_error")])
+        if focus is None:
+            issues.extend(state.get("analysis_failures", []))
         for clip in state["clips"]:
             if (not clip["selected"] or clip["id"] in exported or clip["id"] in already_exported
                     or (focus is not None and clip["id"] not in focus)):
@@ -527,6 +573,15 @@ def run(job):
             rows = production_operations.reconcile(dict(state, executed_recovery=worker.executed_recovery), issues, already_exported | exported.keys(), now=time())
             queued = production_operations.next_scheduled(rows)
             if issues and not queued:
+                from .scene_edit import publish
+                edits = publish(worker, {r["id"] for r in issues if focus is None or r["id"] in focus})
+                if edits:
+                    state = worker.read()
+                    files = list(dict.fromkeys([*files, *state.get("files", [])]))
+                    count = sum(r["status"] == "exported" for r in edits)
+                    if count:
+                        production_status = "partial_result"
+                        notice = f"Отдельных монтажей: {count}. Исходные клипы сохранены."
                 production_operations.save_previews(worker, state, issues)
             queue_changes = dict(production_operations=rows, recovery_operations=[], recovery_strategy=None)
         stopped = bool(queued and job.pause_marker.exists())

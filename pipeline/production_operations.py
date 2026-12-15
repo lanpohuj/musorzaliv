@@ -59,6 +59,7 @@ def independent_blocks(records, state, clip, intervals, *, now):
     """Route ready blocks to the regular script/preview worker, even under source review."""
     from .automation import FISH_RATES
     from .twitch_editor import FISH_MODEL
+    from .translation_coverage import dependent_fragment
     audio = clip.get("block_audio") or {}
     turns = {turn.get("translation_id"): turn for turn in clip.get("turns", [])}
     local = bool(state.get("recovery_cache_only"))
@@ -106,6 +107,8 @@ def independent_blocks(records, state, clip, intervals, *, now):
                         reason = "manual_translation_review"
                     elif any(row.get("input_revision") == identity for row in attempts):
                         reason = block.get("reason") or "translation_audit_exhausted"
+                elif dependent_fragment(block):
+                    reason = "needs_phrase_context"
                 elif receipt.get("status") == "uncertain_charge":
                     reason = "uncertain_charge"
                 elif not (state.get("voices") or {}).get(turn.get("role")):

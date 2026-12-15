@@ -101,6 +101,44 @@ def checked_story(plan, start, end, seed, speech):
                 reason=plan.hook, evidence=plan.payoff, kind=seed["kind"], cameras=[], story=story)
 
 
+def full_lines(item, speech, duration):
+    """Window ASR can truncate a turn. Expand on the full recording before verification."""
+    start, end = item["start"], item["end"]
+    flags = crossing_speech_edges(start, end, speech)
+    if not flags:
+        return item
+    lo = min([start] + [f["start"] for f in flags if f["edge"] == "start"])
+    hi = max([end] + [f["end"] for f in flags if f["edge"] == "end"])
+    story = item["story"]
+    if (not 0 <= lo < hi <= duration or story["hook_at"] - lo > 8 or hi-lo > MAX_STORY_SECONDS
+            or (hi-lo > NORMAL_MAX_SECONDS and not story.get("duration_explanation", "").strip())
+            or crossing_speech_edges(lo, hi, speech)):
+        return item
+    return dict(item, start=lo, end=hi, story=dict(story, context_start=lo, end_at=hi,
+                window_bounds=[start, end], source_line_expansion=flags))
+
+
+def clean_opening(item, speech):
+    """Remove a prior sentence tail on the source clock, before exact verification."""
+    lo, story = item["start"], item["story"]
+    for prev, row, following in zip(speech, speech[1:], speech[2:]):
+        if abs(row["start"] - lo) > .001:
+            continue
+        start = following["start"]
+        tail = row.get("text", "").strip()
+        if (0 <= lo - prev["end"] <= .25 and 0 <= start - row["end"] <= .5
+                and re.search(r"[a-zA-Z0-9,]$", prev.get("text", "").strip())
+                and re.fullmatch(r"[a-z][^.!?]*[.!?]", tail)
+                and re.match(r"(?:[A-Z]|[0-9]+[.])", following.get("text", "").strip())
+                and start <= min(story["hook_at"], story["event_start"])
+                and story["hook_at"] - start <= 3 and item["end"] - start >= 3
+                and (item["end"] - start >= 20 or story.get("duration_explanation", "").strip())):
+            return dict(item, start=start, story=dict(story, context_start=start,
+                        previous_context_start=lo, opening_edit="prior_sentence_tail"))
+        break
+    return item
+
+
 def crossing_speech_edges(start, end, source_speech, tolerance=.12):
     """Flag source-clock speech that a transcript clipped to the edit window cannot show."""
     return [dict(edge=edge, start=row["start"], end=row["end"])
@@ -131,6 +169,12 @@ def candidate_library(pool, completed, recommended, signals, verdicts):
                   else "Самостоятельная история подтверждена." if status == "recommended"
                   else "Ожидает подробной проверки.")
         story = {**(item.get("story") or {}), **(verdicts.get(key) or {})}
+        if status == "rejected" and review.get("rejection") in {None, "context"}:
+            story.pop("reason", None)
+        if review and review.get("rejection") == "provider_error":
+            status = "reserve"
+            reason = "Проверка не завершена, сервис вернул неполный ответ."
+            story.pop("reason", None)
         rows.append({**item, "source_start": seed["start"], "source_end": seed["end"], "status": status,
                      "review_reason": story.get("reason") or reason, "story": story,
                      "signals": signals.get(key, {})})

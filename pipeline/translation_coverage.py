@@ -34,7 +34,11 @@ class TextLine(BaseModel):
     text: str = Field(min_length=1, max_length=400)
 
 
+Boundary = Literal["setup", "inside", "resolution"]
+
+
 class FullLine(TextLine):
+    boundary: Boundary = "inside"
     speaker: Speaker
     emotion: Emotion
 
@@ -48,6 +52,7 @@ class AdaptedBatch(BaseModel):
 
 
 class Verdict(BaseModel):
+    boundary: Boundary = "inside"
     id: str
     status: Literal["equivalent", "changed", "uncertain", "wording_only"]
     source_quote: str
@@ -65,9 +70,21 @@ class OccurrenceAudit(BaseModel):
 NUMBERED_HOOK = re.compile(r"^[1-9][0-9]?\.(?=\s|$)")
 
 
+def dependent_fragment(block):
+    """Do not spend on a free-standing function word while its context is disputed."""
+    if block.get("manual_text") or block.get("coverage_status") == "human_verified":
+        return False
+    text = (block.get("verified_source_text") or block.get("source_text") or "").strip()
+    return text.casefold().strip(",") in {"and", "but", "or", "not", "of", "in", "to", "the", "a", "an"}
+
+
 def source_blocks(identity, transcript, *, previous_blocks=()):
     from .twitch_editor import stable_id
     blocks = []
+    protected = {b["source_end"] for b in previous_blocks
+                 if b.get("manual_text") or b["coverage_status"] in {"equivalent", "human_verified"}}
+    protected.update(b["source_start"] for b in previous_blocks
+                     if b.get("manual_text") or b["coverage_status"] in {"equivalent", "human_verified"})
     previous_fused = False
     for index, row in enumerate(transcript):
         speaker = row.get("speaker") or row.get("role")
@@ -79,6 +96,16 @@ def source_blocks(identity, transcript, *, previous_blocks=()):
                           or speaker in {None, "unknown"})
             numbered_hook = previous and NUMBERED_HOOK.fullmatch(previous["source_text"])
             max_gap = .04 if fused or previous_fused else (.6 if numbered_hook else .28)
+            # Acoustic recovery can split a syntactic dependency at a pause.
+            # Preserve speaker changes, real sentence boundaries and overlapping speech.
+            if (previous and speaker == previous_speaker and not row.get("phrase_join")
+                    and not re.match(r"(?:next|now|meanwhile|anyway)\b", text, re.I)
+                    and previous["source_end"] not in protected and start not in protected):
+                left = previous["source_text"].lower().split()
+                right = text.lower().split()
+                dependent = {"and", "but", "or", "the", "to", "in", "with", "not", "of"}
+                if left[-1] in dependent or (len(right) <= 2 and right[0] in dependent and index+1 < len(transcript)):
+                    max_gap = .55
             join = row.get("phrase_join") or {}
             if (previous and fused and previous_fused and start == row["start"]
                     and join.get("previous_end") == previous["source_end"] and join.get("category") == "segmentation"):
@@ -106,7 +133,7 @@ def source_blocks(identity, transcript, *, previous_blocks=()):
 
     verified = {}
     for block in previous_blocks:
-        if block["coverage_status"] in {"equivalent", "human_verified"}:
+        if block.get("manual_text") or block["coverage_status"] in {"equivalent", "human_verified"}:
             verified.setdefault(boundary_key(block), []).append(block["id"])
     for block in blocks:
         prior_ids = verified.get(boundary_key(block), [])
@@ -319,7 +346,8 @@ def coverage(block, verdict):
     if verdict is None:
         return dict(coverage_status=PENDING_REVIEW, reason=NO_VERDICT, grounded=False, structural=False, source_quote="")
     if verdict.status in {"equivalent", "wording_only"}:
-        return dict(coverage_status="equivalent", reason="", grounded=False, structural=False, source_quote="")
+        return dict(coverage_status="equivalent", reason="", grounded=False, structural=False, source_quote="",
+                    audit_boundary=getattr(verdict, "boundary", "inside"))
     original = tokens(block.get("verified_source_text") or block["source_text"])
     quote = tokens(verdict.source_quote)
     grounded = bool(quote) and any(original[i:i+len(quote)] == quote for i in range(len(original)))
@@ -899,6 +927,7 @@ def process(blocks, previous, call, *, before="", after="", narration_style=None
     def apply_full(block, line):
         if line and usable_text(line.text):
             block.update(translated_text=line.text.strip(), adapted_text=line.text.strip(),
+                         translation_boundary=getattr(line, "boundary", "inside"),
                          speaker=block["source_speaker"] or line.speaker, emotion=line.emotion, coverage_status=PENDING_REVIEW)
             return True
         return False

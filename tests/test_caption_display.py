@@ -29,7 +29,7 @@ class CaptionDisplayTests(TestCase):
                 self.assertEqual(clean(raw), expected)
                 self.assertEqual(clean(expected), expected)
 
-    def test_ass_uses_manual_display_text_and_preserves_intervals_and_title(self):
+    def test_ass_uses_manual_display_text_and_preserves_intervals_and_cleans_title(self):
         raw = [dict(text="Четвёртое:",start=0.,end=.24),
                dict(text="Что?!",start=.24,end=.5), dict(text="20%",start=.5,end=.8)]
         corrected = media.corrected_caption_words(raw, [dict(index=1,base=raw[1],
@@ -43,7 +43,7 @@ class CaptionDisplayTests(TestCase):
                 ("0:00:00.00","0:00:00.24","ЧЕТВЁРТОЕ"),
                 ("0:00:00.24","0:00:00.50","ЛУСИЯ"),
                 ("0:00:00.50","0:00:00.80","20\u00a0ПРОЦЕНТОВ")])
-            self.assertTrue(any("ЧТО?!" in row[2] for row in visible_events(ass,"HookTitle")))
+            self.assertTrue(any("ЧТО" == row[2] for row in visible_events(ass,"HookTitle")))
         self.assertEqual([row["text"] for row in raw], ["Четвёртое:", "Что?!", "20%"])
         self.assertEqual([row["text"] for row in corrected], ["Четвёртое:", "«Лусия»!", "20%"])
 

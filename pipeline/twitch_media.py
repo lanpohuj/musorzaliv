@@ -737,6 +737,7 @@ def caption_layout(tokens, style, safe):
 def write_ass(path: Path, cues: list[dict], split: float | None = None, ad_length: float = 0, *,
               positions: list[tuple[float, float, int]] | None = None, title="", title_settings=None,
               duration=float("inf"), appearance=None, title_positions=(), timed_words=()) -> None:
+    title = normalize_caption_display_text(title or "")
     if LOCAL_CAPTION_FONT.is_file():
         font, size, scale_x, scale_y, angle, outline = "Obelix Pro", 64, 100, 89, 0, 5
     else:

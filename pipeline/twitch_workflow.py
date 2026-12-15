@@ -80,6 +80,24 @@ def requires_mix_check(focused, voice, appearance_only, verified, same_voice, au
     return bool(focused and voice and not (appearance_only and verified and same_voice and audio_copy))
 
 
+def spent_review(pending):
+    return bool(pending and pending.get("recovered_from") and pending.get("cache_id")
+                and pending.get("operation") in {"story-edit-v1", "story-verify-v1"})
+
+
+def candidate_result(future):
+    """An invalid structured answer affects one seed. Billing and transport stops still propagate."""
+    from .twitch_river import InvalidRiverResponse
+    try:
+        return future.result()
+    except RiverUncertain as exc:
+        if not spent_review(exc.pending):
+            raise
+        return None, None, "provider_error"
+    except InvalidRiverResponse:
+        return None, None, "provider_error"
+
+
 class AnalysisPaused(Exception):
     """Stop at a checkpoint after committing any in-flight operation."""
 
@@ -536,6 +554,9 @@ class Job:
                 item = story_analysis.checked_story(result, lo, hi, seed, local_transcript(lo, hi, work))
                 if item is None:
                     return None, used, "context"
+                if state.get("youtube_url") and state.get("automatic_mode"):
+                    item = story_analysis.full_lines(item, timeline["speech"], length)
+                    item = story_analysis.clean_opening(item, timeline["speech"])
                 lo, hi = item["start"], item["end"]
                 peak = item["peak"]
 
@@ -871,14 +892,33 @@ class Job:
                 review_one = review_short
             # Only start a bounded batch. Pause waits for in-flight responses and commits their caches.
             concurrency = self.analysis_concurrency if getattr(model, "provider", None) == "River" else 1
+            from .automation import active_budget, historical_delivery_rate, production_forecast
+            budget = active_budget.get()
+            rate = (historical_delivery_rate(self.folder, state) if budget and budget.limit is not None
+                    and state.get("youtube_url") and state.get("dubbing") and not state.get("review_before_preparation")
+                    and state.get("status") == "automating" and pass_number == 1 else 0.)
             with ThreadPoolExecutor(max_workers=concurrency) as workers:
                 for pos in range(0, len(nominated), concurrency):
+                    if rate and refined:
+                        ready = editor.deduplicate([r for r in refined if r["score"] >= 55])
+                        seconds = sum(r["end"]-r["start"] for r in ready)
+                        forecast = production_forecast(budget.limit, budget.entries().values(), len(completed),
+                                                       len(nominated)-pos, seconds, rate)
+                        if forecast["defer"]:
+                            reviewed = len(completed)
+                            self.update(production_forecast=dict(forecast, deferred=len(nominated)-pos))
+                            trace.record("budget", "prioritize_verified", **forecast)
+                            break
                     progress("Редакторская проверка", pos, len(nominated))
                     batch = nominated[pos:pos+concurrency]
                     futures = [workers.submit(copy_context().run, review_one, seed) for seed in batch]
                     for seed, future in zip(batch, futures):
-                        item, spent, rejection = future.result()
-                        collect(spent)
+                        item, spent, rejection = candidate_result(future)
+                        if rejection == "provider_error":
+                            log(seed, "editorial", "provider_error", "Incomplete structured response")
+                            story_verdicts.pop(seed["candidate_id"], None)
+                        else:
+                            collect(spent)
                         completed[seed["candidate_id"]] = {"item": item, "rejection": rejection}
                         if stories:
                             checkpoint["stories"] = {key: story_verdicts[key] for key in completed if key in story_verdicts}
@@ -968,7 +1008,9 @@ class Job:
             else:
                 eligible.append(item)
         selected = editor.deduplicate(eligible, on_duplicate=duplicate)
-        trace.record("stage_summary", "editorial", reviewed=reviewed, editorial_rejected=reviewed-len(refined),
+        provider_errors = sum(r["rejection"] == "provider_error" for r in completed.values())
+        trace.record("stage_summary", "editorial", reviewed=reviewed, provider_errors=provider_errors,
+                     editorial_rejected=reviewed-len(refined)-provider_errors,
                      verified_before_deduplication=len(eligible), duplicate_verified=len(eligible)-len(selected),
                      distinct_verified_episodes=len(selected))
         library = story_analysis.candidate_library(
@@ -1015,6 +1057,9 @@ class Job:
         if realtime:
             print(f"[*] Live batch debug stats: {debug_stats}")
         self.update(status="review", clips=clips, candidate_library=library, contextual_review=contextual_review,
+                    analysis_failures=[dict(id=row["candidate_id"], title=row["title"], status="PROVIDER_ERROR",
+                                            reason=row["review_reason"]) for row in library
+                                       if completed.get(row["candidate_id"], {}).get("rejection") == "provider_error"],
                     editorial_genre=genre, editorial_ai_order=private_ai_order, editorial_padding=padding,
                     analysis_provider=editor.analysis_config()[0], candidates=candidate_count, finalists=reviewed, audience_candidates=len(audience),
                     covered_windows=len(windows), analysis_usage=usage, debug_stats=debug_stats, progress=None,
@@ -1126,6 +1171,9 @@ class Job:
                 except (media.EditError, OSError, RuntimeError) as error:
                     LOG.warning("Music boundary check unavailable for %s (%s)",clip["id"],type(error).__name__)
             repaired = asr_review.adjudicate(repaired, start, records, folder=folder, fingerprint=fingerprint)
+            if state.get("studio_finalize") and (state.get("youtube_url") or state.get("source_url")):
+                from .scene_edit import review_background
+                repaired = review_background(repaired, start)
             if (repaired.review["intervals"] and repaired.review.get("language") == "en"
                     and state.get("studio_finalize") and state.get("dubbing")):
                 from . import cloud_windows, cloud_consensus, fish_source_review
@@ -2043,6 +2091,8 @@ class Job:
                 lo, hi = (round(clip["start"]+turn[k], 3) for k in ("start", "end"))
                 if turn["russian"] != block["adapted_text"] or turn["english"] != block["source_text"]:
                     continue
+                if issues and coverage.dependent_fragment(block):
+                    continue
                 if any(production_operations.source_dependency(row, lo, hi) for row in issues):
                     continue
                 nearby = [item["english"] for item in turns[max(0, i-1):i+2] if item is not turn]
@@ -2172,6 +2222,29 @@ class Job:
                 raise deferred
         finally:
             fish.close()
+
+    def finish_preview(self, data, clip, work, target, voice, cues, timed, resolved, dialogue,
+                       title, mode, ad, ad_info, provenance, fingerprint):
+        identity = self.preview_identity(data, clip)
+        if hasattr(self, "executed_recovery"):
+            from .production_operations import executed
+            self.executed_recovery.update(executed(data, clip["id"], "render"))
+        duration = media.render(self.source, clip, data["source_info"]["audio"], work, target,
+                                voice=voice, cues=cues, ad=ad, ad_info=ad_info, preview=True,
+                                title=title, title_settings=data.get("title_settings"),
+                                preserve_frame=mode == "title_only", dialogue=dialogue,
+                                **self.appearance_args(data, clip, timed))
+        measurements = media.measure_dub_sync(target, voice, resolved) if voice else []
+        editor.write_json(work / "prepared.json", {"key": identity, "voice": bool(voice), "voice_file": voice.name if voice else None,
+                                                   "media_key": self.media_identity(data, clip), "timed_words": timed,
+                                                   "cues": cues, "duration": duration, "timeline": resolved,
+                                                   "title": title, "overlay_mode": mode,
+                                                   "source_start": clip["start"], "asr": provenance, "source_sha256": fingerprint,
+                                                   "voice_sha256": source_hash(voice) if voice else None,
+                                                   "preview_measurements": measurements, "dialogue": dialogue})
+        clip.update(preview_key=identity, spoken=resolved, rendered_duration=duration,
+                    dub_status=("audition" if dialogue and dialogue["audition_gaps"] else "ready") if voice else None,
+                    dub_gaps=dialogue["audition_gaps"] if dialogue else [])
 
     def preview(self) -> None:
         data = self.read()
@@ -3208,26 +3281,9 @@ class Job:
                         if voice else None)
             if dialogue and self.protected_mix(data, clip):
                 dialogue["mix_policy"] = "protected_dialogue_v2"
-            identity = self.preview_identity(data, clip)
-            if hasattr(self, "executed_recovery"):
-                from .production_operations import executed
-                self.executed_recovery.update(executed(data, clip["id"], "render"))
-            duration = media.render(self.source, clip, data["source_info"]["audio"], work, target,
-                                    voice=voice, cues=cues, ad=ad, ad_info=ad_info, preview=True,
-                                    title=title, title_settings=data.get("title_settings"),
-                                    preserve_frame=mode == "title_only", dialogue=dialogue,
-                                    **self.appearance_args(data, clip, timed))
-            measurements = media.measure_dub_sync(target, voice, resolved) if voice else []
-            editor.write_json(work / "prepared.json", {"key": identity, "voice": bool(voice), "voice_file": voice.name if voice else None,
-                                                       "media_key": self.media_identity(data, clip), "timed_words": timed,
-                                                       "cues": cues, "duration": duration, "timeline": resolved,
-                                                       "title": title, "overlay_mode": mode,
-                                                       "source_start": clip["start"], "asr": provenance, "source_sha256": fingerprint,
-                                                       "voice_sha256": source_hash(voice) if voice else None,
-                                                       "preview_measurements": measurements, "dialogue": dialogue})
-            clip.update(preview_key=identity, spoken=resolved, rendered_duration=duration,
-                        dub_status=("audition" if dialogue and dialogue["audition_gaps"] else "ready") if voice else None,
-                        dub_gaps=dialogue["audition_gaps"] if dialogue else [])
+            self.finish_preview(data, clip, work, target, voice, cues, timed, resolved, dialogue,
+                                title, mode, ad, ad_info, provenance, fingerprint)
+            duration = clip["rendered_duration"]
             bounds = [clip.get("start"), clip.get("end")]
             if (auto and None not in bounds and data.get("youtube_url") and data.get("studio_finalize") and not data.get("manual_mode")
                     and clip.get("visual_bounds") != bounds and not (data.get("files") and clip.get("preview_key"))):
@@ -3312,6 +3368,11 @@ class Job:
         key = [editor.EDITOR_VERSION, editor.DUB_VERSION, version, media.LOCAL_CAPTION_FONT.is_file(),
                *params[:6], data.get("title_settings"),
                clip.get("overlay_title") if layers(mode)[1] else None, *params[6:]]
+        if layers(mode)[1]:
+            from .caption_display import normalize_caption_display_text
+            title = (clip.get("overlay_title") or {}).get("text") or ""
+            if title != normalize_caption_display_text(title):
+                key.append("title-without-punctuation-v1")
         if version >= 6:
             key.append(effective(data, clip))
             if effective(data, clip) and GROUPED_NUMBER.search((clip.get("overlay_title") or {}).get("text", "")):
@@ -3543,11 +3604,16 @@ class Job:
         selected = [clip for clip in data["clips"] if clip["selected"]]
         return bool(selected) and all(self.exportable_preview(data, clip) for clip in selected)
 
-    def export(self, *, focus=None, appearance_only=False) -> None:
+    def export(self, *, focus=None, appearance_only=False, scene_only=False) -> None:
         data = self.read()
         if focus is None and data.get("status") == "automating":
             focus = data.get("export_focus_ids")
-        clips = [clip for clip in data["clips"] if clip["selected"] and (focus is None or clip["id"] in focus)]
+        if scene_only:
+            clips = [c for c in data["clips"] if c.get("scene_parent") and c["id"] in (focus or [])]
+            if len(clips) != 1:
+                raise media.EditError("Отдельная сцена не найдена.")
+        else:
+            clips = [c for c in data["clips"] if c["selected"] and (focus is None or c["id"] in focus)]
         # Stage and verify every MP4 on the output volume before exposing the job folder.
         font_variant = "-obelix" if media.LOCAL_CAPTION_FONT.is_file() else ""
         staging = self.output.with_name(f".{self.output.name}.layout-{media.LAYOUT_VERSION}{font_variant}.partial")
@@ -4147,6 +4213,11 @@ class Jobs:
                 job.pause_marker.unlink(missing_ok=True)
             if action in {"automatic", "prepare", "assemble", "script"} or (state.get("manual_mode") and action == "preview"):
                 pending = state.get("river_uncertain")
+                if (action == "automatic" and state.get("auto_stage") == "analysis"
+                        and spent_review(pending) and river_confirmation is None):
+                    # This dispatch was already archived. RiverAnalysisState still blocks its cache ID.
+                    changes = {**(changes or {}), "deferred_review_charge": pending}
+                    pending = None
                 if pending and pending["token"] != river_confirmation:
                     if action != "assemble" or river_confirmation is not None:
                         raise RiverUncertain(pending)

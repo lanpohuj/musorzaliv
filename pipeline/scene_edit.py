@@ -1,0 +1,282 @@
+"""Extract standalone demonstrations from incomplete translations, without changing the source edit."""
+import re
+
+from . import dub_timing, speech_obligation, twitch_editor as editor, twitch_media as media
+from . import translation_coverage as coverage
+from .caption_display import normalize_caption_display_text
+from .speech_integrity import source_hash, tokens
+from .studio_appearance import render_mode
+from .overlay import layers
+
+
+def scenes(blocks):
+    """Yield half-open block ranges with a topic reset, explicit setup and resolution."""
+    # A model boundary is only a proposal. Require agreement from both passes.
+    # Older caches lack these fields, so use explicit discourse structure there.
+    if any(b.get(k) in {"setup", "resolution"} for b in blocks for k in ("translation_boundary", "audit_boundary")):
+        opening = None
+        for i, block in enumerate(blocks):
+            if block.get("coverage_status") != "equivalent" or block.get("manual_text"):
+                opening = None
+                continue
+            role = block.get("translation_boundary")
+            if role != block.get("audit_boundary"):
+                opening = None
+            elif role == "setup":
+                opening = i
+            elif opening is not None and role == "resolution":
+                yield opening, i+1
+                opening = None
+        return
+    for i, first in enumerate(blocks):
+        text = first["source_text"].lower()
+        if not re.match(r"(?:now |next (?:up )?|so )?(?:we|let['’]s|here|there|today|i )\b", text):
+            continue
+        pair = bool(re.search(r"\b(two|2|both)\b", text) and re.search(r"\bfirst\b", text))
+        examples = re.search(r"\b(?:talk about|look at|show you|explain)\b", text)
+        for j in range(i+1, len(blocks)):
+            end = blocks[j]["source_text"].lower()
+            if re.match(r"(?:now |next up |let's talk about)", end):
+                break
+            resolved = (pair and re.search(r"\bsecond\b", end) or
+                        examples and re.search(r"\b(?:in short|all of (?:them|those)|that's why|in the end|as a result)\b", end))
+            if resolved and len(tokens(end)) >= 6 and tokens(end)[-1] not in {
+                    "the", "a", "in", "to", "and", "but", "not", "of", "is", "was", "or", "for"}:
+                yield i, j+1
+                break
+
+
+def incidental(events, pauses, demonstration):
+    """Only accept clusters explained by vocal reactions between completed steps."""
+    if not events:
+        return True
+    if not demonstration:
+        return False
+    evidence = []
+    for event in events:
+        if not speech_obligation.hypotheses(event):
+            continue
+        lo, hi = speech_obligation.bounds(event)
+        evidence.append((lo, hi))
+        if event.get("origin") == "gap_second_read" and event.get("context_alternative"):
+            a, b = event.get("context_bounds") or (lo, hi)
+            if a <= lo < hi <= b and any(start <= a and b <= stop for start, stop in pauses):
+                evidence.append((a, b))
+    for event in events:
+        lo, hi = speech_obligation.bounds(event)
+        if (event.get("reason", "unconfirmed_retry") not in {"unconfirmed_retry", "vad_without_asr"}
+                or not any(a <= lo < hi <= b for a, b in pauses)):
+            return False
+        if not any(a <= lo+.001 and b >= hi-.001 for a,b in evidence):
+            return False
+        if any(not re.fullmatch(r"(?:oh|ow|ah|ooh|ugh|ouch)[.!? ]*", text.strip(), re.I)
+               for text in speech_obligation.hypotheses(event)):
+            return False
+    return True
+
+
+def review_background(transcript, offset):
+    """Keep the source bed. Only downgrade reactions wholly inside a demonstrated pause."""
+    from .asr_review import SpeechRows
+    review = transcript.review
+    if not review.get("intervals") or review.get("language") != "en":
+        return transcript
+    blocks = coverage.source_blocks([], transcript)
+    pending = list(review["intervals"])
+    background = []
+    for i, j in scenes(blocks):
+        first, last = blocks[i], blocks[j-1]
+        if not paired_steps(first, last):
+            continue
+        lo = round(offset+first["source_start"], 3)
+        hi = round(offset+last["source_end"], 3)
+        pauses = [(round(offset+a["source_end"], 3), round(offset+b["source_start"], 3))
+                  for a, b in zip(blocks[i:j-1], blocks[i+1:j])]
+        events = [e for e in pending if e["source_start"] < hi and e["source_end"] > lo]
+        if incidental(events, pauses, True):
+            background.extend(events)
+            pending = [e for e in pending if e not in events]
+    if not background:
+        return transcript
+    changed = SpeechRows(transcript, dict(review, intervals=pending,
+                         background_events=[*review.get("background_events", []), *background]))
+    changed.cache_name = transcript.cache_name
+    return changed
+
+
+def paired_steps(first, last):
+    return bool(re.search(r"\b(?:two|2|both)\b", first["source_text"], re.I)
+                and re.search(r"\bfirst\b", first["source_text"], re.I)
+                and re.search(r"\bsecond\b", last["source_text"], re.I))
+
+
+def verified_take(root, block, receipt, voices):
+    name = receipt.get("wav", "")
+    if (receipt.get("status") != "verified" or receipt.get("block_id") != block["id"]
+            or not re.fullmatch("[a-f0-9]{20}[.]wav", name) or block.get("manual_text")):
+        raise media.EditError("Для сцены нет проверенной озвучки.")
+    path = root / name
+    record = editor.read_json(path.with_suffix(".json")) or {}
+    turn = record.get("turn", {})
+    if (path.is_symlink() or not path.is_file() or source_hash(path) != receipt.get("sha256")
+            or record.get("wav_sha256") != receipt["sha256"] or turn.get("translation_id") != block["id"]
+            or turn.get("english") != block["source_text"] or not turn.get("heard_words")
+            or turn.get("tts_voice_id") != voices.get(turn.get("role"))
+            or turn.get("russian") != receipt.get("delivered_text") or not receipt.get("captions")
+            or tokens(turn["russian"]) != tokens(" ".join(c["text"] for c in receipt["captions"]))):
+        raise media.EditError("Текст, голос или файл дубля изменился.")
+    return path, turn
+
+
+def scene_title(line):
+    lead = re.sub(r"^(?:дальше|теперь|затем|сейчас)\s+(?:у нас\s+)?", "", line, flags=re.I)
+    title = normalize_caption_display_text(re.split(r"[,.:;!?—]", lead)[0])
+    if not 3 <= len(title.split()) <= 10:
+        raise media.EditError("Нет самостоятельного заголовка сцены.")
+    return title[0].upper()+title[1:]
+
+
+def matches_transcript(blocks, rows):
+    return (all(b.get("coverage_status") == "equivalent" for b in blocks)
+            and tokens(" ".join(b["source_text"] for b in blocks)) ==
+            tokens(" ".join(row["text"] for row in rows)))
+
+
+def prepare(worker, data, parent, chosen, events):
+    root = worker.folder / parent["id"]
+    takes = [verified_take(root, b, parent["block_audio"].get(b["id"], {}), data["voices"]) for b in chosen]
+    offset = chosen[0]["source_start"]
+    start = round(parent["start"]+offset, 3)
+    end = round(parent["start"]+chosen[-1]["source_end"], 3)
+    length = end-start
+    rows = editor.read_json(root / parent["transcript_file"])
+    if not rows or not 0 <= start < end <= data["source_info"]["duration"]+.001:
+        raise media.EditError("Не найдена исходная расшифровка или изменились границы.")
+    indices = sorted({i for b in chosen for i in b["source_rows"]})
+    if not indices or indices != [i for i,r in enumerate(rows) if r["end"] > offset+.001 and r["start"] < offset+length-.001]:
+        raise media.EditError("В сцене остались реплики вне перевода.")
+
+    def shifted(row):
+        return dict(row, start=round(row["start"]-offset, 6), end=round(row["end"]-offset, 6))
+
+    transcript = [dict(shifted(rows[i]), words=[shifted(w) for w in rows[i].get("words", [])]) for i in indices]
+    if not matches_transcript(chosen, transcript):
+        raise media.EditError("Перевод не соответствует текущей расшифровке.")
+    if transcript[0]["start"] < -.001 or transcript[-1]["end"] > length+.001:
+        raise media.EditError("Граница пересекает реплику.")
+    source = dub_timing.speech_intervals(transcript, length)
+    title = scene_title(takes[0][1]["russian"])
+    if any(coverage.dependent_fragment(block) for block in chosen):
+        raise media.EditError("Фрагмент требует перевода вместе с соседней репликой.")
+    key = editor.stable_id(["scene-v1", parent["id"], parent["source_sha256"], start, end,
+                            [source_hash(p) for p,t in takes]])
+    clip = dict(id=key, start=start, end=end, reference_start=start, reference_end=end, peak=(start+end)/2,
+                reason="Отдельная тема с завершённым объяснением", evidence=chosen[0]["source_text"],
+                kind="story", selected=True, curated=True, score=None, title=title, ad_at=None,
+                camera_mode=parent["camera_mode"], camera_box=parent.get("camera_box"), cameras=[],
+                appearance=parent.get("appearance"), appearance_preset=parent.get("appearance_preset"),
+                overlay_title=dict(text=title, origin="extract", bounds=[start,end], variants=[title]),
+                source_sha256=parent["source_sha256"], asr=parent["asr"], transcript_file="scene.json",
+                scene_parent=parent["id"], background_events=events, script_key=key, dub_original=False)
+    blocks, timeline, parts, cues = [], [], [], []
+    for b,(path,turn) in zip(chosen,takes):
+        span = turn["source_span"]
+        if any(abs(span[k] - parent["start"] - b["source_"+k]) > .001 for k in ("start","end")):
+            raise media.EditError("Дубль относится к другим границам.")
+        ids = [indices.index(i) for i in b["source_rows"]]
+        blocks.append(dict(shifted(b), source_rows=ids, source_start=b["source_start"]-offset,
+                           source_end=b["source_end"]-offset, adapted_text=turn["russian"]))
+        t = dict(shifted(turn), source_span=dict(span, rows=ids))
+        # Share silence between the two edges of the slot. Keep each WAV intact.
+        slack = b["source_end"]-offset-t["end"]
+        delay = min(.5, max(0., (slack-.8)/2))
+        if timeline:
+            delay -= dub_timing.repair_advance(timeline[-1], t, source)
+        t.update(start=t["start"]+delay, end=t["end"]+delay)
+        line = [dict(c, start=c["start"]-offset+delay, end=c["end"]-offset+delay)
+                for c in parent["block_audio"][b["id"]]["captions"]]
+        t.update(output_captions=line, output_slot_start=t["start"], output_audio_end=t["end"],
+                 output_speech_start=t["start"]+t["heard_words"][0]["start"],
+                 output_speech_end=t["start"]+t["heard_words"][-1]["end"],
+                 coverage_status=b["coverage_status"], timing_status=b["timing_status"])
+        parts.append(dict(start=t["start"], end=t["end"], path=path))
+        timeline.append(t)
+        cues.extend(line)
+    coverage.publish(clip, blocks)
+    gaps = dub_timing.uncovered_speech(source, timeline)
+    if not clip["scripted"] or gaps or not dub_timing.covers_delivery(timeline,clip["turns"]):
+        raise media.EditError(f"Не подтверждена полнота сцены {gaps}")
+    work = worker.folder / key
+    work.mkdir(exist_ok=True)
+    editor.write_json(work / "scene.json", transcript)
+    voice = work / "voice.wav"
+    temporary = work / "voice.partial.wav"
+    media.voice_track(parts, length, temporary)
+    temporary.replace(voice)
+    mode = render_mode(data,clip)
+    captions, show_title = layers(mode)
+    dialogue = dict(source_speech=source, clip_source_start=start, audition_gaps=[])
+    worker.finish_preview(data, clip, work, work/"preview.mp4", voice, cues if captions else [],
+                          worker.caption_words(timeline) if captions else [], timeline, dialogue,
+                          title if show_title else "", mode, None, None, parent["asr"], parent["source_sha256"])
+    return clip
+
+
+def publish(worker, focus):
+    """Use normal preview/manifest/export gates. Originals remain selected and editable."""
+    data = worker.read()
+    if not data.get("dubbing") or not data.get("voices") or data.get("ad"):
+        return []
+    if not (data.get("youtube_url") or media.youtube_url(data.get("source_url") or "")):
+        return []
+    manifest = (editor.read_json(worker.output/"manifest.json") or {}).get("clips", {})
+    results = []
+    for parent in data["clips"]:
+        if (parent["id"] not in focus or parent["id"] in manifest or not parent["selected"]
+                or parent.get("scene_parent") or parent.get("caption_edits") or parent.get("cameras")
+                or not parent.get("block_audio")
+                or parent.get("source_sha256") != source_hash(worker.source)):
+            continue
+        issues = (parent.get("asr_review") or {}).get("intervals")
+        if not issues:
+            continue
+        blocks = parent.get("translation_blocks", [])
+        for i,j in scenes(blocks):
+            chosen = blocks[i:j]
+            bounds = [(round(parent["start"]+b["source_start"],3), round(parent["start"]+b["source_end"],3))
+                      for b in chosen]
+            lo, hi = bounds[0][0], bounds[-1][1]
+            if any(c.get("scene_parent") == parent["id"] and c["start"] == lo and c["end"] == hi
+                   for c in worker.read()["clips"]):
+                continue
+            events = [e for e in issues if e["source_start"] < hi and e["source_end"] > lo]
+            pauses = [(a[1],b[0]) for a,b in zip(bounds,bounds[1:])]
+            result = dict(parent=parent["id"], source_video_s=[lo,hi])
+            results.append(result)
+            if not incidental(events, pauses, paired_steps(chosen[0], chosen[-1])):
+                result.update(status="conflict", reason="Внутри истории осталась спорная речь.")
+                continue
+            try:
+                current = worker.read()
+                child = prepare(worker,current,parent,chosen,events)
+                child["selected"] = False
+                result["clip_id"] = child["id"]
+                # The child is selectable in the editor, but isn't a new user selection.
+                worker.update(clips=current["clips"]+[child])
+                worker.export(focus=[child["id"]], scene_only=True)
+                from .automation import current_batch_export
+                state = worker.read()
+                saved = next(c for c in state["clips"] if c["id"] == child["id"])
+                if saved.get("manual_error"):
+                    raise media.EditError(saved["manual_error"])
+                entries = (editor.read_json(worker.output / "manifest.json") or {}).get("clips", {})
+                if not current_batch_export(worker, state, saved, entries.get(saved["id"])):
+                    raise media.EditError("Не удалось подтвердить файл монтажа.")
+                result.update(status="exported")
+            except (media.EditError, OSError, ValueError, KeyError, IndexError) as error:
+                result.update(status="failed", reason=str(error) if isinstance(error,media.EditError)
+                              else type(error).__name__)
+    if results:
+        history = {(r["parent"], *r["source_video_s"]): r for r in [*data.get("scene_edits", []), *results]}
+        worker.update(scene_edits=list(history.values()))
+    return results
