@@ -332,3 +332,93 @@ def rating_score(rating, transcript):
 
 def substantive_proposals(seeds):
     return [seed for seed in seeds if seed["kind"] != "filler" or seed.get("score", 0) >= 55]
+
+
+def sentence_edges(windows, get_rows):
+    """Keep window ownership. Split a row only at a timed, punctuated sentence break."""
+    result = []
+    for i, (lo, hi) in enumerate(windows):
+        left = (lo+windows[i-1][1])/2 if i else 0
+        right = (hi+windows[i+1][0])/2 if i+1 < len(windows) else hi
+        for row in get_rows(lo, hi) or []:
+            if not left <= lo+(row["start"]+row["end"])/2 < right:
+                continue
+            words = row.get("words") or []
+            cuts = []
+            if "".join(w["word"].strip() for w in words) == "".join(row["text"].split()):
+                for n, (a,b) in enumerate(zip(words,words[1:]),1):
+                    if (re.search(r"[.!?]$", a["word"].strip()) and b["word"].strip()[:1].isupper()
+                            and not re.fullmatch(r"(?i)(?:[a-z]|mr|mrs|dr|ms|st|vs)\.", a["word"].strip())
+                            and row["start"] < a["end"] <= b["start"] < row["end"]):
+                        cuts.append(n)
+            for a,b in zip([0,*cuts],[*cuts,len(words)]):
+                result.append(dict(start=round(lo+(words[a]["start"] if a else row["start"]),3),
+                                   end=round(lo+(words[b-1]["end"] if b < len(words) else row["end"]),3),
+                                   text=" ".join(w["word"].strip() for w in words[a:b]) if cuts else row["text"]))
+    return result
+
+
+def guide_bounds(item, lines, chapters, duration):
+    """Trim neighbouring advice or complete a hanging ending before exact video review."""
+    if not lines:
+        return item
+    story = item["story"]
+    start, end = item["start"], item["end"]
+    hook = min(story["hook_at"], story["event_start"])
+    action = max(story["action_end"],story.get("reaction_at") or 0)
+    breaks = [(a["end"],b["start"],b["text"].strip()) for a,b in zip(lines,lines[1:])
+              if 0 <= b["start"]-a["end"] <= 1 and re.search(r"[.!?]$",a["text"].strip())
+              and b["text"].strip()[:1].isupper()]
+    visible = [r for r in lines if r["start"] < end-.02 and r["end"] > start+.02]
+    if not visible:
+        return item
+    for previous, following in zip(visible, visible[1:]):
+        at = following["start"]
+        if (0 <= at-previous["end"] <= 1 and chapter_opening(start, at, following["text"],
+                                                           previous["text"], story, chapters)):
+            start = at
+            break
+    # A coarse hook can fall just before the first word. Require independent
+    # chapter evidence and a complete preceding sentence before snapping forward.
+    nearby = [begin for stop, begin, _ in breaks
+              if start < stop <= begin < end and begin-start <= 8
+              and abs(begin-hook) <= 1.25 and begin < story.get("climax_at", action)
+              and any("end" in m and abs(m["at"]-begin) <= 1.25 for m in chapters)]
+    if nearby:
+        start = min(nearby, key=lambda at: abs(at-hook))
+    for stop, begin, text in breaks:
+        if not nearby and start < stop <= begin <= hook and begin-start <= 8:
+            if (visible[0]["text"].strip()[:1].islower()
+                    or re.match(r"(?:Next|Another|Finally|Now)\b", text)
+                    or any(abs(m["at"]-begin) <= 1.25 for m in chapters if "end" in m)):
+                start = begin
+            break
+    if visible[-1]["end"] > end+.02 or not re.search(r"[.!?]$",visible[-1]["text"].strip()):
+        previous = [a for a,b,_ in breaks if action <= a < end and end-a <= 4]
+        following = [a for a,b,_ in breaks if end < a <= end+6]
+        contrast = re.match(r"(?:However|But|Instead|Otherwise)\b", visible[-1]["text"].strip())
+        if contrast and following:
+            end = min(following)
+        elif previous and not contrast:
+            end = max(previous)
+        elif following:
+            end = min(following)
+        elif end < duration <= end+6 and lines[-1]["end"] == duration and re.search(r"[.!?]$",lines[-1]["text"].strip()):
+            end = duration
+    if ((start,end) == (item["start"], item["end"]) or not 3 <= end-start <= MAX_STORY_SECONDS
+            or (not 20 <= end-start <= NORMAL_MAX_SECONDS and not story.get("duration_explanation"))
+            or end > duration or crossing_speech_edges(start,end,lines)):
+        return item
+    return dict(item, start=start, end=end, story=dict(story, context_start=start, end_at=end,
+                before_sentence_edit=[item["start"],item["end"]]))
+
+
+def chapter_opening(start, at, text, prior, story, markers):
+    """A rounded chapter label alone cannot justify dropping an introduction."""
+    # Both the chapter and the spoken transition can precede the visual hook.
+    transition = text.strip().startswith("Next,") and 0 <= story["hook_at"]-at <= 2
+    return (0 < at-start <= 9 and (abs(at-story["hook_at"]) <= 1.3 or transition)
+            and at <= story["event_start"]+1.3 and at < story.get("climax_at", float("inf"))
+            and prior.rstrip().endswith((".", "!", "?"))
+            and re.match(r"^(?:Next|Now|Whenever|As you|One of|A very|If you|Here|First)\b", text.strip())
+            and any("end" in m and abs(m["at"]-at) <= 1.25 for m in markers))

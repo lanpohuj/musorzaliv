@@ -28,23 +28,31 @@ def production_forecast(limit, entries, reviewed, remaining, seconds, rate):
 
 def historical_delivery_rate(folder, state):
     """Use matching audio jobs for planning only. Never import their ASR or receipts."""
-    total = seconds = 0.
+    total = seconds = other_total = other_seconds = 0.
     for path in folder.parent.glob("*/automation-spend.json"):
         if path.parent == folder:
             continue
         try:
             old = read_json(path.parent/"job.json") or {}
-            if (old.get("status") != "done" or old.get("youtube_url") != state["youtube_url"]
+            if (old.get("status") != "done" or not old.get("youtube_url")
                     or old.get("voices") != state.get("voices") or not old.get("dubbing")):
                 continue
             duration = sum(c["end"]-c["start"] for c in old["clips"] if c.get("selected") and c.get("preview_key"))
             if duration > 0:
-                total += sum(row["usd"] for row in read_json(path).values()
-                             if row.get("operation") not in {"StoryEdit", "OpeningReview", "Scan", "Nominations"})
-                seconds += duration
+                charges = list(read_json(path).values())
+                cost = sum(row["usd"] for row in charges
+                           if row.get("operation") not in {"StoryEdit", "OpeningReview", "Scan", "Nominations"})
+                if old["youtube_url"] == state["youtube_url"]:
+                    total += cost
+                    seconds += duration
+                elif any(row.get("provider") == "Fish Audio" and row.get("operation") == "tts" for row in charges):
+                    other_total += cost
+                    other_seconds += duration
         except (OSError, ValueError, AttributeError, TypeError, KeyError):
             continue
-    return total/seconds if seconds else 0.
+    if seconds:
+        return total/seconds
+    return other_total/other_seconds if other_seconds else 0.
 
 
 class BudgetExceeded(RiverAnalysisStop):
@@ -278,6 +286,40 @@ def current_batch_export(worker, state, clip, entry):
         return False
 
 
+def chapter_title(clip, title):
+    """Keep a complete source label when AI appends an extra promise."""
+    import re
+    label, colon, suffix = title.get("text", "").partition(":")
+    if (title.get("origin") == "ai" and colon and len(label.split()) >= 3
+            and label.strip().casefold() == (clip.get("title") or "").strip().casefold()
+            and re.search(r"\b(?:без|всегда|никогда|гарантированно)\b", suffix, re.I)
+            and title.get("bounds") == [clip["start"], clip["end"]]):
+        return dict(title, text=label.strip(), origin="extract", reason="Название исходного эпизода")
+    return title
+
+
+def needs_local_title(state, clip):
+    """Revisit automatic chapter labels with no Russian or no supporting words."""
+    import re
+    from .overlay import layers
+    from .studio_appearance import render_mode
+
+    title = clip.get("overlay_title") or {}
+    if (state.get("youtube_url") and not state.get("manual_mode") and layers(render_mode(state, clip))[1]
+            and chapter_title(clip, title) != title):
+        return True
+    if (not state.get("youtube_url") or not state.get("dubbing", True)
+            or state.get("manual_mode") or state.get("recovery_cache_only")
+            or state.get("reuse_translations_only") or title.get("origin") not in (None, "fallback")
+            or not layers(render_mode(state, clip))[1]):
+        return False
+    label = (title.get("text") or clip.get("title") or "").lower()
+    words = re.findall("[а-яё]{5,}", label)
+    speech = " ".join(t.get("russian") or "" for t in clip.get("turns", [])).lower().strip()
+    supported = sum(w[:6] in speech for w in words)
+    return not re.search("[а-яё]", label) or bool(words and speech and supported * 2 <= len(words))
+
+
 def run(job):
     """Each checkpoint advances only after the preceding operation persisted its artifacts."""
     from .twitch_workflow import Job
@@ -298,7 +340,7 @@ def run(job):
     if state.get("studio_finalize") and focus is not None and state.get("auto_stage") != "scenes":
         manifest = (read_json(worker.output / "manifest.json") or {}).get("clips", {})
         focus = [c["id"] for c in state["clips"] if c["id"] in focus
-                 and not current_batch_export(worker, state, c, manifest.get(c["id"]))]
+                 and (needs_local_title(state, c) or not current_batch_export(worker, state, c, manifest.get(c["id"])))]
         state = worker.update(prepare_focus_ids=focus)
     verification = assemble_dub_verification.set(bool(state.get("studio_finalize")))
     budget = Budget(job.folder, state.get("budget_usd"))
@@ -306,9 +348,25 @@ def run(job):
     blocked = None
     local_pending = state.get("river_uncertain")
     try:
+        if state["auto_stage"] == "chapters":
+            from .tip_reels import recover_chapters
+            additions, reviews = recover_chapters(worker, state)
+            if not additions:
+                job.update(status="review", auto_stage="blocked", studio_finalize=False, progress=None,
+                           production_status="partial_result", prepare_focus_ids=None,
+                           chapter_reviews=reviews, error="Новых законченных эпизодов не подтверждено.")
+                return
+            focus = [c["id"] for c in additions]
+            state = worker.update(clips=state["clips"]+additions, prepare_focus_ids=focus,
+                                  chapter_reviews=reviews, auto_stage="script")
         if state["auto_stage"] == "scenes":
             from .scene_edit import publish
             results = publish(worker, focus or [])
+            if state.get("youtube_url"):
+                from .tip_reels import finalize
+                updates = finalize(worker)
+                if updates:
+                    worker.update(**updates)
             count = sum(r["status"] == "exported" for r in results)
             failures = sum(r["status"] == "failed" for r in results)
             notice = f"Новых монтажей: {count}. Исходные клипы сохранены."
@@ -340,7 +398,12 @@ def run(job):
                             if model is None and editor.analysis_config()[2]:
                                 model = job.create_editor()
                             return model
-                        clip["overlay_title"] = worker.prepare_public_title(clip,title_model,used)
+                        existing = clip.get("overlay_title") or {}
+                        if not (state.get("recovery_cache_only") and existing.get("text")
+                                and existing.get("bounds") == [clip["start"], clip["end"]]):
+                            clip["overlay_title"] = worker.prepare_public_title(clip,title_model,used)
+                        if state.get("youtube_url") and not state.get("manual_mode"):
+                            clip["overlay_title"] = chapter_title(clip, clip["overlay_title"])
                         used.add(clip["overlay_title"]["text"].casefold())
                         clip.pop("title_error",None)
                     except BudgetExceeded as error:
@@ -524,6 +587,11 @@ def run(job):
             status = "FAILED_QA" if gaps or clip["id"] in (state.get("export_focus_ids") or []) else "NEEDS_ATTENTION"
             issues.append(dict(id=clip["id"], title=clip["title"], status=status, reason=reason))
         if blocked is not None:
+            if files and state.get("studio_finalize") and state.get("youtube_url"):
+                from .tip_reels import finalize
+                updates = finalize(worker)
+                if updates:
+                    worker.update(**updates)
             if (not provider_retry and isinstance(blocked, RiverUncertain)
                     and RiverUncertain.can_recover(blocked.pending) and state.get("source")):
                 provider_retry = ("river", str(blocked), time())
@@ -586,6 +654,12 @@ def run(job):
                         notice = f"Отдельных монтажей: {count}. Исходные клипы сохранены."
                 production_operations.save_previews(worker, state, issues)
             queue_changes = dict(production_operations=rows, recovery_operations=[], recovery_strategy=None)
+        if not queued and files and state.get("studio_finalize") and state.get("youtube_url"):
+            from .tip_reels import finalize
+            queue_changes.update(finalize(worker))
+            if queue_changes.get("tip_reel_errors"):
+                production_status, incomplete = "partial_result", True
+                notice = (notice or "") + " Не удалось объединить часть советов. Отдельные ролики сохранены."
         stopped = bool(queued and job.pause_marker.exists())
         job.update(status="paused" if queued else "review" if incomplete else "done",
                    production_status="paused" if stopped else "recovery_queued" if queued else production_status, provider_retry=None,

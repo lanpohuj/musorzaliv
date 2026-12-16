@@ -1480,6 +1480,28 @@ class DubVerificationError(EditError):
         self.wav_sha256 = None
 
 
+LEVEL_OR_SETUP = re.compile(r"\d-го\b|drift setup|дрифт[ -]*сетап|стрит[ -]*рейсинг|тюнинг[ -]+ателье", re.I)
+
+
+def percent_anchors(rows):
+    """Join a separately timed percent sign before punctuation filtering."""
+    result = []
+    for row in rows:
+        words = []
+        for word in row.get("words", []):
+            if (word["word"].strip().rstrip(".,!?") == "%" and words
+                    and words[-1]["word"].rstrip()[-1:].isdigit()
+                    and words[-1]["start"] <= word["start"] <= word["end"]
+                    and words[-1]["end"] <= word["end"] and word["start"]-words[-1]["end"] <= .25):
+                number = words[-1]
+                words[-1] = dict(number, word=number["word"].rstrip()+"%", end=word["end"],
+                                 probability=min(number.get("probability") or 0, word.get("probability") or 0))
+            else:
+                words.append(word)
+        result.append(dict(row, words=words))
+    return result
+
+
 def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, build=True) -> list[dict]:
     from .dub_recovery import CaptionAlignmentError, caption_anchors, equivalent_reading, verified_entity_reading
     from .speech_integrity import spoken_number_text
@@ -1487,7 +1509,7 @@ def captions_for_turn(turn: dict, heard: list[dict], speech_length: float, *, bu
     written = turn["russian"]
     phonetic = turn.get("phonetic_repair") or {}
     verification_text = phonetic.get("tts_text") or written
-    actual = [word for segment in heard for word in segment.get("words", []) if tokens(word["word"])]
+    actual = [word for segment in percent_anchors(heard) for word in segment.get("words", []) if tokens(word["word"])]
     recognized = " ".join(w["word"].strip() for w in actual)
     expected = tokens(spoken_number_text(verification_text))
     observed = tokens(spoken_number_text(recognized))
@@ -1577,7 +1599,7 @@ def verified_dub_words(target, turn, duration, speech, build_captions, *, verifi
     def reading(rows):
         return " ".join(word["word"].strip() for row in rows for word in row.get("words", []) if tokens(word["word"]))
 
-    primary = speech.read(target, "ru", vad_filter=False)
+    primary = percent_anchors(speech.read(target, "ru", vad_filter=False))
     first_text = reading(primary)
     first_error = None
     validated = None
@@ -1597,6 +1619,7 @@ def verified_dub_words(target, turn, duration, speech, build_captions, *, verifi
                                    recognized=first_text)
     verifier = _dub_verifier(path)
     alternative, _, _ = verifier.transcribe(str(target), vad_filter=False)
+    alternative = percent_anchors(alternative)
     second_text = reading(alternative)
     primary_model = speech.provenance("ru", False).get("model")
     alternate_model = verifier.provenance("ru", False).get("model")
@@ -1821,6 +1844,12 @@ def dub_turn(turn: dict, voice_id: str, work: Path, fish: FishVoices, model: Edi
             failure_key.append(acoustic_model)
         if re.search(r"\b[а-яё]{3,}[-‐‑][а-яё]{3,}\b", original, re.I):
             failure_key.append("joined-compound-v1")
+        if re.search(r"\b(?:vice city|вайс[ -]*сити)\b", original, re.I):
+            failure_key.append("city-spelling-v1")
+        if LEVEL_OR_SETUP.search(original):
+            failure_key.append("level-and-setup-v2")
+        if "%" in original or "процент" in original.lower():
+            failure_key.append("timed-percent-v1")
         if any(raw_root.glob("dub-asr-*.json")):
             failure_key.append("reuse-bound-reading-v1")
         failed = read_json(failure_file)

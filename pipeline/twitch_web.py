@@ -68,7 +68,7 @@ class NewJob(BaseModel):
     automatic_mode: Literal["stories", "highlights", "manual"] | None = None
     start_when_ready: bool = False
     budget_usd: FiniteFloat | None = Field(default=None, ge=0)
-    preset: str = Field(default="TikTok Yellow Bold", max_length=70)
+    preset: str | None = Field(default=None, max_length=70)
     overlay_mode: OverlayMode = DEFAULT_MODE
     dubbing: bool = False
     url: str = Field(default="", max_length=600)
@@ -140,6 +140,7 @@ class Action(BaseModel):
     preview_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
     restyle_clip: str | None = Field(default=None, pattern=r"^[0-9a-f]{20}$")
     prepare_clip_ids: list[str] | None = Field(default=None, max_length=512)
+    recover_chapters: bool = False
     retry_failed: bool = False
     defer_export: bool = False
     local_recovery_only: bool = False
@@ -377,6 +378,10 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
     thumbnail_slots = BoundedSemaphore(2)
     preset_file = manager.root / "appearance-presets.json"
 
+    def default_preset():
+        saved = editor.read_json(preset_file) or {}
+        return next((name for name in saved if name.casefold() == "гташка"), "TikTok Yellow Bold")
+
     @asynccontextmanager
     async def lifespan(_):
         async def resume_pending():
@@ -551,7 +556,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         return JSONResponse({
             "token": token, "analysis": {"provider": provider, "model": model, "ready": ready,
                                          **({"error": error} if error else {})},
-            "source_request_version": 1,
+            "source_request_version": 1, "default_preset": default_preset(),
             "fish": bool(os.environ.get("FISH_API_KEY")),
             "fish_price": fish_price(),
             "dub_acoustics": installation_status(),
@@ -568,10 +573,22 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
         youtube = media.youtube_url(options.url)
         url = youtube or options.url.strip()
         channel = channel_name(url)
+        preset_name = options.preset if options.preset is not None else default_preset()
+        style = {}
+        mode = options.overlay_mode
+        if options.automatic_mode or options.preset is not None or preset_name != "TikTok Yellow Bold":
+            appearance = appearance_presets().get(preset_name)
+            if not appearance:
+                raise media.EditError("Пресет оформления недоступен.")
+            if "overlay_mode" not in options.model_fields_set:
+                mode = appearance.get("overlay_mode") or mode
+            elif appearance.get("overlay_mode") and mode != appearance["overlay_mode"]:
+                appearance = dict(appearance, overlay_mode=mode)
+            style = dict(appearance=appearance, appearance_preset=preset_name)
         if channel:
             if not editor.analysis_config()[2]:
                 raise media.EditError("Для анализа эфира настройте провайдера.")
-            return live.start(channel, overlay_mode=options.overlay_mode, dubbing=options.dubbing)
+            return live.start(channel, overlay_mode=mode, dubbing=options.dubbing, **style)
         with manager.lock:
             source_options = {"youtube_quality": options.youtube_quality} if youtube else {}
             job_id = None
@@ -587,16 +604,14 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                         return manager.start(manager.get(job_id), "load")
                     return existing
                 source_options.update(source_request_id=request_id, source_request_signature=signature)
+            source_options.update(style)
             if options.automatic_mode:
-                appearance = appearance_presets().get(options.preset)
-                if not appearance:
-                    raise media.EditError("Пресет оформления недоступен.")
-                source_options.update(automatic_mode=options.automatic_mode, appearance=appearance,
+                source_options.update(automatic_mode=options.automatic_mode,
                                       start_when_ready=options.start_when_ready,
                                       review_before_preparation=options.review_before_preparation, budget_usd=options.budget_usd,
                                       analysis_mode="stories" if options.automatic_mode == "manual" else options.automatic_mode)
             label = f"YouTube {youtube.rsplit('=', 1)[1]}" if youtube and options.label == "Локальное видео" else options.label
-            job = manager.create(url, Path(label).name, overlay_mode=options.overlay_mode,
+            job = manager.create(url, Path(label).name, overlay_mode=mode,
                                  dubbing=options.dubbing, job_id=job_id, source_options=source_options)
             return manager.start(job, "load") if url else job.read()
 
@@ -619,6 +634,9 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
             for entry in [*manifest.get("versions", {}).get(clip_id, []), current]:
                 filename = entry["file"]
                 rows[filename] = dict(entry, clip_id=clip_id, current=entry is current)
+        for reel in state.get("tip_reels", []):
+            if all(rows.get(part, {}).get("current") for part in reel["parts"]):
+                rows[reel["file"]] = dict(reel, current=True)
         clips = {clip["id"]: clip for clip in state["clips"]}
         result = []
         for name, row in {**dict.fromkeys(state.get("files") or [], {}), **rows}.items():
@@ -871,6 +889,7 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                                  editorial_algorithm="manual-annotation-v1", manual_import_key=key, manual_mode=True,
                                  annotation_file="manual-annotations.json" if raw else None,
                                  overlay_mode=state["overlay_mode"] if state.get("automatic_mode") else "title_only",
+                                 appearance=state.get("appearance"), appearance_preset=state.get("appearance_preset"),
                                  dubbing=state["dubbing"] if state.get("automatic_mode") else True, clips=clips, voices=state.get("voices"),
                                  title_settings=state.get("title_settings"), error=None, progress=None)
             if job.id != source_job.id:
@@ -1170,13 +1189,18 @@ def create_app(jobs: Jobs | None = None) -> FastAPI:
                     raise media.EditError("Исходное видео недоступно.")
                 selected = {c["id"]: c for c in state["clips"] if c["selected"]}
                 requested = set(options.prepare_clip_ids) if options.prepare_clip_ids is not None else set(selected)
-                if not requested or requested - selected.keys():
+                if options.recover_chapters:
+                    if (options.local_recovery_only or state.get("river_uncertain") or not state.get("candidate_library")
+                            or state.get("manual_mode") or not state.get("youtube_url")):
+                        raise media.EditError("Повторная проверка глав сейчас недоступна.")
+                    requested = set()
+                elif not requested or requested - selected.keys():
                     raise media.EditError("Подборка изменилась. Выберите клипы и повторите сборку.")
                 clips = [c for cid, c in selected.items() if cid in requested]
                 layer_changes = project_overlay(state, options.overlay_mode, clips) if options.overlay_mode else {}
                 return manager.start(job, action, river_confirmation=options.river_confirmation, changes=dict(
                     prepare_focus_ids=[c["id"] for c in clips], prepare_budget_limit=None, prepare_defer_export=False,
-                    studio_finalize=True, repair_delivery=True, auto_stage="script", auto_retry_clip=None,
+                    studio_finalize=True, repair_delivery=True, auto_stage="chapters" if options.recover_chapters else "script", auto_retry_clip=None,
                     batch_editorial_titles=not state.get("manual_mode") or state.get("dubbing",True),
                     translation_focus=None, preview_focus=None,
                     allow_mixed_preview=options.allow_mixed_preview,

@@ -1420,16 +1420,18 @@ def black_frame_runs(path: Path, duration: float, *, source_start=None):
     return runs
 
 
-def _dark_subject(source, offset, start, end, output=None):
+def _dark_subject(source, offset, start, end, output=None, *, zoom=1.):
     """Only credit a bright structured subject in a matching central fit panel."""
     import io
     import numpy as np
     from PIL import Image
 
     def frame(path, at):
+        width = round(160 * zoom) * 2 if path == source and output else 320
+        scale = f"scale={width}:-2,crop=320:ih" if width > 320 else "scale=320:-2"
         raw = subprocess.check_output([executable("ffmpeg"), "-nostdin", "-v", "error",
                                        "-ss", str(at), "-i", str(path), "-frames:v", "1",
-                                       "-vf", "scale=320:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+                                       "-vf", scale, "-f", "image2pipe", "-c:v", "png", "-"],
                                       timeout=20)
         return np.asarray(Image.open(io.BytesIO(raw)).convert("L"), dtype=float)
 
@@ -1442,10 +1444,16 @@ def _dark_subject(source, offset, start, end, output=None):
             ref = frame(source, offset+at)
             # A fade may be part of a dark scene. Check every visible frame
             # against its own source contrast and bound the unlit run separately.
-            threshold = min(90., .7*ref.max())
+            # In zoomed gameplay compare the action area, excluding HUD and captions.
+            # Require stronger structural agreement when relying on dim midtones.
+            inset = output is not None and zoom > 1
+            height = len(ref)
+            if inset:
+                ref = ref[height//10:height*8//10]
+            threshold = min(12. if inset else 90., .7*ref.max())
             mask = ref > threshold
             ys, xs = np.nonzero(mask)
-            if (threshold < 24 or len(xs) < ref.size*.002 or np.ptp(xs) < 8 or np.ptp(ys) < 8
+            if ((ref.std() < 3 or threshold < 12 if inset else threshold < 24) or len(xs) < ref.size*.002 or np.ptp(xs) < 8 or np.ptp(ys) < 8
                     or not mask[len(ref)//5:4*len(ref)//5, 32:-32].any()
                     or (mask[1:] & mask[:-1] & np.roll(mask[1:], 1, axis=1)).sum() < len(xs)*.4):
                 unlit += 1
@@ -1457,12 +1465,13 @@ def _dark_subject(source, offset, start, end, output=None):
             if output is None:
                 continue
             actual = frame(output, at)
-            top = (len(actual)-len(ref))//2
+            top = (len(actual)-height)//2 + (height//10 if inset else 0)
             if top < 0:
                 return None
             panel = actual[top:top+len(ref)]
             score = np.corrcoef(ref.ravel(), panel.ravel())[0, 1] if panel.std() else 0.
-            if not score >= .90 or (panel[mask] > .72*threshold).mean() < .85:
+            if (not score >= (.95 if inset else .90)
+                    or (panel[mask] > .72*threshold).mean() < (.95 if inset else .85)):
                 return None
             scores.append(round(float(score), 4))
         except (OSError, subprocess.SubprocessError):
@@ -1471,11 +1480,11 @@ def _dark_subject(source, offset, start, end, output=None):
                 minimum_correlation=min(scores, default=None))
 
 
-def verify_visual_export(path: Path, duration: float, *, source=None, source_start=0.) -> dict:
+def verify_visual_export(path: Path, duration: float, *, source=None, source_start=0., zoom=1.) -> dict:
     matched = []
     for start, end in black_frame_runs(path, duration):
         if end - start >= .5:
-            proof = source and _dark_subject(source, source_start, start, end, path)
+            proof = source and _dark_subject(source, source_start, start, end, path, zoom=zoom)
             if not proof:
                 raise EditError(f"В MP4 обнаружены чёрные кадры на {start:.2f}–{end:.2f} с.")
             matched.append(proof)

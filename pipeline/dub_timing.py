@@ -277,6 +277,13 @@ def pending_spans(pending):
         yield from issue.get("residual_spans") or [(issue["source_start"], issue["source_end"])]
 
 
+def delivery_lead(turn, previous, planned_end, pending, clip_start, ad_at):
+    """Transfer only verified same-speaker advance. Keep the original source anchors."""
+    if previous.get("heard_words") and turn.get("role") and previous.get("role") == turn["role"]:
+        planned_end -= max(0., previous.get("automatic_advance_s", 0.))
+    return clear_lead(turn, max(previous["end"], planned_end), pending, clip_start, ad_at)
+
+
 def clear_lead(turn, previous_end, pending, clip_start, ad_at):
     """Clip seconds available before the turn, after verified audio and protected source spans."""
     start = turn["start"]
@@ -373,7 +380,7 @@ def inspect_final_speech(mp4, work, timeline, duration, recognizer, *, measureme
         path = Path(folder) / "sample.wav"
         for sample in final_speech_windows(timeline):
             lo, hi = max(0., sample["start"]), min(duration, sample["end"])
-            media.ffmpeg("-ss", str(lo), "-i", str(mp4), "-t", str(hi-lo), "-vn",
+            media.ffmpeg("-ss", f"{lo:.6f}", "-i", str(mp4), "-t", f"{hi-lo:.6f}", "-vn",
                          "-ar", str(media.ASR_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(path))
             samples = decode_audio(str(path))
             if not samples.size or np.max(np.abs(samples)) < .005:

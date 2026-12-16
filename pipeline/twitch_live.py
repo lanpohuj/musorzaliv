@@ -167,12 +167,13 @@ class LiveSessions:
         self.sessions = {}
         self.lock = Lock()
 
-    def start(self, channel, *, overlay_mode=DEFAULT_MODE, dubbing=False):
+    def start(self, channel, *, overlay_mode=DEFAULT_MODE, dubbing=False, appearance=None, appearance_preset=None):
         with self.lock:
             if self.sessions:
                 raise media.EditError("Сначала завершите текущее наблюдение.")
             job = self.manager.create("", f"Прямой эфир · {channel}", overlay_mode=overlay_mode, dubbing=dubbing)
-            state = job.update(status="watching", channel=channel, batches=[],
+            state = job.update(status="watching", channel=channel, batches=[], appearance=appearance,
+                               appearance_preset=appearance_preset,
                                progress={"message": "Подключение к Twitch…", "done": 0, "total": 0})
             stop = Event()
             self.sessions[job.id] = stop
@@ -319,7 +320,8 @@ class LiveSessions:
         state = parent.read()
         child = self.manager.create("", f"{channel} · эфир +{int(origin)//60} мин",
                                     overlay_mode=state.get("overlay_mode", "subtitles_only"), dubbing=state.get("dubbing"))
-        child.update(live_pending=True, live_origin=origin,
+        child.update(live_pending=True, live_origin=origin, appearance=state.get("appearance"),
+                     appearance_preset=state.get("appearance_preset"),
                      live_signals=[(round(t-origin, 2), kind) for t, kind in signals if t >= origin])
         manifest = parent.folder / f"window-{child.id}.txt"
         manifest.write_text("".join(f"file '{r[0]}'\n" for r in rows))

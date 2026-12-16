@@ -19,6 +19,14 @@ class DarkScene(unittest.TestCase):
             portrait = ",pad=320:568:0:194,drawbox=x=20:y=30:w=60:h=12:color=white:t=fill"
             source = make("source", subject)
             target = make("target", subject + portrait)
+            zoomed = make("zoomed", subject + ",scale=384:216,crop=320:216,pad=320:568:0:176")
+            self.assertFalse(media._dark_subject(source, 0, 0, 1, zoomed))
+            self.assertTrue(media._dark_subject(source, 0, 0, 1, zoomed, zoom=1.2))
+            dim = ",drawbox=x=110:y=60:w=45:h=48:color=0x202020:t=fill"
+            dim_source = make("dim", dim)
+            dim_output = make("dim-out", dim + ",scale=384:216,crop=320:216,pad=320:568:0:176")
+            self.assertTrue(media._dark_subject(dim_source, 0, 0, 1, dim_output, zoom=1.2))
+            self.assertFalse(media._dark_subject(dim_source, 0, 0, 1, make("empty", portrait), zoom=1.2))
             self.assertTrue(media.black_frame_runs(target, 1))
             self.assertFalse(media.black_frame_runs(source, 1, source_start=0))
             result = media.verify_visual_export(target, 1, source=source, source_start=0)

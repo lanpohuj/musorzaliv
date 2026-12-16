@@ -132,6 +132,19 @@ function sourceProgress(progress) {
   return details.join(" · ");
 }
 
+function applyNewPreset() {
+  const preset = state.newPresets?.[$("new-preset").value];
+  $("new-overlay").value = preset?.overlay_mode || "title_only";
+}
+
+function resetNewPreset() {
+  if (!state.defaultPreset) return;
+  $("new-preset").value = state.defaultPreset;
+  applyNewPreset();
+}
+
+$("new-preset").addEventListener("change", applyNewPreset);
+
 async function catalogStatus() {
   const settings = await json("/status", {timeoutMs: 5000});
   state.fishPrice = settings.fish_price;
@@ -148,7 +161,10 @@ async function catalogStatus() {
   })));
   const presets = await json("/appearance/presets");
   $("new-preset").replaceChildren(...Object.keys(presets).map(name => new Option(name, name)));
-  if (presets["TikTok Yellow Bold"]) $("new-preset").value = "TikTok Yellow Bold";
+  state.newPresets = presets;
+  state.defaultPreset = presets[settings.default_preset] ? settings.default_preset :
+    Object.keys(presets).find(name => name.toLocaleLowerCase("ru") === "гташка") || "TikTok Yellow Bold";
+  resetNewPreset();
   renderJobs();
 }
 
@@ -204,6 +220,7 @@ async function openJob(id) {
   localStorage.setItem("twitch-job", id || "");
   errorMessage();
   if (!id) {
+    resetNewPreset();
     $("start").hidden = false;
     $("project").hidden = true;
     renderJobs();
@@ -345,10 +362,11 @@ function pauseInlineExports() {
 
 function renderExports(job) {
   const rows = (job.exports || (job.files || []).map(file => ({file,title:file})))
-    .slice().sort((a,b) => Number(Boolean(b.current))-Number(Boolean(a.current)) || (b.version || 1)-(a.version || 1));
+    .slice().sort((a,b) => Number(Boolean(b.current))-Number(Boolean(a.current)) ||
+      Number(Boolean(b.parts))-Number(Boolean(a.parts)) || (b.version || 1)-(a.version || 1));
   $("exports").hidden = !rows.length;
   const drafts = job.preliminary_exports || [];
-  const signature = JSON.stringify([job.id,rows,drafts,active.has(job.status),
+  const signature = JSON.stringify([job.id,rows,drafts,job.tip_alternatives,active.has(job.status),
     job.clips.map(c => [c.id,c.selected,c.restyle_ready,c.appearance_current])]);
   if (state.exportsSignature === signature) return;
   state.exportsSignature = signature;
@@ -364,6 +382,15 @@ function renderExports(job) {
   }));
   pauseInlineExports();
   const grouped = new Map();
+  const members = new Set(rows.flatMap(row => row.parts || []));
+  const components = new Set(rows.filter(row => members.has(row.file)).map(row => row.clip_id));
+  const currentIds = new Set(rows.filter(row => row.current).map(row => row.clip_id));
+  for (const [id, longer] of Object.entries(job.tip_alternatives || {})) {
+    if (currentIds.has(longer)) components.add(id);
+  }
+  for (const clip of job.clips) {
+    if (clip.scene_parent && currentIds.has(clip.id)) components.add(clip.scene_parent);
+  }
   for (const row of rows) {
     const key = row.clip_id || row.file;
     if (!grouped.has(key)) grouped.set(key,[]);
@@ -450,7 +477,8 @@ function renderExports(job) {
     content.replaceChildren(create(0),create(1));
     dialog.showModal();
   }
-  $("files").replaceChildren(...[...grouped.values()].map(versions => {
+  const cards = [], originals = [];
+  for (const versions of grouped.values()) {
     const [latest,...older] = versions;
     const commands = actions(latest,false);
     if (older.length) commands.append(button("Сравнить версии",() => compare(versions)));
@@ -465,15 +493,22 @@ function renderExports(job) {
     for (const row of older) history.append(element("article",{className:"studio-version-row"},[
       element("strong",{textContent:row.title}),element("small",{textContent:metadata(row)}),preview(row,true),actions(row,true),
     ]));
-    return element("li",{className:"studio-export-group"},[
-      element("div",{className:"studio-export-cover"},[...(latest.clip_id ? [
-        element("img",{src:studioThumb(latest.clip_id),alt:"",loading:"lazy"})] : [])]),
+    const thumb = latest.thumbnail_id || latest.clip_id;
+    const section = components.has(latest.clip_id) ? originals : cards;
+    section.push(element("li",{className:"studio-export-group"},[
+      element("div",{className:"studio-export-cover"},[...(thumb ? [
+        element("img",{src:studioThumb(thumb),alt:"",loading:"lazy"})] : [])]),
       element("div",{className:"studio-export-info"},[
         element("h3",{textContent:latest.title}),element("small",{textContent:metadata(latest)}),
         preview(latest),commands,...(older.length ? [history] : []),
       ]),
-    ]);
-  }));
+    ]));
+  }
+  if (originals.length) cards.push(element("li",{},[element("details",{},[
+    element("summary",{textContent:"Исходные ролики · "+originals.length}),
+    element("ul",{},originals)
+  ])]));
+  $("files").replaceChildren(...cards);
 }
 
 function getVoices() {

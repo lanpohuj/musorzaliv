@@ -178,6 +178,7 @@ def calendar_notation(text):
 def spoken_number_text(text):
     """Keep meaningful notation before tokenization strips punctuation."""
     text = calendar_notation(text)
+    text = re.sub(r"\bс (\d+)(?:-го)? до (\d+)(?:-го)?(?= уровня\b)", r"с \1 до \2", text, flags=re.I)
     currencies = {"$": "долларов", "€": "евро", "₽": "рублей", "£": "фунтов"}
     text = re.sub(r"([$€₽£])\s*(\d+(?:[ \u00a0\u202f]\d{3})*)",
                   lambda m: f"{m[2]} {currencies[m[1]]}", text)
@@ -211,6 +212,11 @@ def same_unsubtitled_speech(expected, actual):
         text = re.sub(r"\bясма не(?= даже подскажет\b)", "ясмани", text)
         text = re.sub(r"^и так(?=\s+это\b|,\s+когда\b)", "итак", text)
         text = re.sub(r"\bи потом\s+наснять(?=\s+текущую\b)", "и потом на снять", text)
+        text = re.sub(r"\b(?:drift setup|дрифт[ -]*сетап)\b", "дрифтсетап", text)
+        text = re.sub(r"\bдрифт[ -]+сетапа\b", "дрифтсетапа", text)
+        text = re.sub(r"\bстрит[ -]*рейсинг\b", "стритрейсинг", text)
+        text = re.sub(r"\bтюнинг[ -]+[ао]телье\b", "тюнингателье", text)
+        text = re.sub(r"\b(?:vice city|вайс[ -]*сити)\b", "вайссити", text)
         # Bound known game-name and ASR spelling variants to a full matching utterance.
         text = re.sub(r"\b(?:buck\s*me|бак\s*ми)\b", "бакми", text)
         text = re.sub(r"\b(?:mud club|мудклаб)\b", "мадклаб", text)

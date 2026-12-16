@@ -378,6 +378,7 @@ class Job:
                     editorial_algorithm=f"studio-{editor.EDITOR_VERSION}-{'story-v5' if stories else 'opening'}")
         contextual_review = contextual_review or stories
         timeline = {}
+        guide_lines = []
         story_verdicts = {}
         library_snapshot = None
         if isinstance(model, editor.EditingModel):
@@ -557,6 +558,8 @@ class Job:
                 if state.get("youtube_url") and state.get("automatic_mode"):
                     item = story_analysis.full_lines(item, timeline["speech"], length)
                     item = story_analysis.clean_opening(item, timeline["speech"])
+                    if guide_lines:
+                        item = story_analysis.guide_bounds(item, guide_lines, timeline["markers"], length)
                 lo, hi = item["start"], item["end"]
                 peak = item["peak"]
 
@@ -569,7 +572,7 @@ class Job:
                 for key in used:
                     used[key] += spent[key]
                 promo = story_analysis.promotional_payoff(result.payoff, verdict.payoff)
-                edge_flags = story_analysis.crossing_speech_edges(lo, hi, timeline["speech"])
+                edge_flags = story_analysis.crossing_speech_edges(lo, hi, guide_lines or timeline["speech"])
                 verified = (verdict.publish and not promo and not edge_flags and verdict.opening.strip() and verdict.payoff.strip()
                             and 0 <= verdict.hook_at <= 8 and verdict.hook_at < verdict.payoff_at < hi-lo)
                 rejection_reason = ("Развязка сводится к продвижению другого видео или канала." if promo
@@ -874,6 +877,17 @@ class Job:
             if stories and state.get("youtube_url") and state.get("automatic_mode") and pass_number == 1:
                 # Keep low-value filler accessible in the library for an optional deeper pass.
                 reservation = story_analysis.substantive_proposals(ordered)
+                from .tip_reels import eligible as guide_eligible, chapter_order
+                if guide_eligible(state, timeline["markers"]):
+                    reservation = chapter_order(reservation, timeline["markers"])
+                    guide_lines = story_analysis.sentence_edges(windows, lambda lo, hi: cached_speech[lo])
+                    # Resume with cached plans. Only a changed cut needs fresh exact review.
+                    for key, row in list(completed.items()):
+                        old = row.get("item")
+                        if (old and not row.get("rejection") and not old.get("story", {}).get("before_sentence_edit")
+                                and story_analysis.guide_bounds(old, guide_lines, timeline["markers"], length) != old):
+                            del completed[key]
+                    deep_checked = len(completed)
             nominated = [seed for seed in reservation if seed["candidate_id"] not in completed]
             reviewed = len(completed)+len(nominated)
             trace.record("stage_summary", "discovery", scan_operations=scans, distinct_scan_windows=len(scanned_windows),
@@ -1000,7 +1014,15 @@ class Job:
                 duplicate_of=kept["candidate_id"])
 
         eligible = []
+        if guide_lines:
+            from .tip_reels import included_tips, teaser, unique_tips
         for item in refined:
+            if guide_lines and teaser(item, timeline["markers"], guide_lines):
+                reason = "Вступление или заключение без самостоятельного совета."
+                story_verdicts.setdefault(item["candidate_id"], {})["reason"] = reason
+                completed[item["candidate_id"]]["rejection"] = "teaser"
+                log(item, "editorial", "rejected", reason)
+                continue
             if item["score"] < 55:
                 story_verdicts.setdefault(item["candidate_id"], {})["reason"] = "Развязка найдена, но итоговая оценка ниже 55/100."
                 completed[item["candidate_id"]]["rejection"] = "editorial_score"
@@ -1008,6 +1030,17 @@ class Job:
             else:
                 eligible.append(item)
         selected = editor.deduplicate(eligible, on_duplicate=duplicate)
+        if guide_lines:
+            selected = unique_tips(selected, on_duplicate=duplicate)
+            included = included_tips(selected)
+            for item in selected:
+                key = item["candidate_id"]
+                if key in included:
+                    reason = "Весь фрагмент входит в более длинный выбранный эпизод."
+                    story_verdicts.setdefault(key, {}).update(reason=reason, included_in=included[key])
+                    completed[key]["rejection"] = "included"
+                    log(item, "deduplication", "included", reason, duplicate_of=included[key])
+            selected = [item for item in selected if item["candidate_id"] not in included]
         provider_errors = sum(r["rejection"] == "provider_error" for r in completed.values())
         trace.record("stage_summary", "editorial", reviewed=reviewed, provider_errors=provider_errors,
                      editorial_rejected=reviewed-len(refined)-provider_errors,
@@ -2399,8 +2432,13 @@ class Job:
                     self._manual_content(clip, speech, data["source_info"]["audio"], get_model, trace)
                 if not original_manual and not data.get("studio_finalize") and needs_title and model is None and editor.analysis_config()[2]:
                     model = self.create_editor()
-                clip["overlay_title"] = self._overlay_title(clip, model, transcript, work, used_titles, trace=trace,
-                                                           allow_remote=not original_manual and not data.get("studio_finalize"))
+                from .automation import chapter_title, needs_local_title
+                if data.get("studio_finalize") and not original_manual and needs_local_title(data, clip):
+                    clip["overlay_title"] = chapter_title(clip, self.prepare_public_title(clip, get_model, used_titles))
+                else:
+                    clip["overlay_title"] = self._overlay_title(
+                        clip, model, transcript, work, used_titles, trace=trace,
+                        allow_remote=not original_manual and not data.get("studio_finalize"))
                 used_titles.add(clip["overlay_title"]["text"].casefold())
                 self.update(clips=clips)
             title = clip["overlay_title"]["text"] if title_enabled and not missing_title else ""
@@ -2494,8 +2532,7 @@ class Job:
                     try:
                         lead = 0.
                         if studio and i and len(resolved) == i and len(tokens(verified_english)) >= 3:
-                            prior_end = max(resolved[-1]["end"], delivery[i-1]["end"])
-                            lead = dub_timing.clear_lead(line, prior_end,
+                            lead = dub_timing.delivery_lead(line, resolved[-1], delivery[i-1]["end"],
                                 (clip.get("asr_review") or {}).get("intervals", []), clip["start"], split)
 
                         def render(candidate, **options):
@@ -3749,7 +3786,7 @@ class Job:
                             if voice else [])
             visual_qa = media.verify_visual_export(
                 target, prepared["duration"], source=self.source if not ad else None,
-                source_start=clip["start"]) if focus is not None else None
+                source_start=clip["start"], zoom=((effective(data, clip) or {}).get("video") or {}).get("zoom", 1.)) if focus is not None else None
             if visual_qa is not None and clip.get("visual_lead_start") == clip["start"] and clip.get("visual_lead_frames"):
                 visual_qa["held_lead_frames"] = clip["visual_lead_frames"]
             if visual_qa is not None and clip.get("visual_bridges") and clip.get("visual_bounds") == [clip["start"], clip["end"]]:
@@ -3808,6 +3845,11 @@ class Job:
                 self.update(clips=data["clips"], manual_failures=failures)
             else:
                 files.append(filename)
+        if files and data.get("operation") == "rebuild" and data.get("youtube_url"):
+            from .tip_reels import finalize
+            updates = finalize(self)
+            if updates:
+                self.update(**updates)
         if failures:
             if incremental and (files or current_files()) and (appearance_only or data.get("dubbing", True) and not data.get("manual_mode")):
                 self.update(status="review", progress=None, files=current_files(),
@@ -4102,6 +4144,7 @@ class Jobs:
                     changes["narrative_genre"] = narrative_genre or state.get("narrative_genre", "auto")
                 if automatic:
                     return child.update(**changes, automatic_mode=mode, appearance=state.get("appearance"),
+                                        appearance_preset=state.get("appearance_preset"),
                                         ad=ad, source_url=state.get("youtube_url") or state.get("source_url"))
                 return self.start(child, "analyze", changes=changes)
             except Exception:
@@ -4241,7 +4284,8 @@ class Jobs:
                                    production_status="processing", provider_retry=retry,
                                    previous=status if status != "failed" else state.get("previous"), error=None,
                                    source_error=None,
-                                   progress={"message": f"Запускаем подготовку {len((changes or {}).get('prepare_focus_ids') or [])} клипов"
+                                   progress={"message": "Проверяем границы глав" if (changes or {}).get("auto_stage") == "chapters"
+                                             else f"Запускаем подготовку {len((changes or {}).get('prepare_focus_ids') or [])} клипов"
                                              if action == "assemble" else "Этап в очереди…", "done": 0,
                                              "total": len((changes or {}).get("prepare_focus_ids") or []) or 1})
             self.submit_job(job, action)

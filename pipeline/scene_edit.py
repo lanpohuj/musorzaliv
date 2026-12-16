@@ -172,6 +172,12 @@ def already_edited(data, parent, start, end):
                for c in data["clips"])
 
 
+def shifted_audio(start, end, delta):
+    """Translate a verified take by integer samples without changing its length."""
+    first = round((start + delta) * media.RATE)
+    return first / media.RATE, (first + round((end - start) * media.RATE)) / media.RATE
+
+
 def prepare(worker, data, parent, chosen, events):
     root = worker.folder / parent["id"]
     takes = [verified_take(root, b, parent["block_audio"].get(b["id"], {}), data["voices"]) for b in chosen]
@@ -206,7 +212,7 @@ def prepare(worker, data, parent, chosen, events):
              if parent.get("trim_opening") else scene_title(takes[0][1]["russian"]))
     if any(coverage.dependent_fragment(block) for block in chosen):
         raise media.EditError("Фрагмент требует перевода вместе с соседней репликой.")
-    key = editor.stable_id(["scene-v1", parent["id"], parent["source_sha256"], start, end,
+    key = editor.stable_id(["scene-v2", parent["id"], parent["source_sha256"], start, end,
                             [source_hash(p) for p,t in takes]])
     clip = dict(id=key, start=start, end=end, reference_start=start, reference_end=end, peak=(start+end)/2,
                 reason="Отдельная тема с завершённым объяснением", evidence=chosen[0]["source_text"],
@@ -227,10 +233,13 @@ def prepare(worker, data, parent, chosen, events):
         t = dict(shifted(turn), source_span=dict(span, rows=ids))
         # Share silence between the two edges of the slot. Keep each WAV intact.
         slack = b["source_end"]-offset-t["end"]
-        delay = min(.5, max(0., (slack-.8)/2))
-        if timeline:
-            delay -= dub_timing.repair_advance(timeline[-1], t, source)
-        t.update(start=t["start"]+delay, end=t["end"]+delay)
+        if parent["block_audio"][b["id"]].get("original_placement"):
+            delay = 0.
+        else:
+            delay = min(.75, max(0., (slack-.5)/2))
+            if timeline:
+                delay -= dub_timing.repair_advance(timeline[-1], t, source)
+        t["start"], t["end"] = shifted_audio(turn["start"], turn["end"], delay-offset)
         line = [dict(c, start=c["start"]-offset+delay, end=c["end"]-offset+delay)
                 for c in parent["block_audio"][b["id"]]["captions"]]
         t.update(output_captions=line, output_slot_start=t["start"], output_audio_end=t["end"],
@@ -260,9 +269,9 @@ def prepare(worker, data, parent, chosen, events):
     return clip
 
 
-def opening_blocks(parent, speech):
+def opening_blocks(parent, speech, chapters=(), successors=()):
     """Re-evaluate completed edits made before full-recording opening checks."""
-    from .story_analysis import clean_opening
+    from .story_analysis import clean_opening, chapter_opening
     story = parent.get("story") or {}
     if (not (story.get("exact_review") or {}).get("publish")
             or not {"hook_at", "event_start", "context_start"} <= story.keys()
@@ -280,7 +289,9 @@ def opening_blocks(parent, speech):
                     and abs(story["hook_at"] - at) <= 1 and at <= story["event_start"]
                     and abs(exact.get("hook_at", -10) - block["source_start"]) <= 1
                     and blocks[i-1]["source_text"].endswith((".", "!", "?")))
-        if (start > parent["start"] and abs(at-start) <= .35) or numbered:
+        chapter = (chapters and block["source_start"] < exact.get("payoff_at", 0)
+                   and chapter_opening(parent["start"], at, text, blocks[i-1].get("source_text", ""), story, chapters))
+        if (start > parent["start"] and abs(at-start) <= .35) or numbered or chapter:
             lo = i
             break
     if len(blocks) - lo >= 3 and re.match(
@@ -290,10 +301,21 @@ def opening_blocks(parent, speech):
                        parent["start"] + exact.get("payoff_at", parent["end"] - parent["start"]))
                 and blocks[-2]["source_text"].endswith((".", "!", "?"))):
             hi -= 1
+    # End before a neighbouring tip only if another verified export contains it.
+    for i in range(lo+2, hi):
+        stop = parent["start"] + blocks[i-1]["source_end"]
+        at = parent["start"] + blocks[i]["source_start"]
+        if (stop >= max(story.get("action_end", parent["end"]), story.get("reaction_at") or 0,
+                        parent["start"] + exact.get("payoff_at", parent["end"]-parent["start"]))
+                and stop <= at and blocks[i-1]["source_text"].rstrip().endswith((".", "!", "?"))
+                and any("end" in m and abs(m["at"]-at) <= 1.25 for m in chapters)
+                and any(abs(start-at) <= .05 and end >= parent["end"] for start,end in successors)):
+            hi = i
+            break
     return blocks[lo:hi] if lo or hi < len(blocks) else []
 
 
-def after_intro(parent):
+def after_intro(parent, chapters=()):
     """Keep a complete verified story when only its introductory transition failed."""
     blocks = parent.get("translation_blocks", [])
     story = parent.get("story") or {}
@@ -307,7 +329,12 @@ def after_intro(parent):
         return []
     for i, block in enumerate(blocks[1:-1], 1):
         at = parent["start"] + block["source_start"]
-        if (abs(story["hook_at"] - at) > .35 or at > story["event_start"]
+        from .story_analysis import chapter_opening
+        transition = (i == 1 and block["source_text"].startswith("Next,")
+                      and blocks[0]["source_text"][:1].islower()
+                      and chapter_opening(parent["start"], at, block["source_text"],
+                                          blocks[0]["source_text"], story, chapters))
+        if ((not transition and abs(story["hook_at"] - at) > .35) or at > story["event_start"]
                 or not block["source_start"] < exact["payoff_at"] < blocks[-1]["source_end"]
                 or max(story["action_end"], story.get("reaction_at") or 0) > parent["start"] + blocks[-1]["source_end"]
                 or any(b.get("timing_status") != "ready" for b in blocks[i:])):
@@ -315,6 +342,8 @@ def after_intro(parent):
         lead = " ".join(b["source_text"] for b in blocks[:i])
         if re.search(r"\b(?:not|never|no|don't|must|without|unless|only|except)\b|[0-9$%]", lead, re.I):
             continue
+        if transition:
+            return blocks[i:]
         # An explicit new list item after a transition, or an independent
         # conditional setup after a generic lead-in. Never drop a claim mid-story.
         if (re.match(r"Number \w+[,.:] ", block["source_text"], re.I)
@@ -325,14 +354,25 @@ def after_intro(parent):
     return []
 
 
-def completed_edit(worker, data, parent, entry):
+def completed_edit(worker, data, parent, entry, manifest=None):
     from .automation import current_batch_export
     if not current_batch_export(worker, data, parent, entry):
         return None
     signature = [parent["source_sha256"], editor.LocalSpeech().provenance("en" if data.get("vod") else None, True)]
     key = editor.stable_id([signature, "story-map-v1"])
     timeline = editor.read_json(worker.folder / f"timeline-{key}.json") or {}
-    chosen = opening_blocks(parent, timeline.get("speech", []))
+    from .tip_reels import eligible
+    markers = timeline.get("markers", [])
+    successors = []
+    if eligible(data, markers):
+        for other in data["clips"]:
+            if (parent["start"] < other["start"] < parent["end"] <= other["end"]
+                    and (other.get("selected") or other.get("scene_parent"))
+                    and current_batch_export(worker, data, other, (manifest or {}).get(other["id"]))):
+                successors.append((other["start"], other["end"]))
+    else:
+        markers = []
+    chosen = opening_blocks(parent, timeline.get("speech", []), markers, successors)
     if not chosen:
         return None
     return cached_edit(worker, parent, chosen)
@@ -352,11 +392,18 @@ def cached_edit(worker, parent, chosen):
         uid = turn.get("translation_id")
         if uid not in wanted or not turn.get("heard_words"):
             continue
+        original_placement = False
         if spoken:
             if uid not in spoken or any(turn.get(k) != spoken[uid].get(k) for k in
-                                        ("start", "end", "english", "russian", "heard_words", "tts_voice_id")):
+                                        ("english", "russian", "tts_voice_id", "role")):
                 continue
-            captions = spoken[uid]["output_captions"]
+            if all(turn.get(k) == spoken[uid].get(k) for k in ("start", "end", "heard_words")):
+                original_placement = True
+                captions = spoken[uid]["output_captions"]
+            else:
+                # The parent mix may have stretched this take. Verify the original
+                # WAV on its own word clock before placing it in the new scene.
+                captions = editor.captions_for_turn(turn, [{"words": turn["heard_words"]}], turn["tts_seconds"])
         else:
             if (turn.get("russian") != wanted[uid]["adapted_text"]
                     or turn.get("english") != wanted[uid]["source_text"]):
@@ -365,7 +412,7 @@ def cached_edit(worker, parent, chosen):
         if uid in receipts and receipts[uid]["sha256"] != record.get("wav_sha256"):
             return None
         receipts[uid] = dict(status="verified", block_id=uid, wav=path.name, sha256=record.get("wav_sha256"),
-                             delivered_text=turn["russian"], captions=captions)
+                             delivered_text=turn["russian"], captions=captions, original_placement=original_placement)
     following = parent["translation_blocks"][parent["translation_blocks"].index(chosen[-1])+1:]
     return dict(parent, block_audio=receipts, translation_blocks=chosen, trim_opening=True,
                 following_blocks=following)
@@ -381,6 +428,7 @@ def publish(worker, focus):
     manifest = (editor.read_json(worker.output/"manifest.json") or {}).get("clips", {})
     results = []
     fingerprint = None
+    markers = None
     for parent in data["clips"]:
         if (parent["id"] not in focus or not parent["selected"]
                 or parent.get("scene_parent") or parent.get("caption_edits") or parent.get("cameras")
@@ -394,11 +442,17 @@ def publish(worker, focus):
             if parent["id"] in manifest:
                 if issues or not parent.get("spoken") or not parent.get("overlay_title") or not parent.get("story"):
                     continue
-                parent = completed_edit(worker, data, parent, manifest[parent["id"]])
+                parent = completed_edit(worker, data, parent, manifest[parent["id"]], manifest)
                 if not parent:
                     continue
             elif not issues and parent.get("tts_issues") and parent.get("overlay_title"):
-                chosen = after_intro(parent)
+                if markers is None:
+                    from .story_analysis import chapters
+                    from .tip_reels import eligible
+                    markers = chapters(worker.source) if data.get("automatic_mode") == "highlights" else []
+                    if not eligible(data, markers):
+                        markers = []
+                chosen = after_intro(parent, markers)
                 if not chosen or (parent.get("asr_review") or {}).get("status") != "success":
                     continue
                 parent = cached_edit(worker, parent, chosen)
