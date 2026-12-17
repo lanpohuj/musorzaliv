@@ -24,7 +24,7 @@ class Video(BaseModel):
     center_y: int = Field(960, ge=240, le=1680)
     zoom: FiniteFloat = Field(1, ge=.5, le=1.8)
     height: int = Field(1920, ge=300, le=1920)
-    blur: int = Field(10, ge=0, le=24)
+    blur: int = Field(16, ge=0, le=24)
     background: FiniteFloat = Field(0, ge=-.65, le=.15)
     background_zoom: FiniteFloat = Field(1, ge=1, le=2.5)
     background_offset_x: int = Field(0, ge=-1920, le=1920)

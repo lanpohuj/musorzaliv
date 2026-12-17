@@ -31,7 +31,7 @@ ASR_SAMPLE_RATE = 16000
 FPS = 30
 RATE = 48000
 SAMPLES_PER_FRAME = RATE // FPS
-LAYOUT_VERSION = 8
+LAYOUT_VERSION = 9
 CAPTION_BAND = 24
 CAPTION_FONT = Path(__file__).resolve().parents[1] / "assets/fonts/DelaGothicOne-Regular.ttf"
 LOCAL_CAPTION_FONT = CAPTION_FONT.with_name("ObelixPro.ttf")
@@ -1051,10 +1051,15 @@ def _fit_stream(graph: list[str], source: str, output: str, width: int, height: 
                      f"force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:"
                      f"'max(0,min(oh-ih,{center}-ih/2))':color=0x090a0e,setsar=1[{output}]")
         return
-    blur = f",boxblur={video['blur']}:2" if video["blur"] else ""
+    # Keep the visible horizontal palette instead of cropping a narrow 9:16 strip.
+    # Blur is specified at export resolution, including for half-size previews.
+    radius = math.ceil(video["blur"] * width / 1080)
+    blur = f",boxblur={radius}:2" if radius else ""
     background_zoom = video.get("background_zoom", 1)
-    background_w = math.ceil(small_w * background_zoom / 2) * 2
-    background_h = math.ceil(small_h * background_zoom / 2) * 2
+    aspect = media.width / media.height
+    span = max(1, min(video["zoom"], aspect * video["height"] / 1080))
+    background_w = math.ceil(small_w * background_zoom * span / 2) * 2
+    background_h = math.ceil(max(small_h * background_zoom, background_w / aspect) / 2) * 2
     offset_x = video.get("background_offset_x", 0) * small_w / 1080
     offset_y = video.get("background_offset_y", 0) * small_h / 1920
     background_crop = f"crop={small_w}:{small_h}"
@@ -1067,7 +1072,7 @@ def _fit_stream(graph: list[str], source: str, output: str, width: int, height: 
         origin = f"(W-w)/2:'max(0,min(H-h,{center}-h/2))'"
     graph.extend([
         f"[{source}]split=2[{output}soft][{output}sharp]",
-        f"[{output}soft]scale={background_w}:{background_h}:force_original_aspect_ratio=increase,"
+        f"[{output}soft]scale={background_w}:{background_h},"
         f"{background_crop}{blur},eq=brightness={video['background']},"
         f"scale={width}:{height},setsar=1[{output}background]",
         f"[{output}sharp]{foreground}[{output}foreground]",

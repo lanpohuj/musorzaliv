@@ -63,6 +63,20 @@ class StudioAppearanceTests(unittest.TestCase):
                     self.assertLessEqual(max(abs(a-b) for a,b in zip(background, center)), 4,
                                          (background, center))
 
+    def test_background_keeps_left_and_right_scene_colors(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=blue:size=640x360:duration=1",
+                         "-vf", "drawbox=x=0:y=0:w=200:h=360:color=red:t=fill", str(source))
+            target = root/"frame.png"
+            media.render(source, dict(start=0, end=1), False, root, target, preview=True, frame_at=.5)
+            with Image.open(target) as image:
+                frame = image.convert("RGB")
+                for y in (50, 910):
+                    self.assertGreater(frame.getpixel((60, y))[0], 220)
+                    self.assertGreater(frame.getpixel((480, y))[2], 220)
+
     def test_background_zoom_preserves_foreground_and_fills_canvas(self):
         from pipeline.studio_appearance import Appearance, Video, appearance_data
 

@@ -70,9 +70,11 @@ function studioDrawBackground(ctx, media, source, video, w, h) {
   }
   const {canvas,width,height,context,buffer} = layer;
   const zoom = video.background_zoom ?? 1;
-  const zw = Math.ceil(width*zoom/2)*2, zh = Math.ceil(height*zoom/2)*2;
-  const scale = Math.max(zw/source[2],zh/source[3]);
-  const sw = source[2]*scale, sh = source[3]*scale;
+  // Match _fit_stream's horizontal field of view and vertical stretch.
+  const aspect = source[2]/source[3];
+  const span = Math.max(1, Math.min(video.zoom, aspect*video.height/1080));
+  const sw = Math.ceil(width*zoom*span/2)*2;
+  const sh = Math.ceil(Math.max(height*zoom,sw/aspect)/2)*2;
   const marginX = (sw-width)/2, marginY = (sh-height)/2;
   const x = studioClamp((video.background_offset_x ?? 0)*width/w,-marginX,marginX);
   const y = studioClamp((video.background_offset_y ?? 0)*height/h,-marginY,marginY);
@@ -80,7 +82,7 @@ function studioDrawBackground(ctx, media, source, video, w, h) {
   context.drawImage(media,x-marginX,y-marginY,sw,sh);
   const image = context.getImageData(0,0,width,height);
   const {data} = image;
-  const radius = Math.min(video.blur, width-1, height-1);
+  const radius = Math.min(Math.ceil(video.blur*ctx.canvas.width/1080), width-1, height-1);
   if (radius) {
     // FFmpeg's two box passes at the background working resolution.
     for (let pass = 0; pass < 2; pass++) {

@@ -1096,7 +1096,7 @@ function studioEditor(clip, presets) {
     buckets["Вебка"].push(webcamNote);
     buckets["Фон"].unshift(scaleField("background_zoom","Масштаб фона"),backgroundNote);
     buckets["Фон"].push(button("Сбросить фон",() => changeVideo({
-      background_zoom:1,background_offset_x:0,background_offset_y:0,blur:10,background:0
+      background_zoom:1,background_offset_x:0,background_offset_y:0,blur:16,background:0
     })));
     const mode = element("select",{},[new Option("Как в проекте",""),new Option("Только заголовок","title_only"),
       new Option("Только субтитры","subtitles_only"),new Option("Заголовок + субтитры","subtitles_and_title")]);
