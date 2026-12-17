@@ -48,6 +48,21 @@ class StudioAppearanceTests(unittest.TestCase):
                 video = Video(**case["video"]).model_dump()
                 self.assertEqual(list(gameplay_geometry(video, *case["source"], 540, 960)), case["geometry"])
 
+    def test_default_blur_preserves_source_color(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/"source.mp4"
+            media.ffmpeg("-f", "lavfi", "-i", "color=0xCA7840:size=640x360:duration=1", str(source))
+            target = root/"frame.png"
+            media.render(source, dict(start=0, end=1), False, root, target, preview=True, frame_at=.5)
+            with Image.open(target) as image:
+                frame = image.convert("RGB")
+                center = frame.getpixel((270, 480))
+                for y in (30, 930):
+                    background = frame.getpixel((270, y))
+                    self.assertLessEqual(max(abs(a-b) for a,b in zip(background, center)), 4,
+                                         (background, center))
+
     def test_background_zoom_preserves_foreground_and_fills_canvas(self):
         from pipeline.studio_appearance import Appearance, Video, appearance_data
 
@@ -103,7 +118,9 @@ class StudioAppearanceTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             source = root/"source.mp4"
-            media.ffmpeg("-f", "lavfi", "-i", "color=c=red:size=640x360:rate=30:duration=1",
+            media.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=640x360:rate=30:duration=1",
+                         # A side marker stays outside the background's centered crop.
+                         "-vf", "drawbox=x=40:y=0:w=60:h=360:color=red:t=fill",
                          "-c:v", "libx264", str(source))
             clip = dict(start=0, end=1, camera_mode="off")
             target = root/"preview.mp4"

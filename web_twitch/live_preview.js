@@ -88,10 +88,11 @@ function studioDrawBackground(ctx, media, source, video, w, h) {
       studioBoxBlur(buffer,data,height,width,width*4,4,radius);
     }
   }
-  const shift = video.background * 255 * 255 / 219;
-  for (let i = 0; i < data.length; i += 4) {
-    const adjustment = shift + .2 * (.299*data[i] + .587*data[i+1] + .114*data[i+2]);
-    for (let channel = 0; channel < 3; channel++) data[i+channel] = .8*data[i+channel] + adjustment;
+  const shift = (video.background ?? 0) * 255 * 255 / 219;
+  if (shift) {
+    for (let i = 0; i < data.length; i += 4) {
+      for (let channel = 0; channel < 3; channel++) data[i+channel] += shift;
+    }
   }
   context.putImageData(image,0,0);
   ctx.drawImage(canvas,0,0,w,h);

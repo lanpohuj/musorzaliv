@@ -31,7 +31,7 @@ ASR_SAMPLE_RATE = 16000
 FPS = 30
 RATE = 48000
 SAMPLES_PER_FRAME = RATE // FPS
-LAYOUT_VERSION = 7
+LAYOUT_VERSION = 8
 CAPTION_BAND = 24
 CAPTION_FONT = Path(__file__).resolve().parents[1] / "assets/fonts/DelaGothicOne-Regular.ttf"
 LOCAL_CAPTION_FONT = CAPTION_FONT.with_name("ObelixPro.ttf")
@@ -1068,7 +1068,7 @@ def _fit_stream(graph: list[str], source: str, output: str, width: int, height: 
     graph.extend([
         f"[{source}]split=2[{output}soft][{output}sharp]",
         f"[{output}soft]scale={background_w}:{background_h}:force_original_aspect_ratio=increase,"
-        f"{background_crop}{blur},eq=brightness={video['background']}:saturation=0.8,"
+        f"{background_crop}{blur},eq=brightness={video['background']},"
         f"scale={width}:{height},setsar=1[{output}background]",
         f"[{output}sharp]{foreground}[{output}foreground]",
         f"[{output}background][{output}foreground]overlay={origin}[{output}]",
